@@ -25,7 +25,7 @@ repo 與目標檔、30 分鐘內有效、用一次就作廢的 permit，否則 d
 | Locked | 本檔與同目錄的 imp_permit.py（kura plugins/imp，裝在 agent 的 plugin cache）、meta 的 imp-weakens.py |
 | Editable | 讓要求更嚴或不變的 Contract／.imp.toml 修改 |
 | Append-only | ~/.local/state/agent-hooks/imp-permit-gate.jsonl（每次 deny、ask 與 permit 使用） |
-| Human-controlled | ~/.local/state/agent-hooks/imp-permits/（permit）、imp-permit-gate.disabled、plugin 啟用設定；agent-guard 對這些路徑的寫入（含大小寫變體）與提到 imp-permit 的 Bash 指令一律 ask（見繞行第 2 條） |
+| Human-controlled | ~/.local/state/agent-hooks/imp-permits/（permit）、imp-permit-gate.disabled、plugin 啟用設定；agent-guard 對這些路徑的寫入（含大小寫變體）一律 ask，提到 imp-permit 的 Bash 指令除純讀取外都 ask（見繞行第 2 條） |
 
 Locked 面三路徑：
 - bootstrap：使用者從 kura marketplace 安裝並啟用 imp plugin，hooks.json 隨 plugin 生效。
@@ -40,12 +40,14 @@ Locked 面三路徑：
    （不分大小寫，先做 brace expansion：`imp{-,_}permit`；排除 imp-permit-gate），
    或萬用字元可能展開成這些名字（含 imp_permit.py；除 .py 外至少三個字面字元：`imp-permi?`、`imp-p????t`、
    `i*-p*t`、`find … -name 'imp-p*' -exec`），就 ask：涵蓋直接執行、`python3 <路徑>`、變數、xargs、
-   複製後執行、`python3 -c`／heredoc 直接寫 permit 檔。Write／Edit 寫進 permits 目錄時，路徑先照工具的
+   複製後執行、`python3 -c`／heredoc 直接寫 permit 檔。例外只有純讀取：名字或 glob 只出現在
+   ls、cat、rg、find 這類讀取工具的參數位置，輸出沒有被執行或存檔，且整條指令沒有函式定義、變數指派、
+   exec／alias 等改綁指令或行內續行時放行（permit 不含秘密，讀取不等於核發；細節見 agent-guard README）。Write／Edit 寫進 permits 目錄時，路徑先照工具的
    解析方式正規化（`~/` 展開、相對路徑接 cwd，同本檔 tool_path），比對不分大小寫
    （`~/.local/state/Agent-Hooks/IMP-PERMITS` 也 ask）。未涵蓋：名字在指令裡完全不出現的寫法（`$'imp\x2dpermit'`、
    `"$a$b"` 這類執行期組字、先寫腳本到磁碟下一次再執行）、字面字元不足三個的 glob（`???-??????`）、
-   find -regex，屬刻意規避，不承諾。代價：在 kura 裡跑 imp_permit.py 本身的測試、commit 訊息提到
-   imp-permit、或用 `imp*` 這類 glob 也會 ask（gate 本身的 imp_permit_gate* 不會）。
+   find -regex，屬刻意規避，不承諾。代價：在 kura 裡跑 imp_permit.py 本身的測試、或 commit 訊息提到
+   imp-permit 也會 ask（gate 本身的 imp_permit_gate* 不會）；只讀原始碼或 permit 不會。
 3. 拿別的 session 或別的 Contract 的 permit → permit 綁 session id、repo 真實路徑與目標；不符就不算。
 4. 一張 permit 放行多次修改 → 用過即刪除；第二次修改要新的 permit。
 5. 把 mise 或 imp:weakens 弄壞 → 判不出來時 deny（安全型），使用者可用 permit 或 sentinel 放行。
