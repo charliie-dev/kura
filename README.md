@@ -154,6 +154,31 @@ Both pin `--model claude-opus-5-5` and a cost ceiling (3 and 6 USD). Add
 `plugins/<p>/evals/results/`, which git ignores. Suites so far: compose-lint, gate-authoring,
 handoff (trigger only: delivering a handoff needs Rex).
 
+## Related reading
+
+Many plugins here are adapted, in whole or in part, from GGGODLIN/gggodlin-cc-harness
+(https://github.com/GGGODLIN/gggodlin-cc-harness); adapted files name their upstream in a header
+comment. Its author explains the reasoning behind several of the originals on
+https://blog.gggodlin.com/ (in Traditional Chinese). Posts under `/blog/<slug>/`, by plugin:
+
+- model-routing-gate: `model-routing` (a gate that blocks subagent dispatches naming no model)
+- pr-review: `decouple-review-standards` (one standards catalog, shared reviewer method),
+  `one-model-not-enough` (Codex and Gemini seats, cross-verification), `review-materiality-gate`
+  (the final materiality gate), `sem-blast-radius` (the sem blast-radius step)
+- imp (contract-review): `spec-review-round` (reviewing a spec before implementation)
+- read-image-shrink: `compress-storage-not-meaning` (the 150 KB / 1568 px `sips` hook)
+- always-on-size-gate: `workflow-change-backtest` (backtesting the gate on past commits; the
+  net-growth condition)
+- model-drift-watch: `decouple-workflow-from-models` (the motivation only: an alias such as `opus`
+  can start resolving to another model)
+
+Different approaches to the same problem; these plugins are not adapted from them:
+
+- agent-guard: `dcg-safety-lock` (a third-party shell guard with a human-entered release code;
+  agent-guard's ask explainer is adapted from the harness, and no post covers it)
+- precompact-handoff: `compact-guard` (a checkpoint restored after compaction, where this plugin
+  adds instructions to the compaction prompt)
+
 ## License
 
 MIT. Plugins adapted from other projects carry their upstream license beside the code
