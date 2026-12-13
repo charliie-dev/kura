@@ -42,9 +42,18 @@ Package runners (H9): one-shot runners (npx, bunx, pnpx, aubx, uvx, uv tool run,
 exec/x, pnpm dlx, yarn dlx, bun/aube x, nix shell, nix run, mise exec/x with a backend)
 pass when Claude Code runs the call inside its sandbox (sandboxed_claude: no
 dangerouslyDisableSandbox, hook under Claude Code); the command they launch is then
-checked like any other (`npx wrangler …`, `nix shell nixpkgs#x -c cmd`), and a launch
-that cannot be told (a -c shell string, a run-time word) asks. Outside the sandbox, and
-under Codex, Grok Build or pi, they ask. Installs that persist (npm -g, pnpm/yarn/bun add,
+checked like any other (`npx wrangler …`, `nix shell nixpkgs#x -c cmd`), with the
+runner's own redirects (a heredoc fed to a launched or interactive shell is read as its
+script), and a launch that cannot be told (a -c/--call/--shell-mode string in any
+spelling, a run-time word, a nix flake with no attribute) asks. nix run's words after
+the installable are the program's, with or without `--`; its program is the attribute's
+main program (NIX_MAIN_PROGRAMS: awscli2 → aws, …); nix options after the installable
+stay nix's until `--`. mise exec -c strings are checked; nix develop -c and nix-shell
+--run commands (and a heredoc fed to their shell) are checked in every mode, without
+treating the dev shell itself as a runner. npm/pnpm/yarn/bun create, npm init
+<pkg> and uv run --with count as one-shot runners. Global options with values before a
+subcommand (`pnpm --filter web add`, `nix --option a b run`, `mise -C dir x`) are
+skipped to find it. Outside the sandbox, and under Codex, Grok Build or pi, they ask. Installs that persist (npm -g, pnpm/yarn/bun add,
 brew, pip, uv add, pipx, cargo, go install, gem, nix profile, nix-env -i, mise use/install
 with a backend) always ask. The sandbox is the containment: writes stay in its allowlist,
 credentials stay hidden, network goes through its proxy. A malicious package can still
@@ -1717,7 +1726,7 @@ class Shell:
         elif base in {"scp", "rsync"}:
             self.copy_to_host(base, args)
         elif base == "mise":
-            self.mise(args, words_seen)
+            self.mise(args, words_seen, redirects, data)
         elif "--help" in args and base in CLOUD_VERB_FIRST | {
             "aws",
             "terraform",
@@ -1733,7 +1742,7 @@ class Shell:
         elif base == "curl":
             self.curl(args)
         if base not in {"mise"}:
-            self.installers(base, args, words_seen)
+            self.installers(base, args, words_seen, redirects, data)
         self.credentials(base, args)
         self.prod_arguments(base, args, words)
         # unwrap returns a suffix of words, so the arguments' tails are the same suffix.
@@ -2227,9 +2236,16 @@ class Shell:
 
     # -- H9: installers and package runners ------------------------------------------------
 
-    def installers(self, base, args, words_seen):
-        operands = [a for a in args if a is None or not a.startswith("-")]
+    def installers(self, base, args, words_seen, redirects=(), data=b""):
+        # The subcommand after global options and their values (`pnpm --filter web add
+        # x`, `npm --prefix web install x`, `uv --directory svc add x`).
+        start = subcommand_index(base, args)
+        operands = [a for a in args[start:] if a is None or not a.startswith("-")]
         sub = operands[0] if operands else None
+        if base == "yarn" and sub == "workspace" and len(operands) > 2:
+            # yarn workspace NAME add x: the command after the workspace name.
+            operands = operands[2:]
+            sub = operands[0]
         flags = {a for a in args if a is not None and a.startswith("-")}
         global_install = bool({"-g", "--global"} & flags)
         reason = None
@@ -2258,9 +2274,25 @@ class Shell:
         }:
             if global_install or len(operands) > 1:
                 reason = "npm install adds a new package"
+        elif (
+            base == "npm"
+            and sub in {"create", "init", "innit"}
+            and runner_launch(args_after(args, sub)) is not None
+        ):
+            # npm create vite / npm init vite runs the create-vite package; a bare
+            # `npm init` (also `npm init -w packages/a -y`) only writes package.json.
+            reason = f"npm {sub} downloads and runs a package"
+            launched = runner_launch(args_after(args, sub))
+        elif base in {"pnpm", "yarn", "bun", "aube"} and sub == "create":
+            reason = f"{base} create downloads and runs a package"
+            launched = runner_launch(args_after(args, sub))
         elif base == "pnpm" and sub == "dlx":
             reason = "pnpm dlx downloads and runs a package"
-            launched = runner_launch(args_after(args, sub))
+            if any(a in RUNNER_CODE_OPTIONS for a in args[: args.index("dlx")] if a):
+                # pnpm --shell-mode dlx 'cmd': a shell string, whatever follows.
+                launched = None
+            else:
+                launched = runner_launch(args_after(args, sub))
         elif base in {"pnpm", "yarn", "bun", "aube"} and sub == "add":
             reason = f"{base} add installs a new package"
         elif (
@@ -2300,11 +2332,21 @@ class Shell:
             )
             or sub == "add"
             or (sub == "tool" and operands[1:2] and operands[1] in {"install", "run"})
+            or (
+                sub == "run"
+                and any(
+                    a.split("=", 1)[0] in UV_RUN_FETCH_OPTIONS
+                    for a in leading_options(args_after(args, "run"))
+                )
+            )
         ):
             reason = f"uv {sub} installs or runs a new package"
             if sub == "tool" and operands[1] == "run":
                 # uv tool run is uvx spelled out.
                 launched = runner_launch(args_after(args, "run"))
+            elif sub == "run":
+                # uv run --with x cmd: one-shot packages for this run; cmd is launched.
+                launched = runner_launch(args_after(args, "run"), named=True)
         elif base == "pipx" and sub in {"install", "run", "inject"}:
             reason = f"pipx {sub} installs or runs a package"
         elif base == "cargo" and sub in {"install", "binstall"}:
@@ -2333,18 +2375,60 @@ class Shell:
             {"-i", "--install"} & flags or any(short_cluster(a, "i") for a in args)
         ):
             reason = "nix-env -i installs a package"
+        if base == "nix" and sub == "develop":
+            # nix develop builds the project's own dev shell (like nix-shell without
+            # -p): not a runner, but what it runs (-c/--command, or a heredoc fed to
+            # the interactive shell) is checked in every mode.
+            developed = nix_launch("shell", args_after(args, sub))
+            if developed is None:
+                self.decisions.ask("nix develop runs a command built at run time")
+            elif developed:
+                self.local(developed, [], redirects, data, words_seen)
+            elif self.has_stdin(redirects, data):
+                body = self.heredoc_body(redirects, data)
+                if body is None:
+                    self.decisions.ask("nix develop's shell reads commands from a file")
+                else:
+                    self.nested(body, words_seen)
+        if base == "nix-shell":
+            # nix-shell --run/--command 'cmd' runs cmd in the shell, -p or not.
+            for index, a in enumerate(args):
+                if a in {"--run", "--command"}:
+                    code = args[index + 1] if index + 1 < len(args) else None
+                    if code is None:
+                        self.decisions.ask(f"nix-shell {a} runs code built at run time")
+                    else:
+                        self.nested(code, words_seen)
         if reason is None:
             return
         if launched is not NOT_EPHEMERAL and self.sandboxed:
-            if launched is None:
-                self.decisions.ask(f"{reason}, and which command it runs cannot be told")
-            elif launched:
-                # The runner itself passes; what it launches is checked like any command.
-                self.local(launched, [], (), b"", words_seen)
+            self.runner_launched(reason, launched, redirects, data, words_seen)
             return
         self.decisions.ask(reason)
 
-    def mise(self, args, words_seen):
+    def runner_launched(self, reason, launched, redirects, data, words_seen):
+        """Check what a sandboxed one-shot runner launches, with the runner's own
+        redirects: `npx -p x bash <<'EOF'` feeds the heredoc to bash. An interactive
+        shell with no command (`nix shell nixpkgs#x`, `mise x tool`) reads its commands
+        from that stdin."""
+        if launched is None:
+            self.decisions.ask(f"{reason}, and which command it runs cannot be told")
+        elif isinstance(launched, Alternatives):
+            for reading in launched:
+                self.local(reading, [], redirects, data, words_seen)
+        elif launched:
+            # The runner itself passes; what it launches is checked like any command.
+            self.local(launched, [], redirects, data, words_seen)
+        elif self.has_stdin(redirects, data):
+            body = self.heredoc_body(redirects, data)
+            if body is None:
+                self.decisions.ask(f"{reason}, and its shell reads commands from a file")
+            else:
+                self.nested(body, words_seen)
+
+    def mise(self, args, words_seen, redirects=(), data=b""):
+        # Global options with values come first (`mise -C infra x -- terraform …`).
+        args = args[subcommand_index("mise", args) :]
         operands = [a for a in args if a is None or not a.startswith("-")]
         sub = operands[0] if operands else None
         if sub in {"exec", "x", "use", "u", "install", "i"}:
@@ -2360,9 +2444,21 @@ class Shell:
                 self.decisions.ask(
                     f"mise {sub} {backend[0]} fetches a package from a backend"
                 )
-            if sub in {"exec", "x"} and split < len(args):
+            if sub not in {"exec", "x"}:
+                return
+            code = mise_command_option(args[:split])
+            if code is not False:
+                # mise x tool -c 'terraform destroy': a shell string.
+                if code is None:
+                    self.decisions.ask(f"mise {sub} -c runs code built at run time")
+                else:
+                    self.nested(code, words_seen)
+            elif split < len(args):
                 inner = args[split + 1 :]
-                self.local(inner, [], (), b"", words_seen)
+                self.local(inner, [], redirects, data, words_seen)
+            else:
+                # No command: mise exec starts a shell, which reads any stdin.
+                self.runner_launched(f"mise {sub}", [], redirects, data, words_seen)
 
     # -- H7: credentials -------------------------------------------------------------------
 
@@ -3178,15 +3274,144 @@ RUNNER_VALUE_OPTIONS = {
     "--package",
     "--from",
     "--with",
+    "--with-requirements",
+    "--with-editable",
     "-w",
     "--python",
     "--registry",
     "--cache",
     "--prefix",
+    # uv/uvx index and environment options.
+    "--index",
+    "--index-url",
+    "--extra-index-url",
+    "--default-index",
+    "--find-links",
+    "--env-file",
+    "--directory",
+    "--project",
+    "--extra",
+    "--group",
 }
 # Runner options that run a shell string instead of a package binary.
 RUNNER_CODE_OPTIONS = {"-c", "--call", "--shell-mode"}
-NIX_VALUE_OPTIONS = {"--override-input", "--option", "--inputs-from", "-I", "--include", "--profile"}
+# nix options that take one value, and the ones that take two (--option NAME VALUE).
+NIX_VALUE_OPTIONS = {
+    "--inputs-from",
+    "-I",
+    "--include",
+    "--profile",
+    "--system",
+    "--store",
+    "--eval-store",
+    "-f",
+    "--file",
+    "--expr",
+    "--reference-lock-file",
+    "--output-lock-file",
+    "--log-format",
+    "-j",
+    "--max-jobs",
+    "--cores",
+    "--extra-experimental-features",
+    "--experimental-features",
+    "-k",
+    "--keep",
+    "-u",
+    "--unset",
+    "--substituters",
+    "--extra-substituters",
+    "--builders",
+    "--trusted-public-keys",
+    "--extra-trusted-public-keys",
+}
+NIX_TWO_VALUE_OPTIONS = {
+    "--override-input",
+    "--option",
+    "--arg",
+    "--argstr",
+    "--override-flake",
+    "-s",
+    "--set-env-var",
+}
+# Packages whose main program is named otherwise (nix run nixpkgs#awscli2 runs aws).
+NIX_MAIN_PROGRAMS = {
+    "awscli": "aws",
+    "awscli2": "aws",
+    "google-cloud-sdk": "gcloud",
+    "opentofu": "tofu",
+    "openssh": "ssh",
+    "azure-cli": "az",
+    "kubernetes-helm": "helm",
+    "nodejs": "node",
+    "ripgrep": "rg",
+    "postgresql": "psql",
+    "mysql": "mysql",
+    "redis": "redis-cli",
+    "github-cli": "gh",
+    "gitFull": "git",
+    "doctl": "doctl",
+    "flyctl": "fly",
+    "hcloud": "hcloud",
+    "oci-cli": "oci",
+}
+# uv run options that fetch packages for this one run.
+UV_RUN_FETCH_OPTIONS = {"--with", "-w", "--with-requirements", "--with-editable"}
+# Global options that take a value before a tool's subcommand (`pnpm --filter web add`).
+GLOBAL_VALUE_OPTIONS = {
+    "npm": {"--prefix", "-w", "--workspace", "-C", "--userconfig", "--cache", "--registry"},
+    "pnpm": {"--filter", "-F", "--dir", "-C", "--workspace-dir", "--config-dir"},
+    "yarn": {"--cwd"},
+    "bun": {"--cwd", "--config"},
+    "aube": {"--cwd"},
+    "uv": {"--directory", "--project", "--config-file", "--cache-dir"},
+    "nix": NIX_VALUE_OPTIONS | NIX_TWO_VALUE_OPTIONS,
+    "mise": {"-C", "--cd", "-E", "--env", "-j", "--jobs"},
+    "go": {"-C"},
+    "cargo": {"--config", "-Z", "--color"},
+}
+
+
+def subcommand_index(base, args):
+    """Index of a tool's subcommand: global options and their values skipped
+    (`pnpm --filter web add x` → add, `nix --option a b run …` → run)."""
+    values = GLOBAL_VALUE_OPTIONS.get(base, set())
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg is None or not arg.startswith("-"):
+            return index
+        if arg in values:
+            index += 3 if arg in NIX_TWO_VALUE_OPTIONS else 2
+            continue
+        index += 1
+    return index
+
+
+def leading_options(args):
+    """A runner's own options: the words before its first operand or `--`, values of
+    RUNNER_VALUE_OPTIONS skipped (`uv run --with x pytest -w 4` gives --with only)."""
+    found, index = [], 0
+    while index < len(args):
+        arg = args[index]
+        if arg is None or arg == "--" or not arg.startswith("-"):
+            break
+        found.append(arg)
+        index += 2 if arg in RUNNER_VALUE_OPTIONS else 1
+    return found
+
+
+def mise_command_option(args):
+    """The -c/--command string of mise exec: the string, None when it is a run-time
+    word, False when there is none."""
+    for index, arg in enumerate(args):
+        if arg is None:
+            continue
+        if arg in {"-c", "--command"}:
+            return args[index + 1] if index + 1 < len(args) else None
+        if arg.startswith("--command="):
+            return arg.partition("=")[2]
+    return False
 
 
 def sandboxed_claude(tool_input):
@@ -3205,7 +3430,10 @@ def sandboxed_claude(tool_input):
         )
     if not claude or not isinstance(tool_input, dict):
         return False
-    return tool_input.get("dangerouslyDisableSandbox") in (None, False)
+    # Identity, not equality: 0 == False, but `"dangerouslyDisableSandbox": 0` is not the
+    # boolean Claude Code sends, so it counts as unsandboxed.
+    flag = tool_input.get("dangerouslyDisableSandbox")
+    return flag is None or flag is False
 
 
 def args_after(args, word):
@@ -3216,21 +3444,57 @@ def args_after(args, word):
     return []
 
 
-def runner_launch(args):
+class Alternatives(list):
+    """Several readings of what a runner launches; each one is checked."""
+
+
+def runner_code_option(arg):
+    """Whether a runner option runs a shell string: -c, --call, --shell-mode, an
+    unambiguous abbreviation of the long ones (npm takes --cal), or a short cluster
+    holding c (`npx -yc 'cmd'`)."""
+    name = arg.split("=", 1)[0]
+    if name in RUNNER_CODE_OPTIONS:
+        return True
+    if name.startswith("--") and len(name) > 3:
+        return any(long.startswith(name) for long in ("--call", "--shell-mode"))
+    return (
+        name.startswith("-")
+        and not name.startswith("--")
+        and name[1:].isalpha()
+        and "c" in name[1:]
+    )
+
+
+def runner_package_name(package):
+    """The binary a package spec runs: scope and @version dropped
+    (`@scope/terraform@1` → terraform)."""
+    name = package
+    if name.startswith("@") and "/" in name:
+        name = name.split("/", 1)[1]
+    name = name.split("@", 1)[0] if "@" in name[1:] else name
+    return posixpath.basename(name) or package
+
+
+def runner_launch(args, named=False):
     """The words an npx-style runner launches: the package's binary (scope and @version
-    dropped) and its arguments, or the words after `--` when --package names the
-    package. None when that cannot be told: a run-time word, a -c shell string, or no
-    package at all. An unknown option that takes a value would shift the package by one;
-    out of scope, like other deliberate evasion."""
-    index, named_package = 0, False
+    dropped) and its arguments, or the words after `--`. With --package/--from naming
+    the package (or named=True, as for `uv run --with x cmd`), the first operand is
+    already the binary. None when that cannot be told: a run-time word, a shell string
+    (-c, --call or an abbreviation, a cluster holding c), or no package at all. An
+    unknown option that takes a value would shift the package by one; out of scope,
+    like other deliberate evasion."""
+    index, named_package = 0, named
     while index < len(args):
         arg = args[index]
         if arg is None:
             return None
         if arg == "--":
             rest = args[index + 1 :]
-            return rest if rest and None not in rest[:1] else None
-        if arg in RUNNER_CODE_OPTIONS or arg.split("=", 1)[0] in RUNNER_CODE_OPTIONS:
+            if not rest or rest[0] is None:
+                return None
+            # npx -- terraform@1 destroy runs terraform, as without the --.
+            return rest if named_package else [runner_package_name(rest[0]), *rest[1:]]
+        if runner_code_option(arg):
             return None
         if arg in RUNNER_VALUE_OPTIONS:
             named_package |= arg in {"-p", "--package", "--from"}
@@ -3247,19 +3511,15 @@ def runner_launch(args):
     if named_package:
         # npx -p pkg bin args: the first operand is already the binary.
         return [package, *rest]
-    name = package
-    if name.startswith("@") and "/" in name:
-        name = name.split("/", 1)[1]
-    name = name.split("@", 1)[0] if "@" in name[1:] else name
-    name = posixpath.basename(name) or package
-    return [name, *rest]
+    return [runner_package_name(package), *rest]
 
 
 def nix_launch(sub, args):
     """The words nix shell -c/--command or nix run launches; [] for an interactive
-    `nix shell` with no command; None when a run-time word hides it. nix run starts the
-    installable's main program, named after the attribute (nixpkgs#ffmpeg runs ffmpeg),
-    with the arguments after `--`."""
+    `nix shell` with no command; None when a run-time word hides it or nix run's program
+    cannot be named. nix run's first operand is the installable and every word after it
+    (with or without `--`) is the program's argument; the program is the attribute's
+    main program (nixpkgs#ffmpeg runs ffmpeg, nixpkgs#awscli2 runs aws)."""
     index, installables = 0, []
     while index < len(args):
         arg = args[index]
@@ -3269,29 +3529,65 @@ def nix_launch(sub, args):
             rest = args[index + 1 :]
             return rest if rest and rest[0] is not None else None
         if arg == "--":
-            rest = args[index + 1 :]
             if sub == "shell":
                 return None
-            program = installables[0] if installables else None
-            if program is None:
-                return None
-            return [nix_program(program), *rest]
+            program = nix_program(installables[0]) if installables else None
+            return None if program is None else [program, *args[index + 1 :]]
+        if arg in NIX_TWO_VALUE_OPTIONS:
+            index += 3
+            continue
         if arg in NIX_VALUE_OPTIONS:
-            index += 3 if arg in {"--override-input", "--option"} else 2
+            index += 2
             continue
         if arg.startswith("-"):
             index += 1
             continue
         installables.append(arg)
         index += 1
+        if sub == "run":
+            # After the installable, plain words and everything after `--` are the
+            # program's; options before `--` (and their values) are still nix's.
+            program = nix_program(arg)
+            if program is None:
+                return None
+            plain, after, dashed = [], [], False
+            while index < len(args):
+                word = args[index]
+                if word == "--":
+                    after = args[index + 1 :]
+                    dashed = True
+                    break
+                if word is not None and word in NIX_TWO_VALUE_OPTIONS:
+                    index += 3
+                    continue
+                if word is not None and word in NIX_VALUE_OPTIONS:
+                    index += 2
+                    continue
+                if word is not None and word.startswith("-"):
+                    index += 1
+                    continue
+                plain.append(word)
+                index += 1
+            if dashed and plain:
+                # An option missing from the tables leaves its value among the plain
+                # words (`--keep AWS_PROFILE -- apply`): check both readings.
+                return Alternatives([[program, *plain, *after], [program, *after]])
+            return [program, *plain, *after]
     if sub == "shell":
         return []
-    return [nix_program(installables[0])] if installables else None
+    return None
 
 
 def nix_program(installable):
+    """The main program of a flake installable, or None when it cannot be named: a
+    flake reference without an attribute (`github:o/r`, `.`) runs its default app."""
+    if "#" not in installable:
+        return None
     attr = installable.rsplit("#", 1)[-1]
-    return attr.rsplit(".", 1)[-1] or installable
+    name = attr.rsplit(".", 1)[-1]
+    if not name:
+        return None
+    return NIX_MAIN_PROGRAMS.get(name, name)
 
 
 def unwrap(words):
