@@ -3,11 +3,11 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit|mcp__.*",
+        "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob|mcp__.*",
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -IS \"${CLAUDE_PLUGIN_ROOT}/hooks/_kura_run.py\" --gate security ask_explainer.py --gate security --pydeps pre_tool_use.py",
+            "command": "python3 -IS \"${CLAUDE_PLUGIN_ROOT}/hooks/_kura_run.py\" --gate security _kura_explain.py --gate security --pydeps pre_tool_use.py",
             "timeout": 30,
             "onFailure": "block"
           }

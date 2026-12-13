@@ -27,6 +27,11 @@ Not covered: recursive copies of a directory whose own name lands it on a switch
 (`exec 3<> f`) does not parse in tree-sitter-bash, so it is Bashka's parse-failure deny,
 not an ask here.
 
+Moved from settings.json permissions.ask so the dialog can carry a reading (Claude Code shows
+a hook's reason only when no ask rule matches too): sudo among a command's leading wrappers
+asks (`command -v sudo` looks it up and passes), and Read, Grep or Glob of a credential path
+(CREDENTIAL_PATHS minus CREDENTIAL_EXCEPTIONS, see credential_read) asks.
+
 Package runners (H9): one-shot runners (npx, bunx, pnpx, aubx, uvx, uv tool run, npm
 exec/x, pnpm dlx, yarn dlx, bun/aube x, nix shell, nix run, mise exec/x with a backend)
 pass when Claude Code runs the call inside its sandbox (sandboxed_claude: no
@@ -600,6 +605,39 @@ def claude_state_files():
     return files
 
 
+FILE_READ_TOOLS = {"Read", "Grep", "Glob"}
+
+
+def credential_read(tool, tool_input, cwd, decisions):
+    """Read, Grep and Glob of a credential file ask (formerly the settings rules
+    Read(~/.aws/**) and friends, moved here so the dialog can carry a reading). Checked:
+    Read's file_path, Grep's and Glob's path, and a Glob pattern that is absolute or starts
+    with ~. Both the lexical path and its realpath are compared, case-folded. Not covered:
+    a search rooted above a credential folder (`Grep path=~`), which the old rules missed too."""
+    if not isinstance(tool_input, dict):
+        decisions.ask(f"{tool} has no input to check")
+        return
+    raws = [tool_input.get(k) for k in ("file_path", "path")]
+    pattern = tool_input.get("pattern") if tool == "Glob" else None
+    if isinstance(pattern, str) and (pattern.startswith(("/", "~/")) or pattern == "~"):
+        # The fixed part of the pattern, before its first wildcard.
+        raws.append(re.split(r"[*?\[{]", pattern, maxsplit=1)[0].rstrip("/") or "/")
+    roots = [expand_home(p).casefold() for p in CREDENTIAL_PATHS]
+    allowed = [expand_home(p).casefold() for p in CREDENTIAL_EXCEPTIONS]
+
+    def under(path, prefixes):
+        return any(path == r or path.startswith(r + "/") for r in prefixes)
+
+    for raw in raws:
+        if not isinstance(raw, str) or not raw:
+            continue
+        lexical = tool_path(raw, cwd)
+        for path in {lexical.casefold(), os.path.realpath(lexical).casefold()}:
+            if under(path, roots) and not under(path, allowed):
+                decisions.ask(f"{tool} reads {raw}, a credential path")
+                return
+
+
 def tool_path(raw, cwd):
     """The path Write/Edit actually write: a leading `~` or `~/` expands with HOME (not
     `~user`, which the tools leave alone), a relative path joins the payload cwd, then a
@@ -1045,6 +1083,13 @@ class Shell:
 
     def local(self, words, assignments, redirects, data, words_seen):
         name, args = unwrap(words)
+        # sudo anywhere among the leading wrappers (`sudo x`, `env A=1 sudo x`, `timeout 5 sudo
+        # x`, a bare `sudo -v`): formerly the settings rule Bash(sudo:*), moved here so the
+        # dialog can carry a reading.
+        prefix = words if name is None else words[: len(words) - len(args) - 1]
+        looks_up = words[:1] == ["command"] and words[1:2] in (["-v"], ["-V"])
+        if not looks_up and any(w is not None and posixpath.basename(w) == "sudo" for w in prefix):
+            self.decisions.ask("sudo runs a command as root")
         if name is None:
             # `exec 3> f`, `exec >f` and a command named only at run time still open
             # their redirects.
@@ -2953,6 +2998,10 @@ def analyse(payload, decisions):
             decisions.ask(
                 f"{tool} writes {path}, a Claude setting or hook switch the user controls"
             )
+        return
+    if tool in FILE_READ_TOOLS:
+        cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
+        credential_read(tool, tool_input, cwd, decisions)
         return
     targets = load_targets()
     if targets is None:

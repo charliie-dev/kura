@@ -1,5 +1,5 @@
 name = "agent-guard"
-version = "0.1.1"
+version = "0.1.2"
 description = "Asks before risky shell and MCP calls that touch production, cloud state, credentials or installed software; snapshots git work before it is discarded; moves recursive rm to the Trash"
 category = "security"
 keywords = ["guard", "bash", "ssh", "git", "rm", "production", "hook"]
@@ -8,14 +8,17 @@ pydeps = "tree-sitter"
 
 # Parses the Bash command with tree-sitter-bash and asks (or denies) per the README table;
 # also asks before Edit/Write of Claude settings and hook switches, and on prod MCP tools.
-# ask_explainer.py runs pre_tool_use.py through a second runner (args) and, in Claude Code, appends
-# a Haiku reading (`claude -p`, at most 12 s) to every ask; the timeout covers that call.
+# Also asks before sudo and before Read/Grep/Glob of credential files (formerly settings.json
+# permissions.ask rules, moved here so the dialog can carry a reading).
+# explain = true runs it through _kura_explain.py (lib/ask_explainer.py), which in Claude Code
+# appends a Haiku reading (`claude -p`, at most 12 s) to every ask; the timeout covers that call.
 [[hook]]
 event = "PreToolUse"
-matcher = "Bash|Edit|Write|MultiEdit|NotebookEdit|mcp__.*"
-script = "ask_explainer.py"
-args = ["--gate", "security", "--pydeps", "pre_tool_use.py"]
+matcher = "Bash|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob|mcp__.*"
+script = "pre_tool_use.py"
 gate = "security"
+pydeps = true
+explain = true
 timeout = 30
 
 # Puts bin/ (the agent-only rm) first on PATH through $CLAUDE_ENV_FILE and reports git leftovers.

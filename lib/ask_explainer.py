@@ -1,12 +1,14 @@
-# Adapted from GGGODLIN/gggodlin-cc-harness hooks/ask-explainer.py (MIT, see LICENSE-gggodlin-cc-harness).
+# Adapted from GGGODLIN/gggodlin-cc-harness hooks/ask-explainer.py (MIT, see LICENSE-gggodlin-cc-harness next to
+# this file).
 # Not ported from bdd1135: the Groq leg through upstream's local relay, stripping ANTHROPIC_* slot variables
 # and pinning a Haiku model id; here the reader is `claude -p --model haiku` on the session's provider.
 """
-Wraps one PreToolUse core of this plugin: runs it unchanged, and when it answers `ask`, appends a history-free
+Wraps one PreToolUse core of a kura plugin: runs it unchanged, and when it answers `ask`, appends a history-free
 Haiku reading of the tool call to the reason the approval dialog shows.
 
-Usage (hooks.json, through the kura runner):
-    _kura_run.py --gate security ask_explainer.py <runner flags...> <core>
+Source: lib/ask_explainer.py. tools/build.py copies it to plugins/<p>/hooks/_kura_explain.py for every hook with
+`explain = true` in plugin.toml and generates the hooks.json command:
+    _kura_run.py --gate <gate> _kura_explain.py --gate <gate> [--pydeps] <core> <args...>
 The arguments are the wrapped core's runner flags and name. The outer runner has already normalized the payload
 for the agent and rewrites the final answer (Codex: ask becomes deny), so the wrapped core runs in this process
 through the runner's own functions (--pydeps, run_core, crash handling), without a second interpreter start.
@@ -32,7 +34,9 @@ Explicitly not promised:
   none), and sk-/ghp_-style tokens. Masking errs wide: the word after a scheme-less credential can be
   masked too. Not covered: a secret under an innocent key or flag name (`-p x`, `-t x`,
   `{"value": "..."}`), a value attached to a short flag, or one split across words.
-- It only covers asks raised by the wrapped hook, not `permissions.ask` rules or other hooks.
+- It only covers asks raised by the wrapped hook, not `permissions.ask` rules or other hooks. Claude Code
+  (2.1.346, checked live) shows a hook's reason only when that hook is the dialog's sole cause: an ask rule
+  that also matches replaces it with the rule's text, and an unsandboxed Bash dialog shows no reason at all.
 
 Recovery: `touch ~/.local/state/agent-hooks/ask-explainer.disabled` passes every decision through unread, or
 restore the plain hook command in settings.

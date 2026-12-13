@@ -452,5 +452,75 @@ class GateTest(unittest.TestCase):
         self.assertEqual(victim.read_text(), "keep")
 
 
+FAKE_CLAUDE = r"""#!/usr/bin/env python3
+import json, os, sys
+sys.stdin.read()
+reading = {"does": "建立巢狀 .git", "touches": "repo 範圍", "reversible": "可刪除", "mismatch": "無", "risk": "中"}
+print(json.dumps({"is_error": False, "result": json.dumps(reading, ensure_ascii=False)}))
+"""
+
+
+class ExplainedAsk(unittest.TestCase):
+    """The hooks.json command (explain = true) appends the explainer's reading to the gate's ask."""
+
+    # The same repo and stubs as GateTest, without inheriting (and rerunning) its tests.
+    setUp = GateTest.setUp
+    spec = GateTest.spec
+
+    def hook_argv(self):
+        import shlex
+
+        spec = json.loads((HOOKS / "hooks.json").read_text())
+        commands = [h["hooks"][0]["command"] for h in spec["hooks"]["PreToolUse"]]
+        command = next(c for c in commands if "imp_permit_gate.py" in c)
+        self.assertIn("_kura_explain.py", command)
+        argv = shlex.split(command.replace("${CLAUDE_PLUGIN_ROOT}", str(HOOKS.parent)))
+        return [sys.executable, *argv[1:]]
+
+    def run_hook(self, path, extra_env):
+        payload = {
+            "session_id": "s1",
+            "tool_name": "Write",
+            "tool_input": {"file_path": path, "content": ""},
+            "cwd": str(self.repo),
+        }
+        r = subprocess.run(
+            self.hook_argv(),
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            env={**self.env, **extra_env},
+            timeout=40,
+            check=False,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)["hookSpecificOutput"]
+
+    def fake_claude(self):
+        fake = self.tmp / "claude"
+        fake.write_text(FAKE_CLAUDE)
+        fake.chmod(0o755)
+        return {"ASK_EXPLAINER_CLAUDE": str(fake), "ASK_EXPLAINER_STATE_DIR": str(self.tmp / "explainer")}
+
+    def test_the_ask_carries_a_reading(self):
+        out = self.run_hook(str(self.repo / "src" / ".git") + "/", self.fake_claude())
+        self.assertEqual(out["permissionDecision"], "ask")
+        self.assertIn("imp-permit-gate", out["permissionDecisionReason"])
+        self.assertIn("風險：中", out["permissionDecisionReason"])
+
+    def test_the_off_switch_leaves_the_ask_unread(self):
+        env = self.fake_claude()
+        (self.tmp / "explainer").mkdir()
+        (self.tmp / "explainer" / "ask-explainer.disabled").touch()
+        out = self.run_hook(str(self.repo / "src" / ".git") + "/", env)
+        self.assertEqual(out["permissionDecision"], "ask")
+        self.assertNotIn("風險", out["permissionDecisionReason"])
+
+    def test_a_deny_passes_through_unread(self):
+        out = self.run_hook(str(self.contract), self.fake_claude())
+        self.assertEqual(out["permissionDecision"], "deny")
+        self.assertNotIn("風險", out["permissionDecisionReason"])
+
+
 if __name__ == "__main__":
     unittest.main(argv=[sys.argv[0], "-v", *sys.argv[1:]])

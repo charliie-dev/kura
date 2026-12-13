@@ -93,6 +93,51 @@ class HookCommands(unittest.TestCase):
         self.assertEqual(hooks["PreToolUse"][0]["hooks"][0]["onFailure"], "block")
         self.assertNotIn("onFailure", hooks["Stop"][0]["hooks"][0])
 
+    def test_explain_wraps_the_core_in_the_explainer(self):
+        cmd = build.hook_command(self.hook(gate="security", pydeps=True, explain=True, args=["x"]))
+        self.assertTrue(
+            cmd.endswith('_kura_run.py" --gate security _kura_explain.py --gate security --pydeps core.py x'), cmd
+        )
+        plain = build.hook_command(self.hook(gate="security", pydeps=True))
+        self.assertNotIn("_kura_explain.py", plain)
+
+
+class ExplainKey(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.addCleanup(setattr, build, "ROOT", build.ROOT)
+        build.ROOT = self.root
+        self.count = 0
+
+    def plugin(self, hook: str) -> Path:
+        self.count += 1
+        d = self.root / f"demo{self.count}"
+        (d / "hooks").mkdir(parents=True)
+        (d / "hooks" / "core.py").write_text("")
+        (d / "plugin.toml").write_text(
+            f'name = "demo{self.count}"\nversion = "0.1.0"\ndescription = "d"\n[[hook]]\n' + hook + 'script = "core.py"\n'
+        )
+        return d
+
+    def test_explain_must_be_a_bool_on_pre_tool_use(self):
+        with self.assertRaisesRegex(build.BuildError, "explain only applies to PreToolUse"):
+            build.load_plugin(self.plugin('event = "Stop"\nexplain = true\n'))
+        with self.assertRaisesRegex(build.BuildError, "explain must be true or false"):
+            build.load_plugin(self.plugin('event = "PreToolUse"\nexplain = "yes"\n'))
+        spec = build.load_plugin(self.plugin('event = "PreToolUse"\nexplain = true\n'))
+        self.assertTrue(spec["hook"][0]["explain"])
+
+    def test_the_repo_ships_the_explainer_where_a_hook_explains(self):
+        build.ROOT = ROOT
+        rendered = build.render()
+        for plugin in ("agent-guard", "imp"):
+            hooks = build.PLUGINS / plugin / "hooks"
+            self.assertEqual(rendered[hooks / "_kura_explain.py"], build.EXPLAINER.read_bytes())
+            self.assertIn(hooks / build.EXPLAINER_LICENSE.name, rendered)
+        self.assertNotIn(build.PLUGINS / "bashka" / "hooks" / "_kura_explain.py", rendered)
+
 
 class Installer(unittest.TestCase):
     def run_install(self, agent: str, home: Path, *extra: str):

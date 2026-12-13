@@ -9,6 +9,8 @@ Generated (committed, never edited by hand):
 - plugins/<p>/hooks/_kura_run.py           byte copy of lib/run.py (plugins are installed alone)
 - plugins/<p>/hooks/pydeps.txt             byte copy of lib/pydeps/<pydeps>.txt, the hash-locked
                                            Python packages its `pydeps = true` hooks import
+- plugins/<p>/hooks/_kura_explain.py       byte copy of lib/ask_explainer.py, with its license next
+                                           to it, when a hook sets `explain = true`
 - plugins/<p>/codex/agents/<a>.toml        Codex custom agent per agents/<a>.md (Codex plugins
                                            cannot ship agents: `mise run install:codex-agents`)
 - plugins/<p>/pi/agents/<a>.md             agent for pi's subagent extension (pi has no native
@@ -31,6 +33,8 @@ ROOT = Path(__file__).resolve().parents[1]
 PLUGINS = ROOT / "plugins"
 RUNNER = ROOT / "lib" / "run.py"
 PYDEPS = ROOT / "lib" / "pydeps"
+EXPLAINER = ROOT / "lib" / "ask_explainer.py"
+EXPLAINER_LICENSE = ROOT / "lib" / "LICENSE-gggodlin-cc-harness"
 OWNER = "charliie-dev"
 REPO_URL = "https://github.com/charliie-dev/kura"
 MARKETPLACE = "kura"
@@ -50,7 +54,7 @@ EVENTS = TOOL_EVENTS | {
     "Notification",
 }
 PLUGIN_KEYS = {"name", "version", "description", "keywords", "category", "license", "targets", "pydeps", "hook"}
-HOOK_KEYS = {"event", "matcher", "script", "args", "gate", "timeout", "agents", "pydeps"}
+HOOK_KEYS = {"event", "matcher", "script", "args", "gate", "timeout", "agents", "pydeps", "explain"}
 NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 
@@ -161,6 +165,10 @@ def load_plugin(d: Path) -> dict:
             raise BuildError(f"{where}: pydeps must be true or false")
         if h["pydeps"] and pydeps is None:
             raise BuildError(f"{where}: pydeps = true needs the plugin-level `pydeps` lock name")
+        if not isinstance(h.setdefault("explain", False), bool):
+            raise BuildError(f"{where}: explain must be true or false")
+        if h["explain"] and h["event"] != "PreToolUse":
+            raise BuildError(f"{where}: explain only applies to PreToolUse (it reads asks)")
 
     skills = []
     for manifest in sorted((d / "skills").glob("*/SKILL.md")):
@@ -207,6 +215,10 @@ def hook_command(h: dict) -> str:
     parts = ['python3 -IS "${CLAUDE_PLUGIN_ROOT}/hooks/_kura_run.py"', "--gate", h["gate"]]
     if h.get("agents"):
         parts += ["--agents", ",".join(h["agents"])]
+    if h.get("explain"):
+        # The outer runner normalizes the payload and rewrites the final answer per agent; the
+        # explainer runs the core in-process with the inner flags and reads any ask it returns.
+        parts += ["_kura_explain.py", "--gate", h["gate"]]
     if h["pydeps"]:
         parts.append("--pydeps")
     parts.append(h["script"])
@@ -336,6 +348,9 @@ def render() -> dict[Path, bytes]:
             out[d / "hooks" / "_kura_run.py"] = runner
         if s.get("pydeps"):
             out[d / "hooks" / "pydeps.txt"] = (PYDEPS / f"{s['pydeps']}.txt").read_bytes()
+        if any(h["explain"] for h in s["hook"]):
+            out[d / "hooks" / "_kura_explain.py"] = EXPLAINER.read_bytes()
+            out[d / "hooks" / EXPLAINER_LICENSE.name] = EXPLAINER_LICENSE.read_bytes()
         for a in s["_agents"]:
             if "codex" in s["targets"]:
                 out[d / "codex" / "agents" / f"{a['name']}.toml"] = codex_agent(a).encode()
@@ -355,7 +370,17 @@ def stale_outputs(rendered: dict[Path, bytes]) -> list[Path]:
     """Generated files left behind by a plugin that no longer produces them."""
     stale = []
     for d in PLUGINS.iterdir():
-        candidates = [d / rel for rel in (".claude-plugin/plugin.json", "hooks/hooks.json", "hooks/_kura_run.py", "hooks/pydeps.txt")]
+        candidates = [
+            d / rel
+            for rel in (
+                ".claude-plugin/plugin.json",
+                "hooks/hooks.json",
+                "hooks/_kura_run.py",
+                "hooks/pydeps.txt",
+                "hooks/_kura_explain.py",
+                f"hooks/{EXPLAINER_LICENSE.name}",
+            )
+        ]
         for gen_dir in (d / "codex" / "agents", d / "pi" / "agents"):
             if gen_dir.is_dir():
                 candidates += [f for f in gen_dir.iterdir() if f.is_file()]
