@@ -884,9 +884,315 @@ class OtherAgents(Fixture):
 class MovedAskRules(Fixture):
     """sudo and credential reads, formerly settings.json permissions.ask rules."""
 
-    def read(self, tool, **tool_input):
-        payload = {"tool_name": tool, "cwd": str(self.root), "tool_input": tool_input}
+    def read(self, tool, cwd=None, **tool_input):
+        # The fixture root holds the fake home, so a search from it is a search from
+        # above every credential folder; ordinary reads run from a project directory.
+        payload = {"tool_name": tool, "cwd": str(cwd or self.root), "tool_input": tool_input}
         return self.decision(None, payload=payload)
+
+    def project(self):
+        work = self.root / "work"
+        work.mkdir(exist_ok=True)
+        return work
+
+    def test_sudo_spellings_and_other_root_tools_ask(self):
+        self.check(
+            [
+                ("SUDO ls", "ask"),
+                ("xargs sudo rm < list", "ask"),
+                ("find . -name x -exec sudo rm {} +", "ask"),
+                ("builtin command sudo ls", "ask"),
+                ("env -S 'sudo ls'", "ask"),
+                ("exec -a x sudo ls", "ask"),
+                ("noglob sudo ls", "ask"),
+                ("=sudo ls", "ask"),
+                ("ls {sudo,x}", None),  # brace words get no literal: out of scope, see privilege()
+                ("su -c ls", "ask"),
+                ("su - root", "ask"),
+                ("doas ls", "ask"),
+                ("pkexec ls", "ask"),
+                ("run0 ls", "ask"),
+                (
+                    "osascript -e 'do shell script \"ls\" with administrator privileges'",
+                    "ask",
+                ),
+                (
+                    "osascript -e 'do shell script \"ls\" with administrator  privileges'",
+                    "ask",
+                ),
+                # sudo running a mention command still runs as root.
+                ("sudo echo hi", "ask"),
+                ("sudo which ls", "ask"),
+                ("sudo man -P 'sh -c id' ls", "ask"),
+                # -v/-V only looks up right after command.
+                ("command sudo rm -v /etc/x", "ask"),
+                ("command sudo sh -c 'id' -V", "ask"),
+                # xargs options with a separate value, and wrappers after a launcher.
+                ("xargs -I {} sudo rm {}", "ask"),
+                ("xargs -n 1 sudo kill", "ask"),
+                ("xargs -P 4 -n 1 sudo kill", "ask"),
+                ("xargs -L 1 sudo rm", "ask"),
+                ("find . -exec env sudo rm {} +", "ask"),
+                ("xargs env sudo rm", "ask"),
+                ("xargs command sudo rm", "ask"),
+                ("fd . -x env sudo rm", "ask"),
+                ("noglob env sudo ls", "ask"),
+                # Launchers that take a command line.
+                ("chronic sudo ls", "ask"),
+                ("caffeinate -i sudo ls", "ask"),
+                ("script -q /dev/null sudo ls", "ask"),
+                ("watch sudo ls", "ask"),
+                ("parallel sudo rm ::: a b", "ask"),
+                ("arch -arm64 sudo ls", "ask"),
+                ("gtimeout 5 sudo ls", "ask"),
+                # env spellings that hand over a command.
+                ("env -iS 'sudo ls'", "ask"),
+                ("env --split-string='sudo ls'", "ask"),
+                ("env -S 'A=1 sudo ls'", "ask"),
+                ("env -P /usr/bin sudo ls", "ask"),
+                ("exec -la x sudo ls", "ask"),
+                # xargs clusters ending in a value letter, and long forms without =.
+                ("xargs -0n 1 sudo rm", "ask"),
+                ("xargs -tI {} sudo rm {}", "ask"),
+                ("xargs -rn 1 sudo rm", "ask"),
+                ("xargs --max-args 1 sudo kill", "ask"),
+                # A launcher given a whole command line as one argument.
+                ("watch 'sudo ls'", "ask"),
+                ("parallel 'sudo rm {}' ::: a b", "ask"),
+                ("caffeinate -i bash -c 'sudo ls'", "ask"),
+                ("flock /tmp/l -c 'sudo ls'", "ask"),
+                # A launcher that starts another launcher.
+                ("xargs caffeinate sudo rm", "ask"),
+                ("noglob xargs sudo rm", "ask"),
+                ("setsid sudo ls", "ask"),
+                ("direnv exec . sudo ls", "ask"),
+                ("env -a x sudo ls", "ask"),
+                ("env -S '-i sudo ls'", "ask"),
+                # -I with its placeholder attached does not swallow the next word.
+                ("xargs -IFILE sudo rm FILE", "ask"),
+                ("xargs -Ipid sudo kill pid", "ask"),
+                ("xargs -Iargs sudo rm args", "ask"),
+                # Every simple command of a quoted command line.
+                ("watch 'cd /tmp && sudo ls'", "ask"),
+                ('watch "df -h | sudo tee /x"', "ask"),
+                ("watch 'A=1 sudo ls'", "ask"),
+                # GNU optional-value long options, quoted env strings, more launchers.
+                ("xargs --replace sudo rm {}", "ask"),
+                ("xargs env -S 'sudo rm'", "ask"),
+                ("hyperfine 'sudo ls'", "ask"),
+                # The time keyword takes only -p; GNU time's -o comes with the binary.
+                ("/usr/bin/time -o f sudo ls", "ask"),
+                ("gtime -o f sudo ls", "ask"),
+                # A shell's -c line under xargs or find -exec.
+                ("xargs -I{} sh -c 'sudo rm {}'", "ask"),
+                ("find . -name '*.log' -exec sh -c 'sudo rm \"$1\"' _ {} \\;", "ask"),
+                ("xargs -n1 bash -c 'sudo kill $0'", "ask"),
+                ("xargs -I{} bash -lc 'cd /tmp && sudo rm {}'", "ask"),
+                ("xargs xargs xargs xargs xargs xargs sudo rm", "ask"),
+            ]
+        )
+
+    def test_sudo_as_an_argument_is_only_a_mention(self):
+        self.check(
+            [
+                ("git grep -n sudo", None),
+                ("git log --grep sudo", None),
+                ("git checkout -b fix/sudo", None),
+                ("git add docs/sudo", None),
+                ("git commit -m 'guard: ask on /usr/bin/sudo'", None),
+                ("test -x /usr/bin/sudo", None),
+                ("hash sudo", None),
+                ("brew info sudo", None),
+                ("mkdir -p fixtures/sudo", None),
+                # time is a wrapper, not a launcher: its arguments stay mentions.
+                ("time rg sudo .", None),
+                ("time git grep -n sudo", None),
+                ("time ls /usr/bin/sudo", None),
+                ("time git commit -m 'sudo asks wherever it runs'", None),
+                ("xargs -I{} sh -c 'echo {} | grep sudo'", None),
+            ]
+        )
+
+    def test_mentioning_sudo_passes(self):
+        self.check(
+            [
+                ("command -pv sudo", None),
+                ("type sudo", None),
+                ("whereis sudo", None),
+                ("printf '%s\\n' sudo", None),
+                ("grep -rn SUDO docs/", None),
+                ('git commit -m "docs: explain sudo"', None),
+                ("osascript -e 'display notification \"done\"'", None),
+            ]
+        )
+
+    def credential_files(self):
+        for rel in (".aws/credentials", ".config/gh/hosts.yml", ".netrc", ".npmrc",
+                    ".config/claude/.credentials.json"):
+            path = self.home / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("x")
+
+    def test_searches_from_above_a_credential_folder_ask(self):
+        home = str(self.home)
+        self.credential_files()
+        for tool, tool_input, cwd in (
+            ("Grep", {"pattern": "oauth_token", "path": "~/.config/gh"}, None),
+            ("Grep", {"pattern": "password", "path": "~", "glob": ".netrc"}, None),
+            ("Grep", {"pattern": "_authToken", "glob": ".npmrc"}, self.home),
+            ("Grep", {"pattern": "secret", "path": "~"}, None),
+            # A directory's files are unknown: any glob may reach them.
+            ("Grep", {"pattern": "key", "path": "~", "glob": "*.py"}, None),
+            ("Grep", {"pattern": "token", "path": "~/.config/claude"}, None),
+            ("Glob", {"pattern": ".aws/*", "path": home}, None),
+            ("Glob", {"pattern": "~/{.aws,.ssh}/*"}, None),
+            # Glob lists that fnmatch cannot judge, or that hide the name in a brace group.
+            ("Grep", {"pattern": "x", "path": "~/.config/gh", "glob": "!*.md"}, None),
+            ("Grep", {"pattern": "x", "path": "~/.config/gh", "glob": "*.{yml,yaml}"}, None),
+            ("Grep", {"pattern": "x", "path": "~/.config/gh", "glob": " "}, None),
+            ("Grep", {"pattern": "x", "path": "~/.config/gh", "glob": ","}, None),
+            (
+                "Grep",
+                {"pattern": "x", "path": "~/.config/claude", "glob": "\\.credentials.json"},
+                None,
+            ),
+            (
+                "Grep",
+                {"pattern": "x", "path": "~/.config/claude", "glob": ".[^x]redentials.json"},
+                None,
+            ),
+            # The data volume holds all of /.
+            ("Grep", {"pattern": "x", "path": "/System/Volumes/Data"}, None),
+            ("Grep", {"pattern": "x", "path": "/System/Volumes"}, None),
+            # A brace group rg still expands but brace expansion leaves alone.
+            (
+                "Grep",
+                {"pattern": "x", "path": "~/.config/claude", "glob": ".credentials.{json}"},
+                None,
+            ),
+            (
+                "Grep",
+                {
+                    "pattern": "x",
+                    "path": "~/.config/claude",
+                    "glob": ".credentials.{j,a,b,c,d,e,f,g,h,i}{son,1,2,3,4,5,6,7,8,9}",
+                },
+                None,
+            ),
+        ):
+            with self.subTest(tool=tool, tool_input=tool_input):
+                self.assertEqual(self.read(tool, cwd=cwd, **tool_input), "ask")
+
+    def test_bash_credential_paths_compare_case_insensitively(self):
+        self.check([("cat ~/.KUBE/config", "ask"), ("cat ~/.Aws/credentials", "ask")])
+
+    def test_an_exception_path_passes_even_as_a_symlink_into_a_hidden_store(self):
+        # ~/.ssh/id_ed25519.pub links into sops-nix on the user's machines.
+        store = self.home / ".config/sops-nix/secrets"
+        store.mkdir(parents=True)
+        (store / "pub").write_text("ssh-ed25519 AAAA")
+        (self.home / ".ssh").mkdir()
+        (self.home / ".ssh/id_ed25519.pub").symlink_to(store / "pub")
+        self.assertIsNone(self.read("Read", file_path="~/.ssh/id_ed25519.pub"))
+        self.check([("cat ~/.ssh/id_ed25519.pub", None)])
+        # The store itself still asks.
+        self.assertEqual(self.read("Read", file_path=str(store / "pub")), "ask")
+
+    def test_a_symlinked_directory_under_an_exception_is_not_an_exception(self):
+        # ~/.ssh/config.d/h -> ~ makes config.d/h/.kube/config the kube config.
+        (self.home / ".kube").mkdir()
+        (self.home / ".kube/config").write_text("x")
+        (self.home / ".ssh/config.d").mkdir(parents=True)
+        (self.home / ".ssh/config.d/h").symlink_to(self.home)
+        self.assertEqual(self.read("Read", file_path="~/.ssh/config.d/h/.kube/config"), "ask")
+        self.check([("cat ~/.ssh/config.d/h/.kube/config", "ask")])
+        # A plain file inside config.d is still an ssh config file.
+        (self.home / ".ssh/config.d/work").write_text("Host x")
+        self.assertIsNone(self.read("Read", file_path="~/.ssh/config.d/work"))
+
+    def test_an_exception_directory_that_is_itself_a_symlink_gets_no_pass(self):
+        # config.d -> ~ makes config.d/.kube/config the kube config.
+        (self.home / ".kube").mkdir()
+        (self.home / ".kube/config").write_text("x")
+        (self.home / ".aws").mkdir()
+        (self.home / ".ssh").mkdir()
+        (self.home / ".ssh/config.d").symlink_to(self.home)
+        work = self.project()
+        self.assertEqual(self.read("Read", file_path="~/.ssh/config.d/.kube/config"), "ask")
+        self.assertEqual(
+            self.read("Grep", pattern="x", path="~/.ssh/config.d/.aws", cwd=work), "ask"
+        )
+
+    def test_a_link_under_an_exception_used_as_a_search_root_asks(self):
+        (self.home / ".aws").mkdir()
+        (self.home / ".ssh/config.d").mkdir(parents=True)
+        (self.home / ".ssh/config.d/awslink").symlink_to(self.home / ".aws")
+        work = self.project()
+        self.assertEqual(
+            self.read("Grep", pattern="x", path="~/.ssh/config.d/awslink", cwd=work), "ask"
+        )
+        self.assertEqual(
+            self.read("Glob", pattern="*", path="~/.ssh/config.d/awslink", cwd=work), "ask"
+        )
+
+    def test_a_symlinked_ssh_folder_is_the_same_folder(self):
+        real = self.home / "realssh"
+        real.mkdir()
+        (real / "id_test").write_text("x")
+        (self.home / ".ssh").symlink_to(real)
+        self.assertEqual(self.read("Read", file_path=str(real / "id_test")), "ask")
+        self.check([(f"cat {real}/id_test", "ask")])
+        # The exceptions follow the folder too.
+        (real / "config.d").mkdir()
+        (real / "config.d/work").write_text("Host x")
+        (real / "config").write_text("Include config.d/*")
+        self.assertIsNone(self.read("Read", file_path="~/.ssh/config.d/work"))
+        self.assertIsNone(self.read("Read", file_path=str(real / "config")))
+        self.check([("cat ~/.ssh/config.d/work", None)])
+
+    def test_bash_paths_climbing_out_of_an_exception_ask(self):
+        self.check(
+            [
+                ("cat ~/.ssh/config.d/../id_test", "ask"),
+                ("cat ~/.ssh/known_hosts/../id_test", "ask"),
+            ]
+        )
+
+    def test_searches_that_cannot_reach_credentials_pass(self):
+        work = self.project()
+        self.credential_files()
+        for tool, tool_input in (
+            # A single credential file is skipped when the glob or type excludes it.
+            ("Grep", {"pattern": "token", "path": "~/.config/claude", "glob": "*.md"}),
+            ("Grep", {"pattern": "token", "path": "~/.config/claude", "type": "py"}),
+            ("Grep", {"pattern": "x", "path": "~/.config/gh", "glob": "*.toml"}),
+            ("Grep", {"pattern": "token", "path": str(work)}),
+            # Glob lists names only: a pattern whose fixed part is above the folder.
+            ("Glob", {"pattern": "~/.a*/credentials"}),
+            # A credential path that does not exist holds nothing to read.
+            # (~/.config holds only single credential files here, all excluded by name.)
+            ("Grep", {"pattern": "x", "path": "~/.config", "glob": ".pypirc"}),
+        ):
+            with self.subTest(tool=tool, tool_input=tool_input):
+                self.assertIsNone(self.read(tool, cwd=work, **tool_input))
+
+    def test_the_data_volume_firmlink_is_the_same_path(self):
+        alias = f"/System/Volumes/Data{self.home}"
+        self.assertEqual(self.read("Read", file_path=f"{alias}/.kube/config"), "ask")
+        self.assertEqual(
+            self.read("Grep", pattern="x", path=f"{alias}/.aws", cwd=self.project()), "ask"
+        )
+
+    def test_more_credential_stores_ask(self):
+        for path in (
+            "~/.vault-token",
+            "~/.git-credentials",
+            "~/.azure/msal_token_cache.json",
+            "~/.config/claude/.credentials.json",
+            "~/.claude/.credentials.json",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(self.read("Read", file_path=path), "ask")
 
     def test_sudo_asks_wherever_it_leads_a_command(self):
         self.check(
@@ -938,6 +1244,7 @@ class MovedAskRules(Fixture):
 
     def test_ordinary_and_allowed_reads_pass(self):
         home = str(self.home)
+        work = self.project()
         for tool, tool_input in (
             ("Read", {"file_path": "~/.ssh/config"}),
             ("Read", {"file_path": "~/.ssh/known_hosts"}),
@@ -950,7 +1257,7 @@ class MovedAskRules(Fixture):
             ("Glob", {"pattern": "~/.config/**"}),
         ):
             with self.subTest(tool=tool, tool_input=tool_input):
-                self.assertIsNone(self.read(tool, **tool_input))
+                self.assertIsNone(self.read(tool, cwd=work, **tool_input))
 
     def test_a_read_without_input_asks(self):
         payload = {"tool_name": "Read", "cwd": str(self.root), "tool_input": "x"}

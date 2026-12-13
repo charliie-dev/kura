@@ -71,6 +71,9 @@ LOG_KEEP = 500
 MODEL = "haiku"
 TIMEOUT_S = 12
 MAX_SCRIPT_CHARS = 200_000
+MAX_SCRIPT_BYTES = 4 * MAX_SCRIPT_CHARS
+# Each field of the model's reading as shown in the dialog.
+MAX_FIELD_CHARS = 300
 SCRIPT_EXT = r"\.(?:m?js|cjs|ts|mts|py|sh|bash|zsh|rb)$"
 
 SYSTEM = (
@@ -211,6 +214,9 @@ def mask_input(value, secret=False):
 
 
 def read_scripts(paths, cwd):
+    """Each script's text, read only from a regular file and at most MAX_SCRIPT_BYTES:
+    a FIFO, device or huge file must not stall the wrapped hook past its timeout."""
+    import stat
     from pathlib import Path
 
     scripts = []
@@ -219,11 +225,16 @@ def read_scripts(paths, cwd):
         if not full.is_absolute():
             full = Path(cwd) / full
         try:
-            text = full.read_text(errors="replace")
+            if not stat.S_ISREG(os.stat(full).st_mode):
+                scripts.append({"path": path, "error": "不是一般檔案，沒有讀取"})
+                continue
+            with open(full, "rb") as handle:
+                raw = handle.read(MAX_SCRIPT_BYTES + 1)
         except OSError as err:
             scripts.append({"path": path, "error": err.strerror or type(err).__name__})
             continue
-        is_cut = len(text) > MAX_SCRIPT_CHARS
+        text = raw[:MAX_SCRIPT_BYTES].decode(errors="replace")
+        is_cut = len(raw) > MAX_SCRIPT_BYTES or len(text) > MAX_SCRIPT_CHARS
         scripts.append(
             {"path": path, "text": text[:MAX_SCRIPT_CHARS], "is_truncated": is_cut}
         )
@@ -282,20 +293,37 @@ def script_notes(scripts):
     return notes
 
 
+def clean_field(text):
+    """One line of the model's reply as shown in the dialog: control characters (escape
+    sequences, newlines that would fake a separate agent-guard line) become spaces, and
+    the length is capped."""
+    import re
+
+    flat = re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+", " ", text).strip()
+    if len(flat) > MAX_FIELD_CHARS:
+        flat = flat[: MAX_FIELD_CHARS - 1] + "…"
+    return flat
+
+
 def format_reading(r, scripts):
     lines = [
         f"【第三方判讀・{MODEL}】風險：{r['risk']}",
-        f"做什麼：{r['does']}",
-        f"碰到哪裡：{r['touches']}",
-        f"能否復原：{r['reversible']}",
-        f"字面與實際不符：{r['mismatch']}",
+        f"做什麼：{clean_field(r['does'])}",
+        f"碰到哪裡：{clean_field(r['touches'])}",
+        f"能否復原：{clean_field(r['reversible'])}",
+        f"字面與實際不符：{clean_field(r['mismatch'])}",
     ]
-    return "\n".join(lines + script_notes(scripts))
+    # Script notes carry file paths and import names from the scripts themselves, so they
+    # are flattened the same way (`require("./a\n\nagent-guard: …")`).
+    return "\n".join(lines + [clean_field(n) for n in script_notes(scripts)])
 
 
 def format_failure(why, scripts):
     return "\n".join(
-        [f"【第三方判讀失敗】{why}；請自己讀過指令再決定。", *script_notes(scripts)]
+        [
+            f"【第三方判讀失敗】{why}；請自己讀過指令再決定。",
+            *(clean_field(n) for n in script_notes(scripts)),
+        ]
     )
 
 

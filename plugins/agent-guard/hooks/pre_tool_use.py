@@ -28,9 +28,15 @@ Not covered: recursive copies of a directory whose own name lands it on a switch
 not an ask here.
 
 Moved from settings.json permissions.ask so the dialog can carry a reading (Claude Code shows
-a hook's reason only when no ask rule matches too): sudo among a command's leading wrappers
-asks (`command -v sudo` looks it up and passes), and Read, Grep or Glob of a credential path
-(CREDENTIAL_PATHS minus CREDENTIAL_EXCEPTIONS, see credential_read) asks.
+a hook's reason only when no ask rule matches too): sudo as any word of a command asks,
+case-insensitively, also behind xargs, find -exec, env -S, noglob or `exec -a`, and so do su
+and `osascript … with administrator privileges` (see Shell.privilege; `command -v sudo`,
+which, echo and read tools that only mention it pass). Read of a credential path
+(CREDENTIAL_PATHS minus CREDENTIAL_EXCEPTIONS) asks, and so does a Grep whose search root
+is inside one or above an existing one, or a Glob whose fixed prefix is inside one (see
+credential_read). Paths compare lexically, as realpath and without the
+/System/Volumes/Data firmlink, case-folded; human-controlled switch writes get the same
+firmlink check.
 
 Package runners (H9): one-shot runners (npx, bunx, pnpx, aubx, uvx, uv tool run, npm
 exec/x, pnpm dlx, yarn dlx, bun/aube x, nix shell, nix run, mise exec/x with a backend)
@@ -141,6 +147,7 @@ WRAPPERS = {
     "sudo",
     "nohup",
     "time",
+    "gtime",
     "timeout",
     "nice",
     "stdbuf",
@@ -165,6 +172,9 @@ WRAPPER_OPERANDS = {
     "timeout": {"-s", "--signal", "-k", "--kill-after"},
     "nice": {"-n", "--adjustment"},
     "stdbuf": {"-i", "-o", "-e"},
+    # GNU time (/usr/bin/time, gtime): -o FILE and -f FORMAT take a value.
+    "time": {"-o", "--output", "-f", "--format"},
+    "gtime": {"-o", "--output", "-f", "--format"},
 }
 # The first positional of timeout is the duration, not the command.
 POSITIONAL_PREFIX = {"timeout": 1}
@@ -315,6 +325,11 @@ CREDENTIAL_PATHS = [
     "~/.npmrc",
     "~/.pypirc",
     "~/.ssh",
+    "~/.vault-token",
+    "~/.azure",
+    "~/.git-credentials",
+    "~/.config/claude/.credentials.json",
+    "~/.claude/.credentials.json",
 ]
 # Readable inside the Claude Code sandbox on purpose (sandbox.filesystem.allowRead).
 CREDENTIAL_EXCEPTIONS = [
@@ -638,36 +653,429 @@ def claude_state_files():
 
 
 FILE_READ_TOOLS = {"Read", "Grep", "Glob"}
+# command -v, -V, -pv, -pV: look a name up without running it.
+SHORT_LOOKUP = re.compile(r"-p?[vV]")
+# Programs besides sudo that run a command as another user (privilege).
+ROOT_TOOLS = {"su", "doas", "pkexec", "run0"}
+# Wrappers unwrap() does not strip: their first non-option word is the program.
+EXTRA_WRAPPERS = {"noglob", "nocorrect", "builtin", "exec", "command", "nohup"}
+# Commands that run a command line given as their arguments, with options and operands
+# too varied to parse: any argument may be the program.
+LAUNCHERS = {
+    "chronic",
+    "caffeinate",
+    "script",
+    "watch",
+    "parallel",
+    "arch",
+    "gtimeout",
+    "coproc",
+    "ionice",
+    "taskpolicy",
+    "flock",
+    "unbuffer",
+    "sandbox-exec",
+    "setsid",
+    "gnice",
+    "direnv",
+    "hyperfine",
+}
+# Commands a launched line may start in turn, followed one level deeper.
+CHAINED_LAUNCHERS = LAUNCHERS | EXTRA_WRAPPERS | {
+    "xargs",
+    "gxargs",
+    "find",
+    "fd",
+    "fdfind",
+    "env",
+    "genv",
+}
+# Options that take the next word as a value: xargs short letters (also ending a
+# cluster such as -tI or -0n) and long forms written without `=`.
+XARGS_VALUE_LETTERS = set("InPLdsEaJRS")
+# --replace, --max-lines and --eof take their value only with `=` (GNU optional
+# arguments), so a bare one consumes nothing.
+XARGS_LONG_VALUES = {
+    "--max-args",
+    "--max-procs",
+    "--max-chars",
+    "--delimiter",
+    "--arg-file",
+}
+ENV_VALUE_OPTIONS = {"-P", "-u", "-C", "-a", "--unset", "--chdir", "--argv0"}
+ASSIGNMENT_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def program_words(tail):
+    """The wrappers and program word at the start of a launched command line: unwrap()
+    strips env, nice, timeout and friends, so `env sudo rm x` gives env and sudo."""
+    if not tail:
+        return []
+    name, rest = unwrap(tail)
+    if name is None:
+        return tail[:1]
+    return tail[: len(tail) - len(rest)]
+
+
+def launch_line(tail, depth):
+    """Program words of a launched command line, following a launcher it starts in turn
+    (`xargs caffeinate sudo rm`, `noglob xargs sudo rm`)."""
+    if depth >= MAX_NESTING:
+        # Too deep to follow: every word may be the program.
+        return [w for w in tail if w is not None]
+    found = program_words(tail)
+    if not found:
+        return found
+    program = found[-1]
+    if program and any(c.isspace() for c in program):
+        # unwrap() took a quoted string (env -S 'sudo rm') as the program.
+        for segment in command_segments(program):
+            found += launch_line(segment, depth + 1)
+        return found
+    if program and posixpath.basename(program).casefold() in SHELLS:
+        # `xargs -I{} sh -c 'sudo rm {}'`, `find … -exec bash -c '…' _ {} \;`: the -c
+        # string is the command line the shell runs.
+        rest = tail[len(found) :]
+        for index, word in enumerate(rest[:-1]):
+            if word is None or not word.startswith("-") or word.startswith("--"):
+                break
+            if "c" in word[1:] and rest[index + 1] is not None:
+                for segment in command_segments(rest[index + 1]):
+                    found += launch_line(segment, depth + 1)
+                break
+    base = posixpath.basename(program).casefold() if program else None
+    if base in CHAINED_LAUNCHERS:
+        first = posixpath.basename(tail[0]).casefold() if tail[0] else None
+        found += launched_programs(first, base, tail, tail[len(found) :], depth + 1)
+    return found
+
+
+def option_takes_value(arg, letters, long_options):
+    """Whether a launcher option consumes the next word: a long option in the set
+    written without `=`, or a short cluster whose first value letter is its last
+    character (`-tI {}`, `-0n 1`). `-IFILE` carries its value: the letters after the
+    first value letter are the value, not more options."""
+    if arg.startswith("--"):
+        return arg in long_options
+    for index, char in enumerate(arg[1:], start=1):
+        if char in letters:
+            return index == len(arg) - 1
+    return False
+
+
+def command_segments(text):
+    """The simple commands of a quoted command line (`cd /tmp && sudo ls`,
+    `df -h | sudo tee x`), split on && || ; | & with leading NAME=value words dropped."""
+    segments = []
+    for part in re.split(r"&&|\|\||[;|&\n]", text):
+        tokens = part.split()
+        while tokens and ASSIGNMENT_WORD.match(tokens[0]):
+            tokens.pop(0)
+        if tokens:
+            segments.append(tokens)
+    return segments
+
+
+def launched_programs(first, base, words, args, depth=0):
+    """Words naming the program a launcher runs: xargs's command, find -exec/-ok,
+    fd -x/-X/--exec(-batch), an unknown wrapper's first operand, env's command (-S
+    string, --split-string, after -P DIR), and every argument of a launcher that takes a
+    command line (chronic, watch, …), plus the first word of any argument that holds a
+    whole command string (`watch 'sudo ls'`, `flock f -c 'sudo ls'`)."""
+    found = []
+    if base in {"xargs", "gxargs"}:
+        index = 0
+        while index < len(args):
+            a = args[index]
+            if a is None:
+                break
+            if a.startswith("-"):
+                index += 2 if option_takes_value(a, XARGS_VALUE_LETTERS, XARGS_LONG_VALUES) else 1
+                continue
+            found += launch_line(args[index:], depth)
+            break
+    if base in {"find", "fd", "fdfind"}:
+        for index, a in enumerate(args[:-1]):
+            if a in {"-exec", "-execdir", "-ok", "-okdir", "--exec", "--exec-batch"} or (
+                base != "find" and a is not None and FD_EXEC_CLUSTER.fullmatch(a)
+            ):
+                found += launch_line(args[index + 1 :], depth)
+    # unwrap() strips some launchers itself (`time -o f sudo ls` leaves base `f`), so the
+    # raw first word counts too.
+    launcher_args = (
+        args if base in LAUNCHERS else words[1:] if first in LAUNCHERS else None
+    )
+    if launcher_args is not None:
+        # Their options and operands vary; any argument may be the program, and a
+        # quoted argument may be a whole command line.
+        for index, a in enumerate(launcher_args):
+            if a is None:
+                continue
+            found.append(a)
+            if any(c.isspace() for c in a):
+                for segment in command_segments(a):
+                    found += launch_line(segment, depth)
+            elif posixpath.basename(a).casefold() in CHAINED_LAUNCHERS:
+                found += launch_line(launcher_args[index:], depth)
+
+    def walk(wrapper, sequence):
+        # Nested wrappers (`builtin command sudo x`); exec's -a NAME takes a value.
+        skip = False
+        for index, a in enumerate(sequence):
+            if skip:
+                skip = False
+                continue
+            if a is None:
+                return
+            if a.startswith("-"):
+                # exec -a NAME, also clustered (`exec -la NAME`).
+                skip = wrapper == "exec" and not a.startswith("--") and a.endswith("a")
+                continue
+            name = posixpath.basename(a).casefold()
+            if name not in EXTRA_WRAPPERS:
+                # Hand the rest on: `noglob env sudo ls`, `noglob xargs sudo rm`.
+                found.extend(launch_line(sequence[index:], depth))
+                return
+            found.append(a)
+            wrapper = name
+
+    if base in EXTRA_WRAPPERS:
+        walk(base, args)
+    if first in EXTRA_WRAPPERS and words is not args:
+        # unwrap() may have taken `exec -a x sudo` apart at the wrong word.
+        walk(first, words[1:])
+    if first in {"env", "genv"} or base in {"env", "genv"}:
+        start = 1 if first in {"env", "genv"} else len(words) - len(args)
+        index = start
+        while index < len(words):
+            w = words[index]
+            if w is None:
+                break
+            text = None
+            if w.startswith("--split-string"):
+                text = w.partition("=")[2] or (
+                    words[index + 1] if index + 1 < len(words) else None
+                )
+            elif w.startswith("-") and not w.startswith("--") and "S" in w:
+                # -S STRING, -iS STRING, -S'STRING'.
+                attached = w[w.index("S") + 1 :]
+                text = attached or (words[index + 1] if index + 1 < len(words) else None)
+            if text is not None:
+                tokens = [
+                    t for t in text.split() if not ASSIGNMENT_WORD.match(t) and not t.startswith("-")
+                ]
+                found += launch_line(tokens, depth)
+                break
+            if w in ENV_VALUE_OPTIONS:
+                index += 2
+                continue
+            if w.startswith("-") or ASSIGNMENT_WORD.match(w):
+                index += 1
+                continue
+            # env -P /usr/bin sudo ls: the first plain word is the program.
+            found += launch_line(words[index:], depth)
+            break
+    return found
 
 
 def credential_read(tool, tool_input, cwd, decisions):
     """Read, Grep and Glob of a credential file ask (formerly the settings rules
-    Read(~/.aws/**) and friends, moved here so the dialog can carry a reading). Checked:
-    Read's file_path, Grep's and Glob's path, and a Glob pattern that is absolute or starts
-    with ~. Both the lexical path and its realpath are compared, case-folded. Not covered:
-    a search rooted above a credential folder (`Grep path=~`), which the old rules missed too."""
+    Read(~/.aws/**) and friends, moved here so the dialog can carry a reading).
+
+    Read: file_path inside a credential path (CREDENTIAL_PATHS minus
+    CREDENTIAL_EXCEPTIONS). Grep: its search root (path, else the cwd) inside a
+    credential path, or above one (`path=~/.config/gh`, `path=~`, cwd ~ with
+    `glob=.npmrc`): Grep searches hidden files, so a search from an ancestor reaches the
+    credentials whatever its glob says. Glob lists names only, so it asks when the fixed
+    part of its pattern (joined to path or the cwd, after brace expansion, cut at a whole
+    path segment) lies inside a credential path. Every path is compared lexically, as its
+    realpath and without the /System/Volumes/Data firmlink, case-folded."""
     if not isinstance(tool_input, dict):
         decisions.ask(f"{tool} has no input to check")
         return
-    raws = [tool_input.get(k) for k in ("file_path", "path")]
-    pattern = tool_input.get("pattern") if tool == "Glob" else None
-    if isinstance(pattern, str) and (pattern.startswith(("/", "~/")) or pattern == "~"):
-        # The fixed part of the pattern, before its first wildcard.
-        raws.append(re.split(r"[*?\[{]", pattern, maxsplit=1)[0].rstrip("/") or "/")
-    roots = [expand_home(p).casefold() for p in CREDENTIAL_PATHS]
-    allowed = [expand_home(p).casefold() for p in CREDENTIAL_EXCEPTIONS]
+    roots = credential_roots()
+    allowed = credential_exceptions()
 
     def under(path, prefixes):
         return any(path == r or path.startswith(r + "/") for r in prefixes)
 
-    for raw in raws:
-        if not isinstance(raw, str) or not raw:
-            continue
+    def inside(raw):
         lexical = tool_path(raw, cwd)
-        for path in {lexical.casefold(), os.path.realpath(lexical).casefold()}:
-            if under(path, roots) and not under(path, allowed):
-                decisions.ask(f"{tool} reads {raw}, a credential path")
-                return
+        if exception_holds(lexical):
+            # The path as written is an exception (~/.ssh/id_ed25519.pub), even when it
+            # is a symlink into a hidden store such as sops-nix.
+            return False
+        return any(
+            under(p, roots) and not under(p, allowed) for p in path_aliases(lexical)
+        )
+
+    def reachable(root):
+        """Whether Grep's filters can reach a credential root below its search root.
+        A directory's files are unknown, so any filter may match them; a single file
+        (.npmrc, .credentials.json) is skipped when a glob or type filter excludes its
+        name. A credential path that does not exist holds nothing to read (macOS keeps
+        the Claude Code login in the Keychain, not .credentials.json)."""
+        if not os.path.lexists(root):
+            return False
+        if os.path.isdir(root):
+            return True
+        name = posixpath.basename(root)
+        globs = tool_input.get("glob")
+        if isinstance(globs, str) and globs:
+            if re.search(r"[!\\]|\[\^", globs):
+                # Negation (`!*.md`), escapes and negated classes: fnmatch cannot tell
+                # what they let through, so assume the file is reached.
+                return True
+            patterns = [
+                g
+                for p in split_outside_braces(globs)
+                for g in expand_braces(p)
+                if g.strip()
+            ]
+            if not patterns or any("{" in g or "}" in g for g in patterns):
+                # A brace group left unexpanded (`{json}` with one option, or past the
+                # expansion limit) is still an alternation to rg.
+                return True
+            return any(
+                fnmatch.fnmatchcase(name, posixpath.basename(g).casefold())
+                or fnmatch.fnmatchcase(root, g.casefold())
+                for g in patterns
+            )
+        kind = tool_input.get("type")
+        if isinstance(kind, str) and kind:
+            return kind.casefold() in CREDENTIAL_FILE_TYPES
+        return True
+
+    def above(raw):
+        lexical = tool_path(raw, cwd)
+        return any(
+            any(r.startswith(p.rstrip("/") + "/") and reachable(r) for r in roots)
+            for p in path_aliases(lexical)
+        )
+
+    if tool == "Read":
+        raw = tool_input.get("file_path")
+        if isinstance(raw, str) and raw and inside(raw):
+            decisions.ask(f"Read reads {raw}, a credential path")
+        return
+    path = tool_input.get("path")
+    search_root = path if isinstance(path, str) and path else (cwd or os.getcwd())
+    if tool == "Grep":
+        if inside(search_root):
+            decisions.ask(f"Grep searches {search_root}, a credential path")
+        elif above(search_root):
+            decisions.ask(
+                f"Grep searches {search_root}, which holds credential files "
+                "(Grep reads hidden files too)"
+            )
+        return
+    # Glob
+    if inside(search_root):
+        decisions.ask(f"Glob lists {search_root}, a credential path")
+        return
+    pattern = tool_input.get("pattern")
+    if not isinstance(pattern, str) or not pattern:
+        return
+    for expanded in expand_braces(pattern):
+        fixed = glob_fixed_prefix(expanded)
+        if not fixed:
+            continue
+        if not (fixed.startswith(("/", "~/")) or fixed == "~"):
+            fixed = posixpath.join(search_root, fixed)
+        if inside(fixed):
+            decisions.ask(f"Glob lists {pattern}, a credential path")
+            return
+
+
+def split_outside_braces(text):
+    """Grep's glob list split on whitespace and commas, except commas inside a brace
+    group (`*.{yml,yaml}` stays one pattern)."""
+    parts, current, depth = [], [], 0
+    for char in text:
+        if char == "{":
+            depth += 1
+        elif char == "}" and depth:
+            depth -= 1
+        if depth == 0 and (char == "," or char.isspace()):
+            if current:
+                parts.append("".join(current))
+            current = []
+            continue
+        current.append(char)
+    if current:
+        parts.append("".join(current))
+    return parts
+
+
+def exception_holds(lexical):
+    """Whether a normalised absolute path is exactly a CREDENTIAL_EXCEPTIONS entry as
+    written. Such a file may link anywhere (~/.ssh/id_ed25519.pub into sops-nix). A path
+    below an entry (config.d/x) gets no literal pass: its realpath is checked like any
+    other, so config.d -> ~ or config.d/h -> ~/.aws still reaches the credentials."""
+    folded = lexical.casefold()
+    return any(folded == expand_home(entry).casefold() for entry in CREDENTIAL_EXCEPTIONS)
+
+
+def credential_exceptions():
+    """CREDENTIAL_EXCEPTIONS case-folded, also under their real parent directory: with
+    ~/.ssh -> ~/realssh, ~/realssh/config.d/work is still an ssh config file. The last
+    component is not followed, so id_ed25519.pub linking into sops-nix does not make the
+    sops-nix file an exception."""
+    paths = set()
+    for entry in CREDENTIAL_EXCEPTIONS:
+        path = expand_home(entry)
+        paths.add(path.casefold())
+        real_parent = os.path.realpath(posixpath.dirname(path))
+        paths.add(posixpath.join(real_parent, posixpath.basename(path)).casefold())
+    return sorted(paths)
+
+
+def credential_roots():
+    """CREDENTIAL_PATHS case-folded, also as realpath: a symlinked ~/.ssh
+    (-> ~/realssh) makes ~/realssh/id_x the same key."""
+    roots = set()
+    for entry in CREDENTIAL_PATHS:
+        path = expand_home(entry)
+        roots.add(path.casefold())
+        roots.add(os.path.realpath(path).casefold())
+    return sorted(roots)
+
+
+def glob_fixed_prefix(pattern):
+    """The leading path segments of a glob that hold no wildcard: `~/.aws/*` gives
+    `~/.aws`, `~/.a*/credentials` gives `~`, `src/x.py` gives `src/x.py`."""
+    fixed = []
+    for segment in pattern.split("/"):
+        if re.search(r"[*?\[{]", segment):
+            break
+        fixed.append(segment)
+    joined = "/".join(fixed)
+    if pattern.startswith("/") and not joined:
+        return "/"
+    return joined
+
+
+# rg --type names whose globs can match a credential file (.credentials.json,
+# config.json, hosts.yml); any other type skips a single credential file.
+CREDENTIAL_FILE_TYPES = {"json", "yaml", "config", "all"}
+
+# macOS firmlink: /System/Volumes/Data/Users/x is /Users/x.
+FIRMLINK = "/system/volumes/data"
+
+
+def path_aliases(path):
+    """Case-folded spellings of one absolute path: lexical, realpath, and both without
+    the /System/Volumes/Data firmlink prefix."""
+    found = set()
+    for candidate in {path, os.path.realpath(path)}:
+        folded = candidate.casefold().rstrip("/") or "/"
+        found.add(folded)
+        if folded.startswith(FIRMLINK + "/"):
+            found.add(folded[len(FIRMLINK) :])
+        elif folded == FIRMLINK or FIRMLINK.startswith(folded + "/"):
+            # /System/Volumes/Data (or /System/Volumes) holds all of /.
+            found.add("/")
+    return found
 
 
 def tool_path(raw, cwd):
@@ -695,8 +1103,14 @@ def human_switch(path):
     config = claude_dir().casefold()
     state_files = claude_state_files()
     roots = [expand_home(root).casefold() for root in SWITCH_DIRS]
+    candidates = set()
     for candidate in {path, real}:
         folded = candidate.casefold()
+        candidates.add(folded)
+        # /System/Volumes/Data/Users/x/.claude/settings.json is the same file.
+        if folded.startswith(FIRMLINK + "/"):
+            candidates.add(folded[len(FIRMLINK) :])
+    for folded in candidates:
         parent, name = posixpath.split(folded)
         if name in SETTINGS_NAMES and (
             parent == config or posixpath.basename(parent) == ".claude"
@@ -1190,15 +1604,66 @@ class Shell:
         finally:
             self.nesting -= 1
 
+    @staticmethod
+    def privilege(words, name, args):
+        """The reason to ask when a command runs something as root, else None.
+
+        sudo in a position that runs a program, compared case-insensitively (APFS finds
+        /usr/bin/SUDO) and after zsh `=sudo`: a leading wrapper or the command itself
+        (`sudo x`, `env A=1 sudo x`, `sudo echo hi`, `command sudo x`), or the program
+        that xargs (value options skipped), find -exec, fd -x, noglob/builtin/exec -a or
+        env (-S, --split-string, -P DIR) runs, with wrappers after it unwrapped
+        (`xargs env sudo rm`); any argument of a launcher that takes a command line
+        (LAUNCHERS: chronic, caffeinate, script, watch, parallel, arch, …). su, doas,
+        pkexec, run0 and `osascript … with administrator privileges` too. Arguments
+        anywhere else only mention it and pass (`which sudo`, `command -v sudo`,
+        `git checkout -b fix/sudo`, `rg sudo`). Not covered: a command word built by
+        brace expansion or at run time (`{sudo,ls}`, `su${x}do`), sudo inside code a
+        here-string hands to a shell (`bash <<< 'sudo x'`), and
+        AppleScript or JXA asking for privileges another way. Formerly the settings rule
+        Bash(sudo:*)."""
+        if not words:
+            return None
+        # unwrap() strips wrappers such as command and env, so look at the raw first word:
+        # `command -v sudo` looks a name up, `command sudo rm -v x` runs it.
+        first = posixpath.basename(words[0]).casefold() if words[0] else None
+        if first == "command" and len(words) > 1 and words[1] and SHORT_LOOKUP.fullmatch(words[1]):
+            return None
+        base = posixpath.basename(name).casefold() if name else None
+        # Words that name a program to run: the leading wrappers and the command itself,
+        # plus what xargs, find -exec, fd -x, a wrapper unwrap() does not know (noglob,
+        # builtin, exec -a) or env -S launches. Arguments elsewhere only mention it
+        # (`which sudo`, `git checkout -b fix/sudo`, `rg sudo`).
+        launched = list(words if name is None else words[: len(words) - len(args)])
+        launched += launched_programs(first, base, words, args)
+        root_tool = None
+        for word in launched:
+            if word is None:
+                continue
+            for expanded in expand_braces(word):
+                program = posixpath.basename(expanded.lstrip("=")).casefold()
+                if program == "sudo":
+                    return "sudo runs a command as root"
+                if program in ROOT_TOOLS and root_tool is None:
+                    root_tool = program
+        if root_tool:
+            return f"{root_tool} runs a command as another user"
+        if base == "osascript" and any(
+            a is not None
+            and re.search(r"administrator\s*privileges", a, re.IGNORECASE)
+            for a in args
+        ):
+            return "osascript asks for administrator privileges"
+        return None
+
     def local(self, words, assignments, redirects, data, words_seen):
         name, args = unwrap(words)
         # sudo anywhere among the leading wrappers (`sudo x`, `env A=1 sudo x`, `timeout 5 sudo
         # x`, a bare `sudo -v`): formerly the settings rule Bash(sudo:*), moved here so the
         # dialog can carry a reading.
-        prefix = words if name is None else words[: len(words) - len(args) - 1]
-        looks_up = words[:1] == ["command"] and words[1:2] in (["-v"], ["-V"])
-        if not looks_up and any(w is not None and posixpath.basename(w) == "sudo" for w in prefix):
-            self.decisions.ask("sudo runs a command as root")
+        root = self.privilege(words, name, args)
+        if root:
+            self.decisions.ask(root)
         if name is None:
             # `exec 3> f`, `exec >f` and a command named only at run time still open
             # their redirects.
@@ -1902,8 +2367,10 @@ class Shell:
     # -- H7: credentials -------------------------------------------------------------------
 
     def credentials(self, base, args):
-        roots = [expand_home(p) for p in CREDENTIAL_PATHS]
-        allowed = [expand_home(p) for p in CREDENTIAL_EXCEPTIONS]
+        # Case-folded and without the firmlink, like credential_read: `cat ~/.KUBE/config`
+        # and /System/Volumes/Data/Users/x/.aws are the real files.
+        roots = credential_roots()
+        allowed = credential_exceptions()
 
         def under(path, prefixes):
             return any(path == r or path.startswith(r + "/") for r in prefixes)
@@ -1914,8 +2381,16 @@ class Shell:
             path = arg.split("=", 1)[-1] if arg.startswith("-") else arg
             path = expand_home(path)
             if not path.startswith("/") and self.cwd is not None:
-                path = posixpath.normpath(posixpath.join(self.cwd, path))
-            if under(path, roots) and not under(path, allowed):
+                path = posixpath.join(self.cwd, path)
+            if not path.startswith("/"):
+                continue
+            # `~/.ssh/config.d/../id_x` is ~/.ssh/id_x, as Read sees it.
+            path = posixpath.normpath(path)
+            if exception_holds(path):
+                continue
+            if any(
+                under(p, roots) and not under(p, allowed) for p in path_aliases(path)
+            ):
                 self.decisions.ask(f"{base} touches credential path {arg}")
                 return
         operands = [a for a in args if a is not None and not a.startswith("-")]
