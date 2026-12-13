@@ -261,7 +261,7 @@ class Installers(Fixture):
         self.assertIsNone(self.decision(None, payload=payload))
 
     def test_any_other_sandbox_flag_value_asks(self):
-        for value in ("true", 1, "yes"):
+        for value in ("true", 1, "yes", 0, 0.0):
             payload = {
                 "tool_name": "Bash",
                 "cwd": str(self.root),
@@ -298,6 +298,149 @@ class Installers(Fixture):
 
     def test_interactive_nix_shell_passes(self):
         self.check([("nix shell nixpkgs#jq", None)])
+
+    def test_nix_run_arguments_belong_to_the_program(self):
+        self.check(
+            [
+                # Every word after the installable is the program's, with or without --.
+                ("nix run nixpkgs#terraform apply", "ask"),
+                ("nix run nixpkgs#openssh prod-db reboot", "ask"),
+                # nix options after the installable are still nix's until --.
+                ("nix run nixpkgs#hello --greeting hi", None),
+                ("nix run nixpkgs#terraform --inputs-from . -- apply", "ask"),
+                (
+                    "nix run nixpkgs#terraform --extra-experimental-features "
+                    "'nix-command flakes' -- apply",
+                    "ask",
+                ),
+                (
+                    "nix run nixpkgs#terraform --override-input nixpkgs "
+                    "github:NixOS/nixpkgs -- destroy",
+                    "ask",
+                ),
+                # Value options (in the tables or not) cannot hide the words after --.
+                ("nix run nixpkgs#terraform --keep AWS_PROFILE -- apply", "ask"),
+                ("nix run nixpkgs#terraform --set-env-var TF_LOG debug -- apply", "ask"),
+                (
+                    "nix run nixpkgs#terraform --extra-substituters "
+                    "https://cache.example.org -- apply",
+                    "ask",
+                ),
+                ("nix run nixpkgs#terraform --some-new-option v -- destroy", "ask"),
+                # Package names that differ from the program.
+                ("nix run nixpkgs#awscli2 -- s3 rm s3://b/k", "ask"),
+                ("nix run nixpkgs#google-cloud-sdk -- projects delete x", "ask"),
+                ("nix run nixpkgs#opentofu -- destroy", "ask"),
+                # Options with values before the installable.
+                ("nix run --system x86_64-linux nixpkgs#terraform -- apply", "ask"),
+                ("nix run --option sandbox false nixpkgs#terraform apply", "ask"),
+                # A flake without an attribute runs an unnamed default app.
+                ("nix run github:owner/repo", "ask"),
+            ]
+        )
+
+    def test_nix_develop_is_a_project_shell_not_a_runner(self):
+        # Like nix-shell without -p: what it runs is checked, the shell itself passes,
+        # inside or outside the sandbox and under other agents.
+        self.check(
+            [
+                ("nix develop -c terraform apply", "ask"),
+                ("nix develop -c cargo test", None),
+                ("nix develop", None),
+                ("nix develop <<'EOF'\nterraform apply\nEOF", "ask"),
+            ]
+        )
+        for command in ("nix develop -c cargo test", "nix develop"):
+            with self.subTest(command=command):
+                self.assertIsNone(self.unsandboxed(command))
+                self.assertIsNone(self.decision(command, extra_env={"KURA_AGENT": "pi"}))
+        self.assertEqual(self.unsandboxed("nix develop -c terraform apply"), "ask")
+
+    def test_stdin_fed_to_a_launched_shell_is_checked(self):
+        self.check(
+            [
+                ("nix shell nixpkgs#terraform -c bash <<'EOF'\nterraform apply\nEOF", "ask"),
+                ("npx -p x bash <<'EOF'\nterraform apply\nEOF", "ask"),
+                ("mise x npm:foo -- bash <<'EOF'\nterraform apply\nEOF", "ask"),
+                # An interactive shell with no command reads the heredoc.
+                ("nix shell nixpkgs#terraform <<'EOF'\nterraform apply\nEOF", "ask"),
+                ("nix shell nixpkgs#jq <<'EOF'\njq --version\nEOF", None),
+                ("nix shell nixpkgs#jq < script.sh", "ask"),
+            ]
+        )
+
+    def test_runner_spellings_that_hide_the_program_or_a_shell_string(self):
+        self.check(
+            [
+                # -- keeps the version strip.
+                ("npx -- terraform@1 destroy", "ask"),
+                ("npm exec -- terraform@1 destroy", "ask"),
+                ("npx -- npm@10 i -g foo", "ask"),
+                # mise exec -c runs a shell string.
+                ("mise x aqua:hashicorp/terraform -c 'terraform destroy'", "ask"),
+                ("mise exec --command 'terraform destroy'", "ask"),
+                ("mise x aqua:jqlang/jq -c 'jq --version'", None),
+                # Shell-string option spellings.
+                ("npx -yc 'terraform destroy'", "ask"),
+                ("npx --cal 'terraform destroy'", "ask"),
+                ("pnpm --shell-mode dlx 'terraform destroy'", "ask"),
+                # uvx index options take a value.
+                ("uvx --index-url https://pypi.org/simple --from awscli aws s3 rm s3://b/k", "ask"),
+            ]
+        )
+
+    def test_global_options_before_the_subcommand(self):
+        self.check(
+            [
+                ("pnpm --filter web add lodash", "ask"),
+                ("npm --prefix web install lodash", "ask"),
+                ("yarn workspace web add lodash", "ask"),
+                ("uv --directory svc add httpx", "ask"),
+                ("nix --extra-experimental-features 'nix-command flakes' profile install nixpkgs#hello", "ask"),
+                ("mise -C infra x -- terraform destroy", "ask"),
+                ("pnpm --filter web install", None),
+                ("npm --prefix web ci", None),
+            ]
+        )
+        for command in (
+            "nix --extra-experimental-features 'nix-command flakes' run nixpkgs#hello",
+            "mise -C infra x npm:foo -- foo",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.unsandboxed(command), "ask")
+
+    def test_more_one_shot_runners(self):
+        self.check(
+            [
+                ("npm create vite@latest app", None),
+                ("pnpm create vite", None),
+                ("yarn create vite", None),
+                ("bun create vite", None),
+                ("npm init vite", None),
+                ("uv run --with requests python x.py", None),
+                ("uv run --with awscli aws s3 rm s3://b/k", "ask"),
+                ("uv run -w awscli aws s3 rm s3://b/k", "ask"),
+                ("npm init -w packages/a -y", None),
+                ("nix-shell --run 'terraform apply'", "ask"),
+                ("nix-shell --run 'jq --version'", None),
+                # A bare npm init only writes package.json; uv run alone is a local run.
+                ("npm init", None),
+                ("uv run pytest", None),
+            ]
+        )
+        for command in ("npm create vite@latest app", "pnpm create vite", "uv run --with requests python x.py"):
+            with self.subTest(command=command):
+                self.assertEqual(self.unsandboxed(command), "ask")
+        # Only uv's own options before the command count: the command's -w or --with
+        # is its own (gunicorn workers, mkdocs watch).
+        for command in (
+            "uv run gunicorn -w 4 app:app",
+            "uv run mkdocs serve -w docs",
+            "uv run pytest --with foo",
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(self.decision(command))
+                self.assertIsNone(self.unsandboxed(command))
 
     def test_persistent_installs_still_ask(self):
         self.check(
