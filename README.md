@@ -110,7 +110,15 @@ gate = "security"                  # security: undecidable cases deny; advisory:
 timeout = 10
 # agents = ["grok"]                # run only under these agents (default: all)
 # pydeps = true                    # import the plugin-level `pydeps = "<lock>"` packages
+# explain = true                   # PreToolUse only: append the ask explainer's reading to asks
 ```
+
+`explain = true` copies `lib/ask_explainer.py` into the plugin as `hooks/_kura_explain.py` (with its
+license next to it) and runs the core through it. In Claude Code every `ask` the core returns gets
+a short Haiku reading of the call (`claude -p --model haiku --safe-mode`, at most 12 seconds); other
+decisions pass through untouched, and `~/.local/state/agent-hooks/ask-explainer.disabled` turns it
+off. Claude Code shows a hook's reason only when that hook is the dialog's sole cause, so an ask a
+`permissions.ask` rule also matches, or an unsandboxed Bash call, shows no reading.
 
 A security gate's hooks.json entry also gets `"onFailure": "block"`: Claude Code (2.1.295 and
 later) and Codex then block the call when the hook cannot start, crashes or times out. Grok ignores

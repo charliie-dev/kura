@@ -1,4 +1,4 @@
-"""hooks/ask_explainer.py: the Haiku reading appended to agent-guard asks.
+"""hooks/_kura_explain.py (built from lib/ask_explainer.py): the Haiku reading appended to agent-guard asks.
 
 claude is a stub (ASK_EXPLAINER_CLAUDE) that records its argv and answers with a fixed reading. Fake
 gates are cores run through the kura runner exactly as the wrapper starts pre_tool_use.py; the last
@@ -77,7 +77,7 @@ class Wrapper(unittest.TestCase):
     def run_wrapper(self, core, payload=None, raw=None, extra_env=None):
         payload = payload or {"tool_name": "Bash", "tool_input": {"command": "ls"}, "cwd": str(self.tmp)}
         return subprocess.run(
-            [sys.executable, "-IS", str(RUNNER), "--gate", "security", "ask_explainer.py", "--gate", "security", core],
+            [sys.executable, "-IS", str(RUNNER), "--gate", "security", "_kura_explain.py", "--gate", "security", core],
             input=raw if raw is not None else json.dumps(payload).encode(),
             capture_output=True,
             env={**self.env, **(extra_env or {})},
