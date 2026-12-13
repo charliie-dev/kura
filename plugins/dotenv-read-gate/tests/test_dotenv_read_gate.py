@@ -14,6 +14,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -819,6 +820,145 @@ class DotenvReadGateTest(unittest.TestCase):
                     self.assertAllowed(payload)
                 else:
                     self.assertDenied(payload)
+
+    def assertAsked(self, payload):
+        res = run_gate(payload)
+        self.assertIsNotNone(res, "Expected ASK, got ALLOW (None)")
+        decision = res.get("hookSpecificOutput", {}).get("permissionDecision")
+        self.assertEqual(decision, "ask", f"Expected ask, got: {res}")
+
+    def test_15_varlock_plaintext_output_asks_and_redacted_output_passes(self):
+        # Known-bad: forms that print a resolved sensitive value in plaintext.
+        asked = (
+            "varlock printenv API_KEY",
+            "npx varlock reveal API_KEY",
+            "varlock load --format json",
+            "varlock load -f env",
+            "varlock load --format=shell",
+            "varlock load -f=json",
+            "varlock load -f=env",
+            "pnpm exec varlock printenv API_KEY",
+            "npx -y varlock@latest load -f json",
+            "cd app && varlock load -f json | jq .",
+            "varlock run -- printenv",
+            "varlock run -- printenv API_KEY",
+            "varlock run -- env",
+            # Turning varlock's own redaction off.
+            "varlock run --no-redact-stdout -- sh -c 'echo $API_KEY'",
+            "_VARLOCK_REDACT_STDOUT=false varlock run -- node app.js",
+            # Prefixes before varlock: loops, wrappers, runners with options.
+            "for k in API_KEY PORT; do varlock printenv $k; done",
+            "time varlock printenv API_KEY",
+            "env FOO=1 varlock load -f json",
+            "mise x -- varlock printenv API_KEY",
+            "npx --no-install varlock printenv API_KEY",
+            "pnpm --filter web exec varlock load -f json",
+            "yarn workspace web varlock printenv API_KEY",
+            "if true; then varlock printenv API_KEY; fi",
+            "(varlock printenv API_KEY)",
+            # Nested shell text and substitutions.
+            "bash -c 'varlock printenv API_KEY'",
+            'sh -c "varlock load -f json"',
+            'echo "key=$(varlock printenv API_KEY)"',
+            # -h after -- belongs to the launched program; redaction off via a script.
+            "varlock run --no-redact-stdout -- psql -h localhost -c 'select 1'",
+            "_VARLOCK_REDACT_STDOUT=false npm run show",
+            # Process substitution.
+            "diff <(varlock load -f env) <(varlock load -f env --filter PORT)",
+            "cat <(varlock load -f json)",
+            # Shell options with values before -c, timeout with -k.
+            "bash -euo pipefail -c 'varlock printenv API_KEY'",
+            "timeout -k 5 30 varlock printenv API_KEY",
+            # A quoted heredoc that a shell or eval runs is code, not text.
+            "eval \"$(cat <<'EOF'\nvarlock printenv API_KEY\nEOF\n)\"",
+            "bash -c \"$(cat <<'EOF'\nvarlock printenv API_KEY\nEOF\n)\"",
+            "cat <<'EOF' | bash\nvarlock printenv API_KEY\nEOF",
+            "cat /dev/null; bash <<'EOF'\nvarlock printenv API_KEY\nEOF",
+            # A stray ' in a comment or an unquoted heredoc body hides nothing.
+            "# check the key isn't empty\necho \"value: $(varlock printenv API_KEY)\"",
+            "cat <<EOF\napi_key: '$(varlock printenv API_KEY)'\nEOF",
+            # An escaped $ or backtick only delays expansion to the shell that runs it.
+            'bash -c "echo \\$(varlock printenv API_KEY)"',
+            'sh -c "KEY=\\$(varlock printenv API_KEY); echo \\$KEY"',
+            'bash -c "echo \\`varlock printenv API_KEY\\`"',
+            "bash <<EOF\necho \\$(varlock printenv API_KEY)\nEOF",
+            'eval "varlock printenv API_KEY"',
+            # A string with $ before the runner must not pair quotes across the gap.
+            "cd \"$PWD\" && eval \"$(cat <<'EOF'\nvarlock printenv API_KEY\nEOF\n)\"",
+            "cd \"$PWD\" && bash -c \"$(cat <<'EOF'\nvarlock printenv API_KEY\nEOF\n)\"",
+            "echo \"it's $HOME\" >/dev/null && bash -c \"$(cat <<'EOF'\nvarlock printenv API_KEY\nEOF\n)\"",
+            "cd \"$PWD\" && bash <<EOF\necho \"\\$(varlock printenv API_KEY)\"\nEOF",
+            # A shell named by path, eval after a wrapper.
+            "/bin/bash -c \"$(cat <<'EOF'\nvarlock printenv API_KEY\nEOF\n)\"",
+            'time eval "varlock printenv API_KEY"',
+            # A ' that is not a quote pairs with nothing (no quote pairing hides a runner).
+            "# don't forget to check\neval \"$(cat <<'EOF'\nvarlock printenv API_KEY\nEOF\n)\"",
+            "# it's a quick check\nbash -c \"$(cat <<'EOF'\nvarlock printenv API_KEY\nEOF\n)\"",
+            "echo don\\'t >/dev/null && bash -c \"$(cat <<'EOF'\nvarlock printenv API_KEY\nEOF\n)\"",
+            "cat <<EOF >/dev/null\nit's here\nEOF\neval \"$(cat <<'EOF'\nvarlock printenv API_KEY\nEOF\n)\"",
+            "echo $'it\\'s' >/dev/null && bash -c \"$(cat <<'EOF'\nvarlock printenv API_KEY\nEOF\n)\"",
+            "echo \"$(cd \"$PWD\" && bash -c \"$(cat <<'EOF'\nvarlock printenv API_KEY\nEOF\n)\")\"",
+            # A # right after ( is not a comment in a regex.
+            '[[ x =~ ^(#|x) ]] && echo "$(varlock printenv API_KEY)"',
+        )
+        # Known-good: varlock keeps these redacted, or they do not run varlock.
+        allowed = (
+            "varlock load",
+            "varlock load --agent",
+            "varlock load -f json --agent",
+            "varlock explain API_KEY",
+            "varlock run -- npm test",
+            "varlock run -- env FOO=1 npm test",
+            "varlock scan",
+            "echo varlock printenv API_KEY",
+            "rg -n 'varlock printenv' README.md",
+            # Help only prints usage.
+            "varlock printenv --help",
+            "varlock reveal -h",
+            # Heredoc text that only documents a command.
+            "cat > notes.md <<'EOF'\nvarlock printenv API_KEY\nDon't print it.\nEOF",
+            "git commit -F - <<'EOF'\nvarlock load -f json is plaintext\nEOF",
+            # Literal text the shell never expands: quoted heredocs and single quotes.
+            "git commit -m \"$(cat <<'EOF'\ndocs: ask before `varlock printenv`\n\nvarlock printenv X prints plaintext\nEOF\n)\"",
+            "gh pr create --title t --body \"$(cat <<'EOF'\nUse `varlock load --agent`, not `varlock printenv`.\nEOF\n)\"",
+            "git commit -m 'docs: mention `varlock printenv`'",
+            # False positives the broader prefix skipping must not create.
+            "env | grep varlock",
+            "if grep -q varlock README.md; then echo yes; fi",
+            "npm run varlock:check",
+            "time make varlock-docs",
+            "echo $((1+1))",
+            # Escaped substitutions inside double quotes are literal.
+            'git commit -m "docs: mention \\`varlock printenv\\` in README"',
+            'echo "use \\$(varlock printenv KEY) in scripts"',
+            # Runner words in a title, a subject or a path run nothing.
+            "gh pr create --title \"fix(gate): eval heredocs fed to bash\" --body \"$(cat <<'EOF'\nAsk before `varlock printenv`.\nEOF\n)\"",
+            "gh pr create --title \"feat: add source maps\" --body \"$(cat <<'EOF'\nvarlock printenv X prints plaintext\nEOF\n)\"",
+            "git commit -m \"fix bash completion\" -m \"$(cat <<'EOF'\nvarlock printenv X\nEOF\n)\"",
+            "git add bash/ && git commit -m \"$(cat <<'EOF'\nvarlock printenv X\nEOF\n)\"",
+            # A runner word in a comment, or after an apostrophe in a title, runs nothing.
+            "# rerun bash later\ngit commit -m \"$(cat <<'EOF'\nvarlock printenv X\nEOF\n)\"",
+            "gh pr create --title \"don't eval heredocs\" --body \"$(cat <<'EOF'\nvarlock printenv X\nEOF\n)\"",
+        )
+        for command in asked + allowed:
+            with self.subTest(command=command):
+                payload = {"tool_name": "Bash", "tool_input": {"command": command}}
+                if command in allowed:
+                    self.assertAllowed(payload)
+                else:
+                    self.assertAsked(payload)
+        # A large heredoc that never mentions varlock is not scanned (it once took >10 s).
+        body = "x << y;\n" * 25000
+        command = f"cat > main.cpp <<'END-OF-FILE'\n{body}END-OF-FILE"
+        started = time.monotonic()
+        self.assertAllowed({"tool_name": "Bash", "tool_input": {"command": command}})
+        self.assertLess(time.monotonic() - started, 3)
+        # The schema holds names, types and descriptions, not secret values.
+        self.assertAllowed(
+            {"tool_name": "Read", "tool_input": {"file_path": "/Users/test/app/.env.schema"}}
+        )
+        # A plaintext .env read is still denied, not asked.
+        self.assertDenied({"tool_name": "Bash", "tool_input": {"command": "cat .env"}})
 
 
 if __name__ == "__main__":
