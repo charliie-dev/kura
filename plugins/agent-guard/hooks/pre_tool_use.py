@@ -44,11 +44,13 @@ with a backend) always ask. The sandbox is the containment: writes stay in its a
 credentials stay hidden, network goes through its proxy. A malicious package can still
 read and change the working directory; that is the accepted trade.
 
-imp-permit: any word naming imp-permit, imp_permit(.py) or imp-permits asks
+imp-permit: a word naming imp-permit, imp_permit(.py) or imp-permits
 (case-insensitive, after quote removal and brace expansion; the gate's own
-imp_permit_gate* files excepted), wherever it stands. A glob that may expand to one of
-them with at least three literal characters besides a .py suffix (`imp-p????t`,
-`i*-p*t`, `imp*`) asks by position: it passes only as an argument of a read or list tool
+imp_permit_gate* files excepted), or a glob that may expand to one of them with at least
+three literal characters besides a .py suffix (`imp-p????t`, `i*-p*t`, `imp*`), asks by
+position. A permit holds no secret (its file name hashes session, repo and target), so
+reading one or the imp_permit.py source grants nothing; issuing or writing one does. The
+name or glob passes only as an argument of a read or list tool
 (READ_TOOLS: ls, tree, stat, file, du, wc, cat, head, tail, grep/egrep/fgrep, rg, fd,
 find) named bare (not `./cat`, not behind an assignment or wrapper such as `PATH=. cat`
 or `env … cat`), that uses no run-a-program option (find -exec/-ok, fd -x/-X, rg
@@ -61,6 +63,36 @@ heredocs, and arguments of every tool not listed (unknown counts as executed). R
 or listing never issues a permit; `cat imp-p????t > p`, `… >&3`, `| sort -o p` and
 `| uniq - p` copy one, so a kept output asks. Globs with fewer literals (`???-??????`,
 `i*`), find -regex patterns and names built at run time pass.
+
+A command with no read-only positions at all: one that defines a function, assigns a
+variable that changes what runs or loads (PATH, path, fpath, CDPATH, BASH_ENV, ENV,
+RIPGREP_CONFIG_PATH, IFS, PS4, PROMPT_COMMAND, BASH_FUNC_*, LD_*, DYLD_*, and the zsh
+hashes commands/functions/aliases/galiases/saliases/dis_* or bash BASH_CMDS/BASH_ALIASES),
+runs set or shopt beyond a safe form (set -e/-u/-x/-v/-C clusters and -o errexit, nounset,
+pipefail, xtrace, verbose, noclobber; shopt -s/-u nullglob, failglob, globstar, dotglob,
+nocaseglob, extglob; set -k and history expansion are not), runs a builtin
+that rebinds or runs code that may (exec, alias, unalias, hash, enable, builtin, export,
+declare, typeset, local, readonly, unset, eval, trap, source, ., command, zsh noglob) or a
+command named at run time, uses an assigning expansion (`${f:=x}`, `${a[0]:=x}`) or `$_`
+in any form (`${_}`, `${_%.py}`), or holds a backslash-newline inside a word (tree-sitter
+splits the word there; one at the end of a line is fine). `set -euo pipefail` and plain
+assignments (`n=3`) keep reads read-only. A heredoc on a read tool counts as a kept
+output, since tree-sitter hangs a following pipeline under it. A brace group in a read
+tool's argument that expands to an option (`rg {--pre,python3}`) makes it unchecked,
+while one that only adds operands (`cat hooks/{a,b}.py`) reads more files; in a filter
+stage any brace group that expands to several words (`sort {-o,f}`, `uniq {a,b}`) asks. find -delete/-fprint*/-fls,
+tree -o and sort --o… (any --output prefix) write; fd -x/-X in any short cluster (-xmd5,
+-x=CMD), rg --pre and --hostname-bin run a program.
+
+Help and version calls: on a prod host, a bare program given only --help or --version
+(`otelcol-contrib --version`) is read-only. -V is not (verbose or verify for many tools;
+sh/dash/zsh -V still run stdin), and a path-named program, a shell, a power or service
+tool (reboot, shutdown, systemctl, …), a name with a rollout word (deploy, release, …) or
+an action word (restart, cleanup, purge, backup, restore, …) may ignore its flags and
+keeps the check. A secret-reading form (`sops decrypt`) given --help plus bare words only
+(`sops decrypt --help`) passes; --version or -V does not (`sops decrypt FILE --version`
+still reads FILE), nor does any other flag, a run-time word or an operand with a dot or
+slash. The macOS `security` keychain reads get no such exception.
 """
 
 import time
@@ -905,7 +937,7 @@ class Shell:
             self.local(words, assignments, redirects, data, words_seen)
 
     def imp_permit(self, root, data, words_seen):
-        """Any mention of imp-permit or its permits directory asks.
+        """A mention of imp-permit or its permits directory asks, except a read.
 
         A permit lets the imp-permit-gate pass one Contract-weakening edit; only the user
         issues it (conf.d/agent-hooks/imp_permit_gate.py). Running it through python3, a
@@ -913,27 +945,35 @@ class Shell:
         somewhere in the command, so the whole text is checked instead of the command
         name.
 
-        A glob that may expand to it is position-aware: it asks everywhere except as an
-        argument of a read or list tool (READ_TOOLS) whose output nothing runs or keeps,
-        see glob_readonly_arguments."""
-        # words_seen holds every static word, read-only arguments too: literal check only.
-        texts, globs, stack = set(words_seen), set(), [root]
+        A literal name or a glob that may expand to it is position-aware: it asks
+        everywhere except as an argument of a read or list tool (READ_TOOLS) whose output
+        nothing runs or keeps, see glob_readonly_arguments. Reading a permit or the
+        imp_permit.py source grants nothing: a permit holds no secret, only issuing or
+        writing one does, and those positions keep asking."""
+        texts, globs, stack = set(), set(), [root]
+        readonly_texts = set()
         readonly = self.glob_readonly_arguments(root, data)
         while stack:
             node = stack.pop()
             if node.type == "comment":
                 continue
             if (node.start_byte, node.end_byte) in readonly:
-                # A read-only argument is checked for a literal mention, not as a glob.
-                texts |= self.leaf_texts(node, data)
+                # Both spellings: words_seen holds the quote-removed literal.
+                readonly_texts |= self.leaf_texts(node, data)
+                readonly_texts.add(self.literal(node, data) or "")
                 continue
             if node.child_count == 0 or node.type == "heredoc_body":
                 globs.add(self.text(node, data))
+                # imp\_permit.py runs imp_permit.py: the quote-removed spelling too.
+                texts.add(self.literal(node, data) or "")
             elif node.type in {"concatenation", "string"}:
                 # "imp-"'permit' joins into one word only after quote removal.
                 globs.add(self.literal(node, data) or "")
             stack.extend(node.children)
-        texts |= globs
+        # Every word outside a read-only argument was collected above in both spellings,
+        # so dropping words_seen entries that a read-only argument also spells cannot hide
+        # an executed copy.
+        texts |= (set(words_seen) - readonly_texts) | globs
         if any(imp_permit_literal(t) for t in texts if t) or any(
             imp_permit_globbed(t) for t in globs if t
         ):
@@ -962,8 +1002,16 @@ class Shell:
         /dev/null on it or on an enclosing compound, and every later pipeline stage a
         plain READ_TOOLS or FILTER_TOOLS command. Anything else (command word, operand
         of python3/bash/source/xargs, cp/mv/tee/redirect target, for-loop list, -c code,
-        heredoc) keeps the strict glob check."""
+        heredoc) keeps the strict glob check.
+
+        A command that can change what a read tool name runs or where its output goes
+        has no read-only positions at all: a function definition (`cat() { python3 "$@";
+        }`), any variable assignment (`PATH=.`, `export PATH=…`, `| PATH=. sort`), a
+        builtin that rebinds names or output (exec, alias, hash, enable, …), an
+        assigning expansion (`${f:=x}`) or `$_`."""
         spans = set()
+        if self.rebinds(root, data):
+            return spans
 
         def visit(node, tainted):
             kind = node.type
@@ -972,7 +1020,11 @@ class Shell:
             if kind == "redirected_statement":
                 body = node.child_by_field_name("body")
                 extra = [c for c in node.named_children if c != body]
-                kept = self.keeps_output(extra, data)
+                # `cat x <<'EOF' | python3 -`: tree-sitter hangs the pipeline under the
+                # heredoc redirect, so any heredoc counts as a kept output.
+                kept = self.keeps_output(extra, data) or any(
+                    c.type == "heredoc_redirect" for c in extra
+                )
                 for child in node.children:
                     visit(child, tainted or (child == body and kept))
                 return
@@ -991,6 +1043,47 @@ class Shell:
 
         visit(root, False)
         return spans
+
+    def rebinds(self, root, data):
+        """Whether the command can rebind a tool name or the shell's output: see
+        glob_readonly_arguments."""
+        if MID_WORD_CONTINUATION.search(data):
+            # tree-sitter splits `imp_per\<newline>mit.py` into two words where the shell
+            # sees one, so positions no longer match the words the shell runs. A
+            # continuation at the end of a line (`find . \`) splits nothing.
+            return True
+        stack = [root]
+        while stack:
+            node = stack.pop()
+            kind = node.type
+            if kind == "function_definition":
+                return True
+            if kind == "variable_assignment":
+                name = node.child_by_field_name("name")
+                if name is None or REBINDING_VARIABLES.fullmatch(
+                    self.text(name, data).split("[", 1)[0]
+                ):
+                    return True
+            if kind == "command":
+                # The raw command word: unwrap() strips exec as a wrapper, but a bare
+                # `exec > f` redirects everything after it.
+                name = node.child_by_field_name("name")
+                word = self.literal(name, data) if name is not None else None
+                if word is None or posixpath.basename(word) in REBINDING_BUILTINS:
+                    return True
+                if word in {"set", "shopt"}:
+                    _, args, _, _ = self.command_parts(node, data)
+                    if not safe_set(word, args):
+                        return True
+            if kind == "expansion" and (
+                ASSIGNING_EXPANSION.search(self.text(node, data))
+                or LAST_ARGUMENT_EXPANSION.search(self.text(node, data))
+            ):
+                return True
+            if kind == "simple_expansion" and self.text(node, data) == "$_":
+                return True
+            stack.extend(node.children)
+        return False
 
     def keeps_output(self, redirects, data):
         """A write redirect to anything but /dev/null (a copy that may be run later), or a
@@ -1041,6 +1134,16 @@ class Shell:
         if any(c.type == "variable_assignment" for c in node.children):
             # PATH=. cat or RIPGREP_CONFIG_PATH=./c rg may run something else.
             return []
+        if any(
+            a is not None
+            and len(expanded := expand_braces(a)) > 1
+            and any(w.startswith("-") for w in expanded)
+            for a in args
+        ):
+            # `rg {--pre,python3} x f` or `find … {-exec,python3} {} \;`: an option
+            # hidden in a brace group is not seen by the checks below. Extra operands
+            # (`cat hooks/{a,b}.py`) only read more files.
+            return []
         if base in EXEC_OPTION_TOOLS and (
             # A word known only at run time could be -exec, -x or --pre.
             any(a is None for a in args) or runs_program(base, args)
@@ -1055,7 +1158,13 @@ class Shell:
             node = node.child_by_field_name("body")
         if node is None or node.type != "command":
             return False
+        if any(c.type == "variable_assignment" for c in node.children):
+            # `| PATH=. sort` may run another sort.
+            return False
         base, args, _, _ = self.command_parts(node, data)
+        if any(a is not None and len(expand_braces(a)) > 1 for a in args):
+            # `| sort {-o,copy.py}`: an option hidden in a brace group.
+            return False
         if base in FILTER_TOOLS:
             return not filter_writes(base, args)
         return base in READ_TOOLS and not (
@@ -1844,7 +1953,9 @@ class Shell:
             or (base == "age" and {"-d", "--decrypt"} & set(args))
             or (base == "doppler" and operands[:1] == ["secrets"])
         )
-        if token:
+        # security (the macOS keychain) is left out: how it treats --help after its
+        # operands is unverified, and testing it touches the keychain.
+        if token and not (base != "security" and help_only(args)):
             self.decisions.ask(f"{base} reads a credential or secret")
 
 
@@ -1908,6 +2019,18 @@ class Remote:
         name, args = unwrap(words)
         if name is None:
             return not words
+        if (
+            "/" not in name
+            and len(args) == 1
+            and args[0] in VERSION_FLAGS
+            and name not in REMOTE_NO_SHORTCUT
+            and not self.shell.rollout(name, [])
+            and not words_of(name) & REMOTE_ACTION_WORDS
+        ):
+            # `otelcol-contrib --version`: a bare program asked only for its version or
+            # help. A path-named one, a shell, a power or service tool, or a name with a
+            # rollout word (deploy, release, …) may ignore its flags and keeps the check.
+            return True
         base = posixpath.basename(name)
         operands = [a for a in args if a is None or not a.startswith("-")]
         sub = operands[0] if operands else None
@@ -2247,6 +2370,34 @@ class Remote:
         return False
 
 
+# Flags that make a program print its version or usage and exit. -V is left out: it is
+# verbose or verify for many tools, and sh/dash/zsh -V still run the script on stdin.
+VERSION_FLAGS = {"--help", "--version"}
+# A bare program that may act whatever its flags say (power state, a shell).
+REMOTE_NO_SHORTCUT = SHELLS | {
+    "reboot",
+    "shutdown",
+    "halt",
+    "poweroff",
+    "init",
+    "telinit",
+    "systemctl",
+    "service",
+}
+SUBCOMMAND_WORD = re.compile(r"[a-z][a-z0-9-]*")
+
+
+def help_only(args):
+    """`sops decrypt --help`: --help plus bare words, nothing else. --version and -V do
+    not count: `sops decrypt FILE --version` still reads FILE. A run-time word, another
+    flag or an operand with a dot or slash does not count either."""
+    if not args or any(a is None for a in args):
+        return False
+    return "--help" in args and all(
+        a == "--help" or SUBCOMMAND_WORD.fullmatch(a) for a in args
+    )
+
+
 IMP_PERMIT = re.compile(r"imp[-_]permit(?![-_]gate)", re.IGNORECASE)
 IMP_PERMIT_NAMES = ("imp-permit", "imp_permit", "imp-permits", "imp_permit.py")
 # {a,b} and {a..z} groups that Bash brace expansion rewrites (not ${var} or find's {}).
@@ -2298,7 +2449,9 @@ def imp_permit_glob(name):
 
 def imp_permit_literal(text):
     """imp-permit, imp_permit.py or imp-permits/ (not imp-permit-gate), also after brace
-    expansion (`imp{-,_}permit`)."""
+    expansion (`imp{-,_}permit`). A backslash-newline inside a word is a line
+    continuation the shell removes (`imp_per\\<newline>mit.py`)."""
+    text = text.replace("\\\n", "")
     if IMP_PERMIT.search(text):
         return True
     return any(
@@ -2348,8 +2501,9 @@ def filter_writes(base, args):
     if any(a is None for a in args):
         return True
     if base == "sort":
+        # GNU getopt takes any unambiguous prefix of --output (--out=f, --o f).
         return any(
-            a.startswith("--output")
+            a.startswith("--o")
             or (a.startswith("-") and not a.startswith("--") and "o" in a[1:])
             for a in args
         )
@@ -2369,27 +2523,146 @@ def has_substitution(node):
     return False
 
 
-# READ_TOOLS with options that run a program (runs_program).
-EXEC_OPTION_TOOLS = {"find", "fd", "fdfind", "rg"}
+# Builtins that rebind a command name, a variable or the shell's own output, or run code
+# that may (eval 'cat() …', trap '…' DEBUG, source a file, command exec, zsh noglob exec).
+# set and shopt stay out: `set -euo pipefail` rebinds nothing.
+REBINDING_BUILTINS = {
+    "exec",
+    "alias",
+    "unalias",
+    "hash",
+    "enable",
+    "builtin",
+    "export",
+    "declare",
+    "typeset",
+    "local",
+    "readonly",
+    "unset",
+    "eval",
+    "trap",
+    "source",
+    ".",
+    "command",
+    "noglob",
+}
+# Variables that change which program a name runs, what a shell or rg loads first, or
+# how words split (zsh path/fpath arrays too). Other assignments (`n=3`, `D=…`) rebind
+# nothing; their values are checked as words anyway.
+REBINDING_VARIABLES = re.compile(
+    r"(?i)(path|fpath|cdpath|bash_env|env|ripgrep_config_path|ifs|ps4|prompt_command"
+    r"|bash_func_.*|ld_.*|dyld_.*"
+    # zsh special hashes and bash 4 tables that rebind a command name:
+    # commands[cat]=/usr/bin/python3, functions[cat]='python3 "$@"'.
+    r"|commands|functions|aliases|galiases|saliases|dis_.*|bash_cmds|bash_aliases)"
+)
+# `set` and `shopt` forms that rebind nothing. Anything else (set -k moves name=value
+# words into the environment, set -H turns on history expansion) counts as rebinding.
+SET_SAFE_OPTIONS = {"errexit", "nounset", "pipefail", "xtrace", "verbose", "noclobber"}
+SET_SAFE_CLUSTER = re.compile(r"[-+][euxvC]+")
+SHOPT_SAFE_OPTIONS = {
+    "nullglob",
+    "failglob",
+    "globstar",
+    "dotglob",
+    "nocaseglob",
+    "extglob",
+}
+
+
+def safe_set(base, args):
+    """`set -euo pipefail`, `set +x`, `shopt -s nullglob`: rebinds nothing."""
+    if any(a is None for a in args):
+        return False
+    if base == "set":
+        expect_option = False
+        for a in args:
+            if expect_option:
+                if a not in SET_SAFE_OPTIONS:
+                    return False
+                expect_option = False
+            elif a in {"-o", "+o"}:
+                expect_option = True
+            elif SET_SAFE_CLUSTER.fullmatch(a.replace("o", "")) and a.endswith("o"):
+                # -euo pipefail: a cluster ending in o takes the next word.
+                expect_option = True
+            elif not SET_SAFE_CLUSTER.fullmatch(a):
+                return False
+        return not expect_option
+    if base == "shopt":
+        return (
+            bool(args)
+            and args[0] in {"-s", "-u"}
+            and all(a in SHOPT_SAFE_OPTIONS for a in args[1:])
+        )
+    return False
+# ${f:=x}, ${f=x} and ${a[0]:=x} assign while expanding.
+ASSIGNING_EXPANSION = re.compile(r"^\$\{[#!]?\w+(\[[^\]]*\])?:?=")
+# $_ (the previous command's last argument) in any expansion form: ${_}, ${_:-x}, ${_%.py}.
+LAST_ARGUMENT_EXPANSION = re.compile(r"^\$\{[#!]?_(?![A-Za-z0-9_])")
+# A backslash-newline between two non-blank characters: a line continuation inside a word.
+MID_WORD_CONTINUATION = re.compile(rb"\S\\\n\S")
+# Names on a prod host that may act whatever their flags say.
+REMOTE_ACTION_WORDS = {
+    "restart",
+    "reload",
+    "start",
+    "stop",
+    "kill",
+    "cleanup",
+    "clean",
+    "purge",
+    "backup",
+    "restore",
+    "migrate",
+    "drop",
+    "delete",
+    "remove",
+    "reset",
+    "wipe",
+    "flush",
+}
+
+FD_EXEC_CLUSTER = re.compile(r"-[A-Za-z]*[xX]")
+
+# READ_TOOLS with options that run a program or write a file (runs_program).
+EXEC_OPTION_TOOLS = {"find", "fd", "fdfind", "rg", "tree"}
 
 
 def runs_program(base, args):
-    """find -exec/-execdir/-ok/-okdir, fd -x/-X/--exec(-batch), rg --pre."""
+    """find -exec/-execdir/-ok/-okdir and the writing or deleting actions, fd
+    -x/-X/--exec(-batch) (also -x=CMD), rg --pre, tree -o FILE."""
     if base == "find":
-        return any(a in {"-exec", "-execdir", "-ok", "-okdir"} for a in args)
-    if base in {"fd", "fdfind"}:
         return any(
-            a.startswith("--exec")
-            or (
-                a.startswith("-")
-                and not a.startswith("--")
-                and a[1:].isalpha()
-                and ("x" in a[1:] or "X" in a[1:])
-            )
+            a
+            in {
+                "-exec",
+                "-execdir",
+                "-ok",
+                "-okdir",
+                "-delete",
+                "-fprint",
+                "-fprint0",
+                "-fprintf",
+                "-fls",
+            }
             for a in args
         )
+    if base in {"fd", "fdfind"}:
+        # -x/-X in a short cluster, with the command attached or not (-xmd5, -x=CMD,
+        # -Hx); a value attached to another option may trip it, which only asks.
+        return any(
+            a.startswith("--exec") or FD_EXEC_CLUSTER.match(a) is not None for a in args
+        )
     if base == "rg":
-        return any(a == "--pre" or a.startswith("--pre=") for a in args)
+        return any(
+            a == "--pre"
+            or a.startswith("--pre=")
+            or a.startswith("--hostname-bin")
+            for a in args
+        )
+    if base == "tree":
+        return any(short_cluster(a, "o") or a.startswith("--output") for a in args)
     return False
 
 

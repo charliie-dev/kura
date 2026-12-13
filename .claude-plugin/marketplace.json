@@ -10,7 +10,7 @@
     {
       "name": "agent-guard",
       "source": "./plugins/agent-guard",
-      "version": "0.1.2",
+      "version": "0.1.3",
       "description": "Asks before risky shell and MCP calls that touch production, cloud state, credentials or installed software; snapshots git work before it is discarded; moves recursive rm to the Trash",
       "author": {
         "name": "charliie-dev"

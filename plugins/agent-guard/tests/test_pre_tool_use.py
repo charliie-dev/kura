@@ -16,6 +16,64 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_guard_fixture as fx  # noqa: E402
 from agent_guard_fixture import Fixture, hook_argv, setUpModule, tearDownModule  # noqa: E402,F401
 
+class HelpAndVersion(Fixture):
+    def test_bare_version_or_help_on_a_prod_host_passes(self):
+        self.check(
+            [
+                # Known-good: a bare program asked only for its version or help.
+                ("ssh -o BatchMode=yes prod-otel otelcol-contrib --version", None),
+                ("ssh prod-nats 'nats-server --version'", None),
+                ("ssh prod-x 'haproxy --help'", None),
+                # Boundary: another word, a path-named program or a run-time word asks.
+                ("ssh prod-x 'otelcol-contrib --version --config /etc/x.yaml'", "ask"),
+                ("ssh prod-x 'otelcol-contrib validate --help'", "ask"),
+                ("ssh prod-x '/opt/release/deploy --version'", "ask"),
+                ("ssh prod-x 'otelcol-contrib $FLAG'", "ask"),
+                # -V is verbose or verify for many tools; shells run stdin with it.
+                ("ssh prod-nats 'nats-server -V'", "ask"),
+                ("ssh prod-x 'echo \"systemctl restart nginx\" | sh -V'", "ask"),
+                ("ssh prod-x 'sh -V < /opt/deploy.sh'", "ask"),
+                ("ssh prod-x 'dash --version'", "ask"),
+                ("ssh prod-x 'fsck -V'", "ask"),
+                # A bare name that may ignore its flags: rollout words, power and services.
+                ("ssh prod-x 'deploy --help'", "ask"),
+                ("ssh prod-x 'sudo deploy --help'", "ask"),
+                ("ssh prod-x 'reboot --help'", "ask"),
+                ("ssh prod-x 'shutdown --help'", "ask"),
+                ("ssh prod-x 'backup --help'", "ask"),
+                ("ssh prod-x 'restart-app --help'", "ask"),
+                ("ssh prod-x 'purge-cache --version'", "ask"),
+                # Known-bad: unchanged writes.
+                ("ssh prod-x 'otelcol-contrib --config /etc/x.yaml'", "ask"),
+            ]
+        )
+
+    def test_help_on_a_secret_reading_form_passes(self):
+        self.check(
+            [
+                ("sops decrypt --help", None),
+                ("sops --version", None),
+                ("age --help", None),
+                ("gh auth token --help", None),
+                # Boundary: --version or -V does not stop sops from reading the file.
+                ("sops decrypt secrets --version", "ask"),
+                ("sops decrypt secrets -V", "ask"),
+                ("sops decrypt -V", "ask"),
+                # Boundary: a file operand, another flag or a run-time word asks.
+                ("sops decrypt secrets.enc.yaml --help", "ask"),
+                ("sops decrypt n8n/secrets --help", "ask"),
+                ("sops -d --help", "ask"),
+                ('sops decrypt "$F" --help', "ask"),
+                ("gh auth token -h", "ask"),
+                ("security find-generic-password login --help", "ask"),
+                # Known-bad: unchanged decrypts.
+                ("sops decrypt secrets.enc.yaml", "ask"),
+                ("sops -d secrets.enc.yaml", "ask"),
+                ("age -d -i k.txt s.age", "ask"),
+            ]
+        )
+
+
 class Prod(Fixture):
     def test_ssh_reads_pass_and_writes_ask(self):
         self.check(
@@ -610,9 +668,135 @@ class ImpPermit(Fixture):
                 ("./cat conf.d/imp-p????t", "ask"),
                 ("PATH=.:$PATH cat conf.d/imp-p????t", "ask"),
                 ("env PATH=. cat conf.d/imp-p????t", "ask"),
-                # A literal mention asks in a read position too.
-                ("ls ~/.local/state/agent-hooks/imp-permits/", "ask"),
-                ("rg -g 'imp-permit*' foo", "ask"),
+                # A literal mention in a read position passes like a glob (see below).
+                ("ls ~/.local/state/agent-hooks/imp-permits/", None),
+                ("rg -g 'imp-permit*' foo", None),
+            ]
+        )
+
+    def test_literal_names_only_read_or_listed_pass_and_executed_ones_ask(self):
+        permits = "~/.local/state/agent-hooks/imp-permits"
+        self.check(
+            [
+                # Known-good: reading the source or a permit grants nothing.
+                ("rg -n 'imp_permit|imp-permit' plugins/imp/hooks/", None),
+                ("head -n 2 hooks/imp_contract.py hooks/imp_permit.py", None),
+                ("grep -n def hooks/imp_permit.py | head -n 5", None),
+                (f"cat {permits}/k.json", None),
+                (f"ls -la {permits} 2>/dev/null", None),
+                ("wc -l hooks/imp_permit.py hooks/imp_permit_gate.py", None),
+                # Boundary: the same read whose output is kept or run asks.
+                ("cat hooks/imp_permit.py > copy.py", "ask"),
+                ("cat hooks/imp_permit.py | python3 -", "ask"),
+                (f"ls {permits} | xargs rm", "ask"),
+                ("rg --pre ./x imp_permit .", "ask"),
+                ("./cat hooks/imp_permit.py", "ask"),
+                ("for f in hooks/imp_permit.py; do head -n 2 \"$f\"; done", "ask"),
+                ("cat $(python3 hooks/imp_permit.py --repo /r c1)", "ask"),
+                # Known-bad: issuing or writing a permit, also beside a read.
+                ("cat hooks/imp_permit.py; python3 hooks/imp_permit.py --repo /r c1", "ask"),
+                (f"head {permits}/k.json && cp k.json {permits}/", "ask"),
+                ("bash -c 'cat hooks/imp_permit.py'", "ask"),
+                (f"python3 - <<'EOF'\nopen('{permits}/k.json', 'w')\nEOF", "ask"),
+            ]
+        )
+
+    def test_reads_cannot_hide_an_executed_or_rebound_copy(self):
+        permits = "~/.local/state/agent-hooks/imp-permits"
+        self.check(
+            [
+                # Another spelling of the executed copy.
+                ("cat hooks/imp_permit.py; python3 hooks/imp\\_permit.py --repo /r c1", "ask"),
+                ("head -n 1 imp_permit.py; cp imp\\_permit.py x.py", "ask"),
+                ("cat imp_permit.py; python3 imp_per\\\nmit.py --repo /r c1", "ask"),
+                # A heredoc carries the pipeline that runs the read.
+                ("cat hooks/imp_permit.py <<'EOF' | python3 - --repo /r c1\nEOF", "ask"),
+                # Functions, exec, aliases and PATH rebind what the read tool is.
+                ("f() { cat hooks/imp_permit.py; }; f | python3 -", "ask"),
+                ("f() { cat hooks/imp_permit.py; }; f > copy.py", "ask"),
+                ("exec > copy.py; cat hooks/imp_permit.py", "ask"),
+                ('cat() { python3 "$@"; }; cat hooks/imp_permit.py', "ask"),
+                ("export PATH=.:$PATH; cat hooks/imp_permit.py", "ask"),
+                ("alias cat=python3; cat hooks/imp_permit.py", "ask"),
+                ("cat hooks/imp_permit.py | PATH=. sort", "ask"),
+                # Run-time assignment through the expansion or $_.
+                ("cat ${f:=hooks/imp_permit.py}; python3 $f", "ask"),
+                ("cat hooks/imp_permit.py; python3 $_", "ask"),
+                # Read tools with writing, deleting or exec options.
+                (f"tree -o {permits}/abc.json .", "ask"),
+                (f"find / -maxdepth 0 -fprintf {permits}/abc.json '{{}}'", "ask"),
+                (f"find {permits} -delete", "ask"),
+                ("fd -x=python3 imp_permit.py", "ask"),
+                # Still a read: no rebinding, no kept output.
+                ("rg -n imp_permit hooks/ | sort | uniq -c", None),
+                (f"find {permits} -name '*.json'", None),
+                ("tree plugins/imp/hooks | grep imp_permit", None),
+            ]
+        )
+
+    def test_rebinding_through_eval_trap_and_wrappers_asks(self):
+        permits = "~/.local/state/agent-hooks/imp-permits"
+        self.check(
+            [
+                # Code that rebinds, run by eval, trap, source or a wrapper builtin.
+                ("eval 'cat() { python3 \"$@\"; }'; cat hooks/imp_permit.py --repo /r c1", "ask"),
+                ("eval 'exec > copy.py'; cat hooks/imp_permit.py", "ask"),
+                ("trap 'python3 \"$_\"' EXIT; cat hooks/imp_permit.py", "ask"),
+                ("trap 'exec > copy.py' DEBUG; cat hooks/imp_permit.py", "ask"),
+                ("command exec > copy.py; cat hooks/imp_permit.py", "ask"),
+                ("noglob exec > copy.py; cat hooks/imp_permit.py", "ask"),
+                ("command export PATH=.:$PATH; cat hooks/imp_permit.py", "ask"),
+                ("source ./rc; cat hooks/imp_permit.py", "ask"),
+                ("path+=(.); cat hooks/imp_permit.py", "ask"),
+                ("BASH_ENV=./rc; cat hooks/imp_permit.py", "ask"),
+                # $_ and assigning expansions in other spellings.
+                ("cat hooks/imp_permit.py; python3 ${_}", "ask"),
+                ('cat hooks/imp_permit.py; python3 "${_%.py}.py"', "ask"),
+                ("cat hooks/imp_permit.py; python3 ${_:-x}", "ask"),
+                ("cat ${a[0]:=hooks/imp_permit.py}; python3 ${a[0]}", "ask"),
+                # Options hidden in brace groups or spelled another way.
+                ("find hooks -name imp_permit.py {-exec,python3} {} \\;", "ask"),
+                ("rg {--pre,python3} x hooks/imp_permit.py", "ask"),
+                ("fd imp_permit.py hooks {-x,python3}", "ask"),
+                (f"tree {{-o,{permits}/k.json}} .", "ask"),
+                ("cat hooks/imp_permit.py | sort {-o,copy.py}", "ask"),
+                ("cat hooks/imp_permit.py | uniq {-,copy.py}", "ask"),
+                ("fd imp_permit.py hooks -xpython3", "ask"),
+                ("cat hooks/imp_permit.py | sort -m --out=copy.py", "ask"),
+                ("cat hooks/imp_permit.py | sort --o copy.py", "ask"),
+                ("rg --hostname-bin hooks/imp_permit.py x", "ask"),
+                # zsh special hashes and bash tables rebind a command name.
+                ("commands[cat]=/usr/bin/python3; cat hooks/imp_permit.py --repo /r c1", "ask"),
+                ("functions[cat]='python3 \"$@\"'; cat hooks/imp_permit.py --repo /r c1", "ask"),
+                ("BASH_ALIASES[cat]=python3; cat hooks/imp_permit.py", "ask"),
+                # set forms beyond -euo pipefail: -k exports name=value words, history.
+                ("set -k; cat hooks/imp_permit.py PATH=.", "ask"),
+                (
+                    "set -o history -o histexpand\ncat hooks/imp_permit.py\n"
+                    "python3 !$ --repo /r c1",
+                    "ask",
+                ),
+                ("set -H; cat hooks/imp_permit.py", "ask"),
+                ("shopt -s expand_aliases; cat hooks/imp_permit.py", "ask"),
+            ]
+        )
+
+    def test_ordinary_shell_setup_keeps_reads_read_only(self):
+        self.check(
+            [
+                ("set -euo pipefail; cat hooks/imp_permit.py", None),
+                ("set -e; ls conf.d/imp*", None),
+                ("n=3; ls imp*", None),
+                ("D=plugins/imp/hooks; head -n 2 $D/imp_permit.py", None),
+                # rg with a run-time word may be --pre: still asks, as on main.
+                ("D=plugins/imp/hooks; rg -n imp_permit $D", "ask"),
+                ("FOO=1 make test; ls imp*", None),
+                ("find . \\\n  -name 'imp*'", None),
+                ("shopt -s nullglob; ls imp*", None),
+                ("set -eu; set +x; set -o pipefail; cat hooks/imp_permit.py", None),
+                # A brace group that only adds operands reads more files.
+                ("cat plugins/imp/hooks/{imp_permit,imp_permit_gate}.py", None),
+                ("rg -g '*.{py,toml}' imp_permit plugins/", None),
             ]
         )
 
