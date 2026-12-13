@@ -223,3 +223,24 @@ codex plugin install dotenv-read-gate@kura
    - `precompact-handoff.sh` 也可以移除，已由 kura 的 precompact-handoff 取代。
 4. 停用 `copilot-tools@dcf-claude-plugins` 和 `pr-token-usage@dcf-claude-plugins`（見 Task #2）。
 5. 重開 cc／gb，確認每個 hook 只載入一份：`/hooks` 清單裡不應該同一支出現兩次。
+
+## 其他待辦（PR #6 合併後新增）
+
+### macOS 上 `mise run test` 有一項 bats 失敗
+
+- 失敗的是 `plugins/copilot-tools/skills/review-loop/scripts/tests/watch-review.bats` 的 "a cancelled watcher stops the process group of its open GitHub read"。
+- 未改動的 meta clone 在這台 Mac 上也同樣失敗；Linux CI 上這項通過（PR #6 的 run 49035320879）。所以 CI 是綠的，但在你 Mac 上本機跑測試會紅。
+- 推論（未驗證）：kill watcher 時，`bounded` 裡的 python 是靠 `os.getppid()` 改變來察覺 watcher 已經不在。但在 macOS 的 bash 3.2 下，它的父行程是 `$(...)` 的 subshell，這個 subshell 還活著，所以 python 察覺不到，`gh` 子行程要等 `CALL_TIMEOUT`（120 秒）才會被結束。
+- 影響：在 Mac 上取消 review-loop 的監看時，`gh` 子行程最多會殘留 120 秒。
+- 選項：
+  - A：修 `watch-review.sh`，讓 TERM 時主動結束子行程群組；
+  - B：測試在 bash 3.2 下標記為已知問題並跳過；
+  - C：維持現狀。
+
+  建議 A。
+
+### meta repo 裡的原始 plugin
+
+- `charliie-dev/meta` 仍保留 copilot-tools 和 pr-token-usage；`nics-dp/dcf-claude-plugins` 也有這兩支（Mac 目前用的是 dcf 版）。
+- kura 版現在是主要來源，要不要從 meta 和 dcf 移除、或改成指向 kura，由你決定。我沒有動這兩個 repo。
+- copilot-tools 的 `references/state.schema.json` 的 `$id` 仍是 `https://charliie-dev-meta/...`。沒有查過是否有程式會比對這個值，所以沒改。
