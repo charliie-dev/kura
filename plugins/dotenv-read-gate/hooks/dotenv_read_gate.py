@@ -16,6 +16,15 @@
   `--exclude-from`）、rg 的 `-g`／`--glob`／`--iglob` 帶 `!` 的否定 glob、fd 之後的 `-E`。同一子句其他位置
   仍有 .env 字樣照常檢查；沒有 `!` 的 glob 與 `--include` 是納入，不移除。不承諾：任意程式（如自寫 script）收到
   `--exclude .env` 仍可能去讀它，threat model 只認誠實寫法。
+- varlock（varlock.dev）：秘密不放 .env，改由 .env.schema 描述、plugin 在執行時取值；.env.schema 屬範本檔，
+  Read 放行。會以明文印出 sensitive 值的 varlock 用法改為 ask（不是 deny）：`varlock printenv`、`varlock reveal`、
+  `varlock load` 帶 json／env／shell／json-full 格式（含 `-f=json`）且沒有 `--agent`、`varlock run -- printenv`／
+  無參數的 `env`、`varlock run --no-redact-stdout` 或 `_VARLOCK_REDACT_STDOUT=false`（關閉遮蔽）。varlock 前的
+  wrapper、runner 與其選項、shell 關鍵字（`for … do`、`if … then`、`time`、`env A=1`、`mise x --`、
+  `pnpm --filter x exec`）都會略過；`sh -c` 字串、`$(…)` 與反引號內文遞迴檢查；只記載指令的 heredoc 內文
+  不算；`--help` 放行。varlock 自己會遮蔽的用法放行：`varlock load`（pretty）、
+  `varlock load --agent`、`varlock explain`、一般的 `varlock run -- 指令`。不承諾：`varlock run -- sh -c '… | base64'`
+  這類先變形再印出的寫法（varlock 認不出），屬刻意規避；以 2026-12 的 varlock 1.x 和假秘密實測。
 - shell 註解只在本 gate 能完整解析的位置略過（字首的 `#`，且同一命令先前沒有 `(`、反引號、heredoc、
   `${`、`$[`、`$'` 或跳脫換行）；其餘位置的 `#` 一律當一般字元，照樣檢查。
 
@@ -66,6 +75,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import sys
 
 DEFAULT_SENTINEL = ".local/state/agent-hooks/dotenv-read-gate.off"
@@ -435,6 +445,367 @@ def hook_deny(
             ensure_ascii=False,
         )
     )
+
+
+def hook_ask(reason: str) -> None:
+    clean_reason = re.sub(CONTROL_BIDI, "", reason)
+    print(
+        json.dumps(
+            {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "ask",
+                    "permissionDecisionReason": clean_reason,
+                }
+            },
+            ensure_ascii=False,
+        )
+    )
+
+
+# varlock (https://varlock.dev) keeps secrets out of .env: .env.schema describes the
+# variables and plugins resolve sensitive values at run time. These subcommands print
+# a resolved sensitive value in plaintext (checked against varlock 1.x with a fake
+# secret): `load` with a machine format and no --agent, `printenv`, `reveal`. `load`
+# (pretty), `load --agent`, `explain` and output of `run` are redacted by varlock.
+VARLOCK_PLAIN_FORMATS = {"json", "env", "shell", "json-full"}
+# Words that may come before varlock in a stage: package runners and their subcommands,
+# wrappers, shell keywords. Options are skipped; the ones listed take a value.
+VARLOCK_RUNNERS = {"npx", "bunx", "pnpx", "aubx", "npm", "pnpm", "yarn", "bun", "aube"}
+VARLOCK_PREFIX_WORDS = VARLOCK_RUNNERS | {
+    "exec",
+    "x",
+    "dlx",
+    "run",
+    "--",
+    "command",
+    "builtin",
+    "noglob",
+    "nohup",
+    "env",
+    "time",
+    "timeout",
+    "gtimeout",
+    "nice",
+    "sudo",
+    "xargs",
+    "mise",
+    "workspace",
+    "do",
+    "then",
+    "else",
+    "elif",
+    "if",
+    "while",
+    "until",
+    "!",
+    "{",
+}
+VARLOCK_VALUE_OPTIONS = {
+    "--filter",
+    "-F",
+    "-C",
+    "--dir",
+    "--cwd",
+    "--prefix",
+    "-n",
+    "-u",
+    "-s",
+    "-k",
+    "--package",
+    "-p",
+}
+# Words after which the next word is a value, not the program (`yarn workspace web`,
+# `timeout 5`).
+VARLOCK_VALUE_WORDS = {"workspace", "timeout", "gtimeout"}
+SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
+# Commands that print the environment varlock run injects. varlock also redacts their
+# verbatim output; asking keeps the plaintext path explicit (the plan the user chose).
+ENV_PRINTERS = {"printenv", "env"}
+SUBSTITUTION = re.compile(r"(?<!\\)[$<>]\(([^()]*)\)|(?<!\\)`([^`]*?)(?<!\\)`")
+
+
+def stage_words(stage: str) -> list[str] | None:
+    """shlex words of a stage without whitespace-only tokens, or None when it does not
+    parse."""
+    try:
+        words = shlex.split(stage, comments=False, posix=True)
+    except ValueError:
+        return None
+    return [w for w in words if w.strip()]
+
+
+def varlock_words(stage: str) -> list[str] | None:
+    """The words after `varlock` in a pipeline stage (`varlock load -f json` gives
+    ["load", "-f", "json"]), past assignments, wrappers, package runners with their
+    options, and shell keywords; None when the stage does not run varlock."""
+    words = stage_words(stage)
+    if words is None:
+        return ["?"] if "varlock" in stage else None
+    index, skip_value = 0, False
+    while index < len(words):
+        word = words[index].lstrip("({!")
+        index += 1
+        if skip_value:
+            skip_value = False
+            continue
+        if not word:
+            continue
+        name = os.path.basename(word)
+        if name == "varlock" or re.fullmatch(r"varlock@[^/]+", name):
+            return words[index:]
+        if re.match(r"^[A-Za-z_]\w*=", word):
+            continue
+        if word.startswith("-"):
+            skip_value = word in VARLOCK_VALUE_OPTIONS
+            continue
+        if name in VARLOCK_PREFIX_WORDS:
+            skip_value = name in VARLOCK_VALUE_WORDS
+            continue
+        if re.fullmatch(r"\d+(\.\d+)?[smhd]?", word):
+            # A duration or count (`timeout -k 5 30 varlock …`).
+            continue
+        return None
+    return None
+
+
+def shell_strings(stage: str) -> list[str]:
+    """The -c strings a stage hands to a shell (`bash -c 'varlock printenv X'`)."""
+    words = stage_words(stage) or []
+    found = []
+    for index, word in enumerate(words):
+        # eval after wrappers or keywords (`time eval "…"`) runs its arguments too.
+        name = os.path.basename(word.lstrip("({!"))
+        if name == "eval":
+            found.append(" ".join(words[index + 1 :]))
+            break
+        if not (word.startswith("-") or name in VARLOCK_PREFIX_WORDS or "=" in word):
+            break
+    for index, word in enumerate(words[:-1]):
+        if os.path.basename(word.lstrip("({")) in SHELLS:
+            later = index + 1
+            while later < len(words) - 1:
+                option = words[later]
+                if not option.startswith("-"):
+                    break
+                if "c" in option[1:]:
+                    found.append(words[later + 1])
+                    break
+                # -o pipefail, -euo pipefail: a cluster ending in o takes a value.
+                later += 2 if option.endswith("o") and not option.startswith("--") else 1
+    return found
+
+
+def varlock_reason(args: list[str]) -> str | None:
+    """Why a varlock call needs the user, or None when its output stays redacted."""
+    if args == ["?"]:
+        return "無法解析的 varlock 指令"
+    rest = [a for a in args if a]
+    own = rest[: rest.index("--")] if "--" in rest else rest
+    if "-h" in own or "--help" in own:
+        return None
+    sub = next((a for a in rest if not a.startswith("-")), None)
+    if sub in {"printenv", "reveal"}:
+        return f"varlock {sub} 會以明文印出 sensitive 變數"
+    if sub == "load":
+        if "--agent" in rest:
+            return None
+        for index, arg in enumerate(rest):
+            value = None
+            if arg in {"-f", "--format"} and index + 1 < len(rest):
+                value = rest[index + 1]
+            elif arg.startswith("--format="):
+                value = arg.partition("=")[2]
+            elif arg.startswith("-f") and not arg.startswith("--") and len(arg) > 2:
+                # -fjson and -f=json
+                value = arg[2:].lstrip("=")
+            if value is not None and value in VARLOCK_PLAIN_FORMATS:
+                return f"varlock load --format {value} 會以明文印出 sensitive 變數（改用 varlock load --agent）"
+        return None
+    if sub == "run":
+        if "--no-redact-stdout" in rest:
+            return "varlock run --no-redact-stdout 會讓子程序的輸出不遮蔽 sensitive 值"
+        tail = rest[rest.index("--") + 1 :] if "--" in rest else rest[rest.index("run") + 1 :]
+        launched = [t for t in tail if not re.match(r"^[A-Za-z_]\w*=", t)]
+        if not launched:
+            return None
+        program = os.path.basename(launched[0])
+        operands = [t for t in launched[1:] if not t.startswith("-")]
+        if program == "printenv" or (program == "env" and not operands):
+            return f"varlock run -- {program} 會印出注入的環境變數（含 sensitive 值）"
+    return None
+
+
+TEXT_HEREDOC = re.compile(
+    r"(?P<cmd>(?:^|[\s;&|(`])(?:cat|git|gh)\b[^\n;&|]*?)<<-?\s*(?P<q>['\"])(?P<delim>\w+)(?P=q)"
+    r"(?P<rest>[^\n|]*)\n(?P<body>.*?)\n[ \t]*(?P=delim)[ \t]*(?=\n|\)|$)",
+    re.S,
+)
+SHELL_RUNNER = re.compile(
+    r"(?:^|[\s;&|(`])(?:[^\s;&|()`]*/)?(?:eval|source|sh|bash|zsh|dash|ksh)(?=\s|$|<|\))"
+)
+ANY_HEREDOC = re.compile(
+    r"(?<!<)<<(?!<)-?\s*(?P<q>['\"]?)(?P<delim>[A-Za-z_]\w*)(?P=q)[^\n]*\n(?P<body>.*?)"
+    r"\n[ \t]*(?P=delim)[ \t]*(?=\n|\)|$)",
+    re.S,
+)
+
+
+def masked_text(text: str, inert_double: bool) -> str | None:
+    """`text` with comments and single-quoted strings blanked, and with inert_double also
+    double-quoted strings holding no `$` or backtick (`--title "fix bash completion"`).
+    One scanner follows escapes, `$(…)` and backticks nested in double quotes, so a `'`
+    that is not a quote (`# don't`, `don\\'t`, `it's` in a heredoc body) pairs with
+    nothing. Heredoc bodies are kept as written. None when the quoting is unclear (an
+    unclosed quote, an ANSI-C `$'…'` string): the caller then trusts no quoted text."""
+    kept: list[str] = []
+
+    def keep(match):
+        kept.append(match.group("body"))
+        return match.group(0).replace(match.group("body"), f"\x00{len(kept) - 1}\x00", 1)
+
+    text = ANY_HEREDOC.sub(keep, text)
+    out = list(text)
+    # Frames: [kind, start, dynamic, depth]; kind is top, dq (double quotes), sub ($(…))
+    # or bt (backticks).
+    stack: list[list] = [["top", 0, False, 0]]
+    index = 0
+    while index < len(text):
+        char, frame = text[index], stack[-1]
+        kind = frame[0]
+        if char == "\\":
+            index += 2
+            continue
+        if kind == "dq":
+            if char == '"':
+                stack.pop()
+                if inert_double and not frame[2]:
+                    out[frame[1] : index + 1] = " " * (index + 1 - frame[1])
+            elif char == "$":
+                frame[2] = True
+                if text.startswith("$(", index):
+                    stack.append(["sub", index, False, 0])
+                    index += 1
+            elif char == "`":
+                frame[2] = True
+                stack.append(["bt", index, False, 0])
+            index += 1
+            continue
+        if char == "#" and (index == 0 or text[index - 1].isspace() or text[index - 1] in ";&|"):
+            end = text.find("\n", index)
+            end = len(text) if end == -1 else end
+            out[index:end] = " " * (end - index)
+            index = end
+            continue
+        if text.startswith("$'", index):
+            return None
+        if char == "'":
+            end = text.find("'", index + 1)
+            if end == -1:
+                return None
+            out[index : end + 1] = " " * (end + 1 - index)
+            index = end + 1
+            continue
+        if char == '"':
+            stack.append(["dq", index, False, 0])
+        elif text.startswith("$(", index):
+            stack.append(["sub", index, False, 0])
+            index += 1
+        elif char == "`":
+            if kind == "bt":
+                stack.pop()
+            else:
+                stack.append(["bt", index, False, 0])
+        elif kind == "sub" and char == "(":
+            frame[3] += 1
+        elif kind == "sub" and char == ")":
+            if frame[3]:
+                frame[3] -= 1
+            else:
+                stack.pop()
+        index += 1
+    if len(stack) > 1:
+        return None
+    result = "".join(out)
+    for number, body in enumerate(kept):
+        result = result.replace(f"\x00{number}\x00", body, 1)
+    return result
+
+
+def without_literal_text(command: str) -> tuple[str, bool]:
+    """(command, literal_ok): bodies of quoted-delimiter heredocs owned by cat, git or gh
+    (`git commit -m "$(cat <<'EOF' … EOF)"`) blanked, since the shell never runs them.
+    Nothing is blanked, and literal_ok turns False for nested text too, when the rest of
+    the command could run such text: a shell, eval or source anywhere outside the
+    blanked bodies (`eval "$(cat <<'EOF' …)"`, `cat <<'EOF' | bash`, `bash -c "$(…)"`),
+    or quoting too unclear to tell."""
+    stripped = TEXT_HEREDOC.sub(lambda m: m.group(0).replace(m.group("body"), ""), command)
+    # A runner word inside an inert quoted string (a PR title, a commit subject), a
+    # comment or a path (`git add bash/`) runs nothing.
+    masked = masked_text(stripped, inert_double=True)
+    if masked is None or SHELL_RUNNER.search(masked):
+        return command, False
+    return stripped, True
+
+
+def without_single_quotes(text: str) -> str:
+    """Text for the substitution scan: comments and single-quoted strings outside double
+    quotes removed, since `$(…)` in them is not expanded; unchanged when the quoting is
+    unclear."""
+    masked = masked_text(text, inert_double=False)
+    return text if masked is None else masked
+
+
+def check_varlock_command(
+    command: str, depth: int = 0, literal_ok: bool = True, deferred: bool = False
+) -> str | None:
+    """The reason to ask for a varlock call that prints resolved secrets, else None.
+    Heredoc text that only documents a command is skipped; `$(…)`, backticks and a
+    shell's -c string are checked too."""
+    # Cheap prefilter first: the heredoc scans below are slow on large bodies. It also
+    # covers _VARLOCK_REDACT_STDOUT, whose name contains "varlock".
+    if "varlock" not in command.lower():
+        return None
+    command = strip_safe_text_heredoc(command)
+    if literal_ok:
+        command, literal_ok = without_literal_text(command)
+    # Checked before the varlock prefilter: `_VARLOCK_REDACT_STDOUT=false npm run show`
+    # turns redaction off for a varlock run inside the script.
+    if re.search(r"_VARLOCK_REDACT_STDOUT\s*=\s*['\"]?(false|0)\b", command, re.I):
+        return "_VARLOCK_REDACT_STDOUT 關閉了 varlock run 的輸出遮蔽"
+    if "varlock" not in command.lower():
+        return None
+    if depth > 3:
+        return "含 varlock 的指令巢狀太深"
+    scan = without_single_quotes(command)
+    if deferred or not literal_ok:
+        # Text another shell runs (a -c string, a heredoc fed to bash) expands `\$(…)`
+        # and \`…\` itself: the escape only delays them.
+        scan = scan.replace("\\$", "$").replace("\\`", "`")
+    for match in SUBSTITUTION.finditer(scan):
+        inner = match.group(1) if match.group(1) is not None else match.group(2)
+        reason = check_varlock_command(inner, depth + 1, literal_ok)
+        if reason:
+            return reason
+    clauses = split_top_level_clauses(command)
+    if clauses is None:
+        return "無法解析含 varlock 的指令"
+    for clause in clauses:
+        stages = split_top_level_pipes(clause)
+        if stages is None:
+            return "無法解析含 varlock 的指令"
+        for stage in stages:
+            for code in shell_strings(stage):
+                reason = check_varlock_command(code, depth + 1, literal_ok, True)
+                if reason:
+                    return reason
+            args = varlock_words(stage)
+            if args is None:
+                continue
+            reason = varlock_reason(args)
+            if reason:
+                return reason
+    return None
 
 
 def _expand_braces(text: str, limit: int = BRACE_EXPANSION_LIMIT) -> list[str]:
@@ -1439,6 +1810,13 @@ def main() -> int:
                     session_id,
                     "Bash",
                     blocked_target,
+                )
+                return 0
+            varlock = check_varlock_command(command)
+            if varlock:
+                hook_ask(
+                    f"⚠️ [dotenv-read-gate] {varlock}。查看環境變數請用 varlock load --agent"
+                    "（sensitive 值會遮蔽）；確定要讓明文進入對話再允許。"
                 )
             return 0
 
