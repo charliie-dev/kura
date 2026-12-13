@@ -697,5 +697,81 @@ class OtherAgents(Fixture):
         self.assertEqual(self.decision("npm i -g foo"), "ask")
 
 
+class MovedAskRules(Fixture):
+    """sudo and credential reads, formerly settings.json permissions.ask rules."""
+
+    def read(self, tool, **tool_input):
+        payload = {"tool_name": tool, "cwd": str(self.root), "tool_input": tool_input}
+        return self.decision(None, payload=payload)
+
+    def test_sudo_asks_wherever_it_leads_a_command(self):
+        self.check(
+            [
+                ("sudo -n true", "ask"),
+                ("sudo -v", "ask"),
+                ("env A=1 sudo ls", "ask"),
+                ("timeout 5 sudo ls", "ask"),
+                ("ls && sudo rm x", "ask"),
+                ("bash -c 'sudo ls'", "ask"),
+                ("/usr/bin/sudo ls", "ask"),
+            ]
+        )
+
+    def test_naming_sudo_without_running_it_passes(self):
+        self.check(
+            [
+                ("command -v sudo", None),
+                ("which sudo", None),
+                ("echo sudo", None),
+                ("man sudo", None),
+                ("rg -n sudo README.md", None),
+            ]
+        )
+
+    def test_credential_reads_ask(self):
+        home = str(self.home)
+        for tool, tool_input in (
+            ("Read", {"file_path": "~/.aws/credentials"}),
+            ("Read", {"file_path": f"{home}/.aws/credentials"}),
+            ("Read", {"file_path": f"{home}/.AWS/credentials"}),
+            ("Read", {"file_path": "~/.ssh/id_ed25519"}),
+            ("Read", {"file_path": "~/.netrc"}),
+            ("Grep", {"pattern": "token", "path": "~/.kube"}),
+            ("Glob", {"pattern": "~/.config/gcloud/**"}),
+            ("Glob", {"pattern": "*", "path": f"{home}/.aws"}),
+            ("Read", {"file_path": "~/.docker/config.json"}),
+            ("Read", {"file_path": f"{self.home.name}/.npmrc"}),
+        ):
+            with self.subTest(tool=tool, tool_input=tool_input):
+                self.assertEqual(self.read(tool, **tool_input), "ask")
+
+    def test_a_symlink_into_a_credential_folder_asks(self):
+        (self.home / ".aws").mkdir()
+        (self.home / ".aws" / "credentials").write_text("x")
+        link = self.root / "innocent.txt"
+        link.symlink_to(self.home / ".aws" / "credentials")
+        self.assertEqual(self.read("Read", file_path=str(link)), "ask")
+
+    def test_ordinary_and_allowed_reads_pass(self):
+        home = str(self.home)
+        for tool, tool_input in (
+            ("Read", {"file_path": "~/.ssh/config"}),
+            ("Read", {"file_path": "~/.ssh/known_hosts"}),
+            ("Read", {"file_path": "~/.ssh/id_ed25519.pub"}),
+            ("Read", {"file_path": f"{home}/.awsome/notes.md"}),
+            ("Read", {"file_path": "README.md"}),
+            ("Grep", {"pattern": "aws", "path": "."}),
+            ("Grep", {"pattern": "token"}),
+            ("Glob", {"pattern": "**/*.py"}),
+            ("Glob", {"pattern": "~/.config/**"}),
+        ):
+            with self.subTest(tool=tool, tool_input=tool_input):
+                self.assertIsNone(self.read(tool, **tool_input))
+
+    def test_a_read_without_input_asks(self):
+        payload = {"tool_name": "Read", "cwd": str(self.root), "tool_input": "x"}
+        self.assertEqual(self.decision(None, payload=payload), "ask")
+
+
 if __name__ == "__main__":
     unittest.main()
