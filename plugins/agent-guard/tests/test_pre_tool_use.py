@@ -151,37 +151,124 @@ class Cloud(Fixture):
 
 
 class Installers(Fixture):
-    def test_package_runners_and_new_installs_ask(self):
+    def unsandboxed(self, command, extra_env=None):
+        payload = {
+            "tool_name": "Bash",
+            "cwd": str(self.root),
+            "tool_input": {"command": command, "dangerouslyDisableSandbox": True},
+        }
+        return self.decision(None, payload=payload, extra_env=extra_env)
+
+    RUNNERS = (
+        "npx -y skills add x",
+        "cd web && npx vitest",
+        "env FOO=1 npx foo",
+        "bash -c 'npx foo'",
+        "bash <<'EOF'\nnpx foo\nEOF",
+        "npm exec foo",
+        "npm x foo",
+        "pnpm dlx create-vite",
+        "yarn dlx x",
+        "bunx vitest",
+        "aubx foo",
+        "aube x foo",
+        "uvx ruff",
+        "uv tool run ruff check .",
+        "npx --yes --package renovate -- renovate-config-validator --strict renovate.json",
+        "npx -y react-doctor@0.9.23 --help",
+        "bunx oxfmt@0.73.0 --check README.md",
+        "mise exec npm:skills@latest -- skills --version",
+        "mise x pipx:black -- black .",
+        "mise x aqua:rhysd/actionlint@latest -- actionlint .github/workflows/x.yml",
+        "nix shell nixpkgs#duckdb -c duckdb",
+        "nix shell --inputs-from . nixpkgs#lua5_4 -c sh -c 'command -v lua'",
+        "nix run nixpkgs#hello",
+        "timeout 120 nix shell nixpkgs#ffmpeg -c ffmpeg -version",
+    )
+
+    def test_one_shot_runners_pass_inside_the_sandbox(self):
+        self.check([(command, None) for command in self.RUNNERS])
+
+    def test_one_shot_runners_ask_outside_the_sandbox(self):
+        for command in self.RUNNERS:
+            with self.subTest(command=command):
+                self.assertEqual(self.unsandboxed(command), "ask")
+
+    def test_sandbox_flag_false_counts_as_sandboxed(self):
+        payload = {
+            "tool_name": "Bash",
+            "cwd": str(self.root),
+            "tool_input": {"command": "npx foo", "dangerouslyDisableSandbox": False},
+        }
+        self.assertIsNone(self.decision(None, payload=payload))
+
+    def test_any_other_sandbox_flag_value_asks(self):
+        for value in ("true", 1, "yes"):
+            payload = {
+                "tool_name": "Bash",
+                "cwd": str(self.root),
+                "tool_input": {"command": "npx foo", "dangerouslyDisableSandbox": value},
+            }
+            with self.subTest(value=value):
+                self.assertEqual(self.decision(None, payload=payload), "ask")
+
+    def test_launched_command_is_still_checked(self):
         self.check(
             [
-                ("npx -y skills add x", "ask"),
-                ("cd web && npx vitest", "ask"),
-                ("env FOO=1 npx foo", "ask"),
-                ("bash -c 'npx foo'", "ask"),
-                ("bash <<'EOF'\nnpx foo\nEOF", "ask"),
-                ("npm exec foo", "ask"),
-                ("npm x foo", "ask"),
-                ("pnpm dlx create-vite", "ask"),
-                ("yarn dlx x", "ask"),
-                ("bunx vitest", "ask"),
-                ("aubx foo", "ask"),
-                ("aube x foo", "ask"),
+                ("npx prettier --check .", None),
+                ("nix shell nixpkgs#terraform -c terraform apply", "ask"),
+                ("nix shell nixpkgs#google-cloud-sdk -c gcloud projects delete x", "ask"),
+                ("uvx --from awscli aws s3 rm s3://b/k", "ask"),
+                ("mise x aqua:hashicorp/terraform -- terraform destroy", "ask"),
+                ("nix run nixpkgs#terraform -- apply", "ask"),
+                ("npx --yes --package @google-cloud/cli -- gcloud projects delete x", "ask"),
+                ("bunx terraform@1 destroy", "ask"),
+            ]
+        )
+
+    def test_unknown_launch_asks(self):
+        self.check(
+            [
+                ("npx -c 'eslint .'", "ask"),
+                ("npx --call='eslint .'", "ask"),
+                ('npx "$PKG"', "ask"),
+                ("npx -y", "ask"),
+                ('nix shell nixpkgs#jq -c "$CMD"', "ask"),
+                ("nix run", "ask"),
+            ]
+        )
+
+    def test_interactive_nix_shell_passes(self):
+        self.check([("nix shell nixpkgs#jq", None)])
+
+    def test_persistent_installs_still_ask(self):
+        self.check(
+            [
                 ("npm install lodash", "ask"),
                 ("npm i -g pnpm", "ask"),
+                ("pnpm add -D --save-exact tus-js-client@4.3.1", "ask"),
+                ("yarn global add x", "ask"),
                 ("brew install --cask beeper", "ask"),
                 ("pip install -q -e .", "ask"),
                 ("python3 -m pip install requests", "ask"),
-                ("uvx ruff", "ask"),
+                ("uv tool install ruff", "ask"),
+                ("uv add httpx", "ask"),
+                ("pipx run black", "ask"),
                 ("cargo install ripgrep", "ask"),
                 ("go install golang.org/x/tools/gopls@latest", "ask"),
-                ("mise exec npm:skills@latest -- skills --version", "ask"),
-                ("mise x pipx:black -- black .", "ask"),
+                ("mise use -g aqua:jqlang/jq", "ask"),
+                ("mise install aqua:jqlang/jq", "ask"),
                 ("mise exec -- terraform apply", "ask"),
-                ("nix shell nixpkgs#duckdb -c duckdb", "ask"),
-                ("nix run nixpkgs#hello", "ask"),
+                ("nix profile install nixpkgs#hello", "ask"),
                 ("nix-shell -p jq", "ask"),
             ]
         )
+
+    def test_other_agents_still_ask_for_runners(self):
+        for env in ({"GROK_PLUGIN_ROOT": "/unused"}, {"KURA_AGENT": "pi"}):
+            for command in ("npx foo", "nix shell nixpkgs#jq -c jq .", "mise x aqua:x/y -- y"):
+                with self.subTest(env=env, command=command):
+                    self.assertEqual(self.decision(command, extra_env=env), "ask")
 
     def test_lockfile_restores_and_ordinary_commands_pass(self):
         self.check(
@@ -607,7 +694,7 @@ class OtherAgents(Fixture):
         self.assertEqual(self.decision("git worktree remove --force x", extra_env=self.CODEX), "deny")
 
     def test_claude_ask_stays_ask(self):
-        self.assertEqual(self.decision("npx -y foo"), "ask")
+        self.assertEqual(self.decision("npm i -g foo"), "ask")
 
 
 if __name__ == "__main__":

@@ -223,11 +223,11 @@ class EndToEnd(Fixture):
         stub_dir.mkdir()
         stub = stub_env(stub_dir)
         extra = {k: stub[k] for k in ("ASK_EXPLAINER_CLAUDE", "ASK_EXPLAINER_STATE_DIR", "FAKE_SEEN", "FAKE_TEXT")}
-        output = self.hook({"tool_name": "Bash", "cwd": str(self.root), "tool_input": {"command": "npx cowsay hi"}}, extra)
+        output = self.hook({"tool_name": "Bash", "cwd": str(self.root), "tool_input": {"command": "npm i -g cowsay"}}, extra)
         data = json.loads(output)["hookSpecificOutput"]
         self.assertEqual(data["permissionDecision"], "ask")
         self.assertIn("【第三方判讀・haiku】風險：低", data["permissionDecisionReason"])
-        self.assertIn("npx cowsay hi", json.loads(Path(stub["FAKE_SEEN"]).read_text())["stdin"])
+        self.assertIn("npm i -g cowsay", json.loads(Path(stub["FAKE_SEEN"]).read_text())["stdin"])
 
     def test_allowed_call_never_reaches_the_model(self):
         stub_dir = self.root / "stub"

@@ -27,6 +27,18 @@ Not covered: recursive copies of a directory whose own name lands it on a switch
 (`exec 3<> f`) does not parse in tree-sitter-bash, so it is Bashka's parse-failure deny,
 not an ask here.
 
+Package runners (H9): one-shot runners (npx, bunx, pnpx, aubx, uvx, uv tool run, npm
+exec/x, pnpm dlx, yarn dlx, bun/aube x, nix shell, nix run, mise exec/x with a backend)
+pass when Claude Code runs the call inside its sandbox (sandboxed_claude: no
+dangerouslyDisableSandbox, hook under Claude Code); the command they launch is then
+checked like any other (`npx wrangler …`, `nix shell nixpkgs#x -c cmd`), and a launch
+that cannot be told (a -c shell string, a run-time word) asks. Outside the sandbox, and
+under Codex, Grok Build or pi, they ask. Installs that persist (npm -g, pnpm/yarn/bun add,
+brew, pip, uv add, pipx, cargo, go install, gem, nix profile, nix-env -i, mise use/install
+with a backend) always ask. The sandbox is the containment: writes stay in its allowlist,
+credentials stay hidden, network goes through its proxy. A malicious package can still
+read and change the working directory; that is the accepted trade.
+
 imp-permit: any word naming imp-permit, imp_permit(.py) or imp-permits asks
 (case-insensitive, after quote removal and brace expansion; the gate's own
 imp_permit_gate* files excepted), wherever it stands. A glob that may expand to one of
@@ -664,11 +676,13 @@ def unescape_double(text):
 class Shell:
     """Static view of a Bash command: words per simple command, in source order."""
 
-    def __init__(self, parser, decisions, targets, cwd):
+    def __init__(self, parser, decisions, targets, cwd, sandboxed=False):
         self.parser = parser
         self.decisions = decisions
         self.targets = targets
         self.cwd = cwd
+        # Claude Code runs this call inside its sandbox (see sandboxed_claude).
+        self.sandboxed = sandboxed
         self.nesting = 0
         # Directories an earlier command in this call creates (mkdir, git clone/init,
         # git worktree add), so their absence now is expected rather than a failed cd.
@@ -1100,7 +1114,7 @@ class Shell:
         elif base == "curl":
             self.curl(args)
         if base not in {"mise"}:
-            self.installers(base, args)
+            self.installers(base, args, words_seen)
         self.credentials(base, args)
         self.prod_arguments(base, args, words)
         # unwrap returns a suffix of words, so the arguments' tails are the same suffix.
@@ -1594,16 +1608,21 @@ class Shell:
 
     # -- H9: installers and package runners ------------------------------------------------
 
-    def installers(self, base, args):
+    def installers(self, base, args, words_seen):
         operands = [a for a in args if a is None or not a.startswith("-")]
         sub = operands[0] if operands else None
         flags = {a for a in args if a is not None and a.startswith("-")}
         global_install = bool({"-g", "--global"} & flags)
         reason = None
+        # One-shot runners (EPHEMERAL above): the words they launch, or None when that
+        # cannot be told. Left at NOT_EPHEMERAL for installs that change the machine.
+        launched = NOT_EPHEMERAL
         if base in {"npx", "bunx", "aubx", "pnpx", "uvx"}:
             reason = f"{base} downloads and runs a package"
+            launched = runner_launch(args)
         elif base == "npm" and sub in {"exec", "x"}:
             reason = f"npm {sub} downloads and runs a package"
+            launched = runner_launch(args_after(args, sub))
         elif base == "npm" and sub in {
             "install",
             "i",
@@ -1622,6 +1641,7 @@ class Shell:
                 reason = "npm install adds a new package"
         elif base == "pnpm" and sub == "dlx":
             reason = "pnpm dlx downloads and runs a package"
+            launched = runner_launch(args_after(args, sub))
         elif base in {"pnpm", "yarn", "bun", "aube"} and sub == "add":
             reason = f"{base} add installs a new package"
         elif (
@@ -1632,8 +1652,11 @@ class Shell:
             reason = f"{base} install adds a new package"
         elif base == "yarn" and sub in {"dlx", "global"}:
             reason = f"yarn {sub} installs or runs a new package"
+            if sub == "dlx":
+                launched = runner_launch(args_after(args, sub))
         elif base in {"bun", "aube"} and sub == "x":
             reason = f"{base} x downloads and runs a package"
+            launched = runner_launch(args_after(args, sub))
         elif base == "brew" and sub in {"install", "reinstall", "upgrade", "tap"}:
             reason = f"brew {sub} installs software"
         elif (
@@ -1660,6 +1683,9 @@ class Shell:
             or (sub == "tool" and operands[1:2] and operands[1] in {"install", "run"})
         ):
             reason = f"uv {sub} installs or runs a new package"
+            if sub == "tool" and operands[1] == "run":
+                # uv tool run is uvx spelled out.
+                launched = runner_launch(args_after(args, "run"))
         elif base == "pipx" and sub in {"install", "run", "inject"}:
             reason = f"pipx {sub} installs or runs a package"
         elif base == "cargo" and sub in {"install", "binstall"}:
@@ -1673,6 +1699,7 @@ class Shell:
             reason = "gem install installs a gem"
         elif base == "nix" and sub in {"shell", "run"}:
             reason = f"nix {sub} fetches and runs a package"
+            launched = nix_launch(sub, args_after(args, sub))
         elif (
             base == "nix"
             and sub == "profile"
@@ -1687,8 +1714,16 @@ class Shell:
             {"-i", "--install"} & flags or any(short_cluster(a, "i") for a in args)
         ):
             reason = "nix-env -i installs a package"
-        if reason is not None:
-            self.decisions.ask(reason)
+        if reason is None:
+            return
+        if launched is not NOT_EPHEMERAL and self.sandboxed:
+            if launched is None:
+                self.decisions.ask(f"{reason}, and which command it runs cannot be told")
+            elif launched:
+                # The runner itself passes; what it launches is checked like any command.
+                self.local(launched, [], (), b"", words_seen)
+            return
+        self.decisions.ask(reason)
 
     def mise(self, args, words_seen):
         operands = [a for a in args if a is None or not a.startswith("-")]
@@ -1699,7 +1734,10 @@ class Shell:
                 a for a in args[:split] if a is not None and not a.startswith("-")
             ][1:]
             backend = [s for s in specs if ":" in s]
-            if backend:
+            # exec/x only fetch into mise's install cache for this one run; inside the
+            # Claude Code sandbox that passes like the other one-shot runners. use and
+            # install still ask: they pin or keep the tool.
+            if backend and not (sub in {"exec", "x"} and self.sandboxed):
                 self.decisions.ask(
                     f"mise {sub} {backend[0]} fetches a package from a backend"
                 )
@@ -2340,6 +2378,129 @@ def static_tail(text):
     return match.group(1) if match and match.group(1) not in {".", ".."} else None
 
 
+NOT_EPHEMERAL = object()
+# Runner options that take a value, so the word after them is not the package.
+RUNNER_VALUE_OPTIONS = {
+    "-p",
+    "--package",
+    "--from",
+    "--with",
+    "-w",
+    "--python",
+    "--registry",
+    "--cache",
+    "--prefix",
+}
+# Runner options that run a shell string instead of a package binary.
+RUNNER_CODE_OPTIONS = {"-c", "--call", "--shell-mode"}
+NIX_VALUE_OPTIONS = {"--override-input", "--option", "--inputs-from", "-I", "--include", "--profile"}
+
+
+def sandboxed_claude(tool_input):
+    """True when Claude Code runs this Bash call inside its own sandbox: the hook runs
+    under Claude Code (runner rule: KURA_AGENT, else no GROK_PLUGIN_ROOT/PLUGIN_ROOT) and
+    the call leaves dangerouslyDisableSandbox unset or false. Codex, Grok Build and pi
+    payloads carry no such flag, so their calls count as unsandboxed. Assumes the
+    sandbox is enabled in settings (the deployed setup); with it switched off the flag
+    is absent and this still says True."""
+    named = os.environ.get("KURA_AGENT", "").strip().lower()
+    if named:
+        claude = named == "claude"
+    else:
+        claude = not os.environ.get("GROK_PLUGIN_ROOT") and not os.environ.get(
+            "PLUGIN_ROOT"
+        )
+    if not claude or not isinstance(tool_input, dict):
+        return False
+    return tool_input.get("dangerouslyDisableSandbox") in (None, False)
+
+
+def args_after(args, word):
+    """The arguments after the first occurrence of word (a subcommand)."""
+    for index, value in enumerate(args):
+        if value == word:
+            return args[index + 1 :]
+    return []
+
+
+def runner_launch(args):
+    """The words an npx-style runner launches: the package's binary (scope and @version
+    dropped) and its arguments, or the words after `--` when --package names the
+    package. None when that cannot be told: a run-time word, a -c shell string, or no
+    package at all. An unknown option that takes a value would shift the package by one;
+    out of scope, like other deliberate evasion."""
+    index, named_package = 0, False
+    while index < len(args):
+        arg = args[index]
+        if arg is None:
+            return None
+        if arg == "--":
+            rest = args[index + 1 :]
+            return rest if rest and None not in rest[:1] else None
+        if arg in RUNNER_CODE_OPTIONS or arg.split("=", 1)[0] in RUNNER_CODE_OPTIONS:
+            return None
+        if arg in RUNNER_VALUE_OPTIONS:
+            named_package |= arg in {"-p", "--package", "--from"}
+            index += 2
+            continue
+        if arg.startswith("-"):
+            named_package |= arg.startswith(("--package=", "--from="))
+            index += 1
+            continue
+        break
+    if index >= len(args):
+        return None
+    package, rest = args[index], args[index + 1 :]
+    if named_package:
+        # npx -p pkg bin args: the first operand is already the binary.
+        return [package, *rest]
+    name = package
+    if name.startswith("@") and "/" in name:
+        name = name.split("/", 1)[1]
+    name = name.split("@", 1)[0] if "@" in name[1:] else name
+    name = posixpath.basename(name) or package
+    return [name, *rest]
+
+
+def nix_launch(sub, args):
+    """The words nix shell -c/--command or nix run launches; [] for an interactive
+    `nix shell` with no command; None when a run-time word hides it. nix run starts the
+    installable's main program, named after the attribute (nixpkgs#ffmpeg runs ffmpeg),
+    with the arguments after `--`."""
+    index, installables = 0, []
+    while index < len(args):
+        arg = args[index]
+        if arg is None:
+            return None
+        if sub == "shell" and arg in {"-c", "--command"}:
+            rest = args[index + 1 :]
+            return rest if rest and rest[0] is not None else None
+        if arg == "--":
+            rest = args[index + 1 :]
+            if sub == "shell":
+                return None
+            program = installables[0] if installables else None
+            if program is None:
+                return None
+            return [nix_program(program), *rest]
+        if arg in NIX_VALUE_OPTIONS:
+            index += 3 if arg in {"--override-input", "--option"} else 2
+            continue
+        if arg.startswith("-"):
+            index += 1
+            continue
+        installables.append(arg)
+        index += 1
+    if sub == "shell":
+        return []
+    return [nix_program(installables[0])] if installables else None
+
+
+def nix_program(installable):
+    attr = installable.rsplit("#", 1)[-1]
+    return attr.rsplit(".", 1)[-1] or installable
+
+
 def unwrap(words):
     """The executable and its arguments after known prefixes such as env or sudo."""
     index = 0
@@ -2813,7 +2974,11 @@ def analyse(payload, decisions):
     from tree_sitter import Language, Parser
 
     shell = Shell(
-        Parser(Language(tree_sitter_bash.language())), decisions, targets, cwd
+        Parser(Language(tree_sitter_bash.language())),
+        decisions,
+        targets,
+        cwd,
+        sandboxed_claude(tool_input),
     )
     shell.analyse(command)
     if decisions.denies:
