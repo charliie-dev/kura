@@ -519,6 +519,8 @@ VARLOCK_VALUE_OPTIONS = {
 # `timeout 5`).
 VARLOCK_VALUE_WORDS = {"workspace", "timeout", "gtimeout"}
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
+# The login shell by variable (`$SHELL -c '…'`); shlex leaves the name unexpanded.
+SHELL_VARIABLES = {"$SHELL", "${SHELL}"}
 # Commands that print the environment varlock run injects. varlock also redacts their
 # verbatim output; asking keeps the plaintext path explicit (the plan the user chose).
 ENV_PRINTERS = {"printenv", "env"}
@@ -582,13 +584,15 @@ def shell_strings(stage: str) -> list[str]:
         if not (word.startswith("-") or name in VARLOCK_PREFIX_WORDS or "=" in word):
             break
     for index, word in enumerate(words[:-1]):
-        if os.path.basename(word.lstrip("({")) in SHELLS:
+        bare = word.lstrip("({")
+        if os.path.basename(bare) in SHELLS or bare in SHELL_VARIABLES:
             later = index + 1
             while later < len(words) - 1:
                 option = words[later]
                 if not option.startswith("-"):
                     break
-                if "c" in option[1:]:
+                # A short cluster holding c (`-c`, `-ec`); long options (`--norc`) never.
+                if not option.startswith("--") and "c" in option[1:]:
                     found.append(words[later + 1])
                     break
                 # -o pipefail, -euo pipefail: a cluster ending in o takes a value.
@@ -637,13 +641,33 @@ def varlock_reason(args: list[str]) -> str | None:
 
 
 TEXT_HEREDOC = re.compile(
-    r"(?P<cmd>(?:^|[\s;&|(`])(?:cat|git|gh)\b[^\n;&|]*?)<<-?\s*(?P<q>['\"])(?P<delim>\w+)(?P=q)"
+    r"(?P<cmd>(?:^|[\s;&|(`])(?:cat|git|gh|tee)\b[^\n;&|]*?)<<-?\s*(?P<q>['\"])(?P<delim>\w+)(?P=q)"
     r"(?P<rest>[^\n|]*)\n(?P<body>.*?)\n[ \t]*(?P=delim)[ \t]*(?=\n|\)|$)",
     re.S,
 )
+# Command position: the start of a line or a stage, past wrappers (`exec $SHELL`).
+# The & of a redirect (`2>&1`, `>&2`) separates nothing.
+_CMD_POS = r"(?:^|(?<=[\n;|(`])|(?<=[^<>]&))[ \t]*(?:(?:exec|env|command|nohup|time|sudo)[ \t]+)*"
+# Words in command position, each optionally sourced with `.` (one scan for all names).
+COMMAND_WORD = re.compile(_CMD_POS + r"(?:\.[ \t]+)?(?P<word>[^\s;&|<>()`\"']+)", re.M)
+# A shell named by a relative or home path, or by $SHELL. Elsewhere such a word is a
+# directory or text (`git add completions/bash`, `cd ~/dotfiles/zsh`,
+# `echo "shell is $SHELL"`), so it counts only in command position or before an option
+# or a redirect.
+_PATH_OR_VAR_SHELL = r"\"?(?:[^\s;&|()`\"]*/(?:sh|bash|zsh|dash|ksh)|\$\{?SHELL\}?)\"?"
+# A shell, eval or source: a bare name or an absolute path anywhere, or the forms above.
 SHELL_RUNNER = re.compile(
-    r"(?:^|[\s;&|(`])(?:[^\s;&|()`]*/)?(?:eval|source|sh|bash|zsh|dash|ksh)(?=\s|$|<|\))"
+    r"(?:^|[\s;&|(`\"])(?:/[^\s;&|()`\"]*/)?(?:eval|source|sh|bash|zsh|dash|ksh)(?=\s|$|<|\)|\")"
+    r"|" + _CMD_POS + _PATH_OR_VAR_SHELL + r"(?=\s|$|<|\))"
+    r"|(?<=[\s;&|(`])" + _PATH_OR_VAR_SHELL + r"(?=[ \t]+-|[ \t]*<)",
+    re.M,
 )
+# The word after a shell or source when it names a script file (`source .venv/bin/activate`,
+# `bash scripts/setup.sh`): it reads that file, not text from this command, unless the
+# same command writes that file (runs_command_text checks).
+SCRIPT_OPERAND = re.compile(r"[ \t]+(?!-|/dev/(?:stdin|fd/))(?P<file>[\w./~][^\s;&|<>()`$\"'\\]*)(?=[\s;&|)]|$)")
+# Files a command writes: `> x.sh`, `>> x.sh`, `tee [-a] x.sh`.
+WRITTEN_FILE = re.compile(r"(?:>>?|\btee(?:[ \t]+-\w+)*)[ \t]*['\"]?(?P<file>[^\s;&|<>'\"()]+)")
 ANY_HEREDOC = re.compile(
     r"(?<!<)<<(?!<)-?\s*(?P<q>['\"]?)(?P<delim>[A-Za-z_]\w*)(?P=q)[^\n]*\n(?P<body>.*?)"
     r"\n[ \t]*(?P=delim)[ \t]*(?=\n|\)|$)",
@@ -651,85 +675,180 @@ ANY_HEREDOC = re.compile(
 )
 
 
-def masked_text(text: str, inert_double: bool) -> str | None:
-    """`text` with comments and single-quoted strings blanked, and with inert_double also
-    double-quoted strings holding no `$` or backtick (`--title "fix bash completion"`).
-    One scanner follows escapes, `$(…)` and backticks nested in double quotes, so a `'`
-    that is not a quote (`# don't`, `don\\'t`, `it's` in a heredoc body) pairs with
-    nothing. Heredoc bodies are kept as written. None when the quoting is unclear (an
-    unclosed quote, an ANSI-C `$'…'` string): the caller then trusts no quoted text."""
+def scan_quoting(
+    text: str, inert_double: bool, heredoc: bool = False
+) -> tuple[str, list[str]] | None:
+    """(masked, substitutions) for `text`, or None when the quoting is unclear (an
+    unclosed quote or substitution): the caller then trusts no quoted text.
+
+    masked is `text` with comments, single-quoted and ANSI-C `$'…'` strings blanked, and
+    with inert_double also double-quoted strings holding no `$` or backtick
+    (`--title "fix bash completion"`). substitutions are the bodies of the outermost
+    `$(…)`, `<(…)`, `>(…)` and backticks, however deeply they nest parentheses or quotes.
+    One scanner follows escapes, nesting inside double quotes and the `x)` patterns of a
+    case inside `$(…)`, so a `'` that is not a quote (`# don't`, `don\\'t`, `it's` in a
+    heredoc body) pairs with nothing. Heredoc bodies are kept as written; their
+    substitutions are listed too, scanned with heredoc=True, where quotes are plain
+    characters (an unquoted body expands them; a quoted one may be fed to a shell)."""
     kept: list[str] = []
 
     def keep(match):
         kept.append(match.group("body"))
         return match.group(0).replace(match.group("body"), f"\x00{len(kept) - 1}\x00", 1)
 
+    def restore(part: str) -> str:
+        for number, body in enumerate(kept):
+            part = part.replace(f"\x00{number}\x00", body, 1)
+        return part
+
     text = ANY_HEREDOC.sub(keep, text)
     out = list(text)
-    # Frames: [kind, start, dynamic, depth]; kind is top, dq (double quotes), sub ($(…))
+    bodies: list[str] = []
+    # Frames: [kind, start, dynamic, depth, open cases]; kind is top, dq (double quotes),
+    # hd (a heredoc body: like dq, but `"` is a plain character), sub ($(…), <(…), >(…))
     # or bt (backticks).
-    stack: list[list] = [["top", 0, False, 0]]
-    index = 0
+    stack: list[list] = [["top", 0, False, 0, 0]]
+    if heredoc:
+        stack.append(["hd", 0, False, 0, 0])
+
+    def close(frame: list, end: int) -> None:
+        stack.pop()
+        if not any(f[0] in ("sub", "bt") for f in stack):
+            bodies.append(restore(text[frame[1] + (1 if frame[0] == "bt" else 2) : end]))
+
+    def word_at(index: int, word: str, start: int) -> bool:
+        """`word` at `index` in command position: after `start` (the frame's opening),
+        a separator or a keyword, so `grep -c case` and `case-insensitive` do not count."""
+        after = text[index + len(word) : index + len(word) + 1] or " "
+        if not text.startswith(word, index) or after.isalnum() or after in "_-":
+            return False
+        # A bounded look back: a long frame full of `…case` words must stay linear.
+        before = text[max(start, index - 40) : index].rstrip(" \t")
+        return not before or before[-1] in ";&|(\n" or bool(
+            re.search(r"(?:^|\s)(?:then|do|else|!|\{)$", before)
+        )
+
+    index, escaped_until = 0, -1
     while index < len(text):
         char, frame = text[index], stack[-1]
         kind = frame[0]
         if char == "\\":
             index += 2
+            escaped_until = index
             continue
-        if kind == "dq":
-            if char == '"':
+        if kind in ("dq", "hd"):
+            if char == '"' and kind == "dq":
                 stack.pop()
                 if inert_double and not frame[2]:
                     out[frame[1] : index + 1] = " " * (index + 1 - frame[1])
             elif char == "$":
                 frame[2] = True
                 if text.startswith("$(", index):
-                    stack.append(["sub", index, False, 0])
+                    stack.append(["sub", index, False, 0, 0])
                     index += 1
             elif char == "`":
                 frame[2] = True
-                stack.append(["bt", index, False, 0])
+                stack.append(["bt", index, False, 0, 0])
+            elif kind == "hd" and char in "<>" and text.startswith("(", index + 1):
+                # A body fed to a shell runs its process substitutions.
+                stack.append(["sub", index, False, 0, 0])
+                index += 1
             index += 1
             continue
-        if char == "#" and (index == 0 or text[index - 1].isspace() or text[index - 1] in ";&|"):
+        if (
+            char == "#"
+            and index != escaped_until
+            and (index == 0 or text[index - 1].isspace() or text[index - 1] in ";&|")
+        ):
             end = text.find("\n", index)
             end = len(text) if end == -1 else end
             out[index:end] = " " * (end - index)
             index = end
             continue
-        if text.startswith("$'", index):
-            return None
-        if char == "'":
-            end = text.find("'", index + 1)
-            if end == -1:
+        if char == "'" or text.startswith("$'", index):
+            ansi = char == "$"
+            end = index + (2 if ansi else 1)
+            while end < len(text) and text[end] != "'":
+                end += 2 if ansi and text[end] == "\\" else 1
+            if end >= len(text):
                 return None
             out[index : end + 1] = " " * (end + 1 - index)
             index = end + 1
             continue
         if char == '"':
-            stack.append(["dq", index, False, 0])
-        elif text.startswith("$(", index):
-            stack.append(["sub", index, False, 0])
+            stack.append(["dq", index, False, 0, 0])
+        elif char in "$<>" and text.startswith("(", index + 1):
+            stack.append(["sub", index, False, 0, 0])
             index += 1
         elif char == "`":
             if kind == "bt":
-                stack.pop()
+                close(frame, index)
             else:
-                stack.append(["bt", index, False, 0])
+                stack.append(["bt", index, False, 0, 0])
+        elif kind == "sub" and word_at(index, "case", frame[1] + 2):
+            frame[4] += 1
+        elif kind == "sub" and frame[4] and word_at(index, "esac", frame[1] + 2):
+            frame[4] -= 1
         elif kind == "sub" and char == "(":
             frame[3] += 1
         elif kind == "sub" and char == ")":
             if frame[3]:
                 frame[3] -= 1
-            else:
-                stack.pop()
+            elif not frame[4]:
+                close(frame, index)
+            # Inside a case, a bare `)` ends a pattern (`x)`), not the substitution.
         index += 1
-    if len(stack) > 1:
+    if len(stack) > (2 if heredoc else 1):
         return None
-    result = "".join(out)
-    for number, body in enumerate(kept):
-        result = result.replace(f"\x00{number}\x00", body, 1)
-    return result
+    for body in kept:
+        scanned = scan_quoting(body, inert_double=False, heredoc=True)
+        if scanned is not None:
+            bodies.extend(scanned[1])
+        else:
+            # An unpaired `<(` in a body (`print("a <(b")`) leaves this command's own
+            # quoting clear; the body's substitutions fall back to the regex.
+            bodies.extend(
+                m.group(1) if m.group(1) is not None else m.group(2)
+                for m in SUBSTITUTION.finditer(body)
+            )
+    return restore("".join(out)), bodies
+
+
+def masked_text(text: str, inert_double: bool) -> str | None:
+    """scan_quoting's masked text, or None when the quoting is unclear."""
+    scanned = scan_quoting(text, inert_double)
+    return None if scanned is None else scanned[0]
+
+
+def runs_command_text(masked: str, command: str) -> bool:
+    """True when a shell, eval or source in `masked` could run text from this command:
+    it reads stdin, a -c string, a substitution or a quoted word. A shell or source that
+    names a script file (`source .venv/bin/activate`) runs that file instead, unless
+    `command` also writes a file of that name (`cat > x.sh <<'EOF' … bash x.sh`)."""
+    # Digit-only targets are file descriptors or text (`2>&1`, `retry when count > 1`).
+    written = {
+        os.path.basename(m.group("file"))
+        for m in WRITTEN_FILE.finditer(command)
+        if not m.group("file").startswith("/dev/") and not m.group("file").isdigit()
+    }
+    if written:
+        for match in COMMAND_WORD.finditer(masked):
+            # The written file run directly (`chmod +x x.sh && ./x.sh`, `. ./x.sh`). A bare
+            # name without a dot is a command (`git diff > patch; patch -p1 < patch`); a
+            # variable (`cat > $f …; $f`) is the file.
+            word = match.group("word")
+            name = os.path.basename(word)
+            if name in written and ("/" in word or "." in name or word.startswith("$")):
+                return True
+    for match in SHELL_RUNNER.finditer(masked):
+        operand = SCRIPT_OPERAND.match(masked, match.end())
+        if (
+            operand is None
+            or match.group(0).rstrip().endswith("eval")
+            or os.path.basename(operand.group("file")) in written
+        ):
+            return True
+    return False
 
 
 def without_literal_text(command: str) -> tuple[str, bool]:
@@ -743,17 +862,21 @@ def without_literal_text(command: str) -> tuple[str, bool]:
     # A runner word inside an inert quoted string (a PR title, a commit subject), a
     # comment or a path (`git add bash/`) runs nothing.
     masked = masked_text(stripped, inert_double=True)
-    if masked is None or SHELL_RUNNER.search(masked):
+    # Written files come from the command with text heredoc bodies blanked, so a `> git`
+    # in a commit message names no file.
+    if masked is None or runs_command_text(masked, stripped):
         return command, False
     return stripped, True
 
 
-def without_single_quotes(text: str) -> str:
-    """Text for the substitution scan: comments and single-quoted strings outside double
-    quotes removed, since `$(…)` in them is not expanded; unchanged when the quoting is
-    unclear."""
-    masked = masked_text(text, inert_double=False)
-    return text if masked is None else masked
+def substitutions(text: str) -> list[str]:
+    """Bodies of the outermost substitutions in `text`. When the quoting is unclear,
+    every `$(…)`, `<(…)`, `>(…)` and backtick span without nested parentheses, even in
+    single quotes or comments."""
+    scanned = scan_quoting(text, inert_double=False)
+    if scanned is not None:
+        return scanned[1]
+    return [m.group(1) if m.group(1) is not None else m.group(2) for m in SUBSTITUTION.finditer(text)]
 
 
 def check_varlock_command(
@@ -775,15 +898,14 @@ def check_varlock_command(
         return "_VARLOCK_REDACT_STDOUT 關閉了 varlock run 的輸出遮蔽"
     if "varlock" not in command.lower():
         return None
-    if depth > 3:
+    if depth > 5:
         return "含 varlock 的指令巢狀太深"
-    scan = without_single_quotes(command)
+    scan = command
     if deferred or not literal_ok:
         # Text another shell runs (a -c string, a heredoc fed to bash) expands `\$(…)`
-        # and \`…\` itself: the escape only delays them.
-        scan = scan.replace("\\$", "$").replace("\\`", "`")
-    for match in SUBSTITUTION.finditer(scan):
-        inner = match.group(1) if match.group(1) is not None else match.group(2)
+        # and \`…\` itself: the escape only delays them. `\\$(…)` already expands here.
+        scan = re.sub(r"(?<!\\)((?:\\\\)*)\\([$`])", r"\1\2", scan)
+    for inner in substitutions(scan):
         reason = check_varlock_command(inner, depth + 1, literal_ok)
         if reason:
             return reason

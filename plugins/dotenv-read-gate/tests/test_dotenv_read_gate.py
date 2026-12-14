@@ -900,6 +900,38 @@ class DotenvReadGateTest(unittest.TestCase):
             "echo \"$(cd \"$PWD\" && bash -c \"$(cat <<'EOF'\nvarlock printenv API_KEY\nEOF\n)\")\"",
             # A # right after ( is not a comment in a regex.
             '[[ x =~ ^(#|x) ]] && echo "$(varlock printenv API_KEY)"',
+            # The login shell by variable.
+            "$SHELL -c 'varlock printenv API_KEY'",
+            "\"$SHELL\" -c \"$(cat <<'EOF'\nvarlock printenv API_KEY\nEOF\n)\"",
+            # Substitutions holding parentheses, case patterns or an escaped backslash.
+            "echo \"$(case x in x) echo \"it's $(varlock printenv API_KEY) isn't\";; esac)\"",
+            'echo "$(cd "$(pwd)" && varlock printenv API_KEY)"',
+            'echo "\\\\$(varlock printenv API_KEY)"',
+            'diff <(echo "$(varlock printenv API_KEY)") /dev/null',
+            # An escaped space before # does not start a comment.
+            'echo a\\ #b "$(varlock printenv API_KEY)"',
+            # source reading a substitution runs its text.
+            "source <(cat <<'EOF'\nvarlock printenv API_KEY\nEOF\n)",
+            # A script written by this same command, then run.
+            "cat > x.sh <<'EOF'\nvarlock printenv API_KEY\nEOF\nbash x.sh",
+            "cat <<'EOF' > run.sh && bash run.sh\nvarlock printenv API_KEY\nEOF",
+            "tee run.sh <<'EOF' >/dev/null\nvarlock printenv API_KEY\nEOF\nsh run.sh",
+            "cat > env.sh <<'EOF'\nexport K=\"$(varlock printenv API_KEY)\"\nEOF\nsource env.sh && echo \"$K\"",
+            # Process substitution in a heredoc body fed to a shell.
+            "bash <<'EOF'\nwhile read -r l; do echo \"$l\"; done < <(varlock load -f env)\nEOF",
+            "cat <<'EOF' | bash\ncat <(varlock load -f json)\nEOF",
+            # eval has no script file; long options never hold -c; $SHELL in a subshell.
+            "eval exec \"$(cat <<'EOF'\nvarlock printenv API_KEY\nEOF\n)\"",
+            "bash --norc -c 'varlock printenv API_KEY'",
+            "($SHELL -c 'varlock printenv API_KEY')",
+            "~/.nix-profile/bin/bash -c \"$(cat <<'EOF'\nvarlock printenv API_KEY\nEOF\n)\"",
+            # The written script run directly, sourced, or by $SHELL or a relative shell.
+            "cat > x.sh <<'EOF'\n#!/bin/sh\nvarlock printenv API_KEY\nEOF\nchmod +x x.sh && ./x.sh",
+            "cat > x.sh <<'EOF'\nvarlock printenv API_KEY\nEOF\n. ./x.sh",
+            "cat > x.sh <<'EOF'\nvarlock printenv API_KEY\nEOF\n$SHELL x.sh",
+            "cat > x.sh <<'EOF'\nvarlock printenv API_KEY\nEOF\n./bash x.sh",
+            "cat <<'EOF' | $SHELL\nvarlock printenv API_KEY\nEOF",
+            "f=$(mktemp); cat > $f <<'EOF'\nvarlock printenv API_KEY\nEOF\nchmod +x $f; $f",
         )
         # Known-good: varlock keeps these redacted, or they do not run varlock.
         allowed = (
@@ -939,7 +971,33 @@ class DotenvReadGateTest(unittest.TestCase):
             # A runner word in a comment, or after an apostrophe in a title, runs nothing.
             "# rerun bash later\ngit commit -m \"$(cat <<'EOF'\nvarlock printenv X\nEOF\n)\"",
             "gh pr create --title \"don't eval heredocs\" --body \"$(cat <<'EOF'\nvarlock printenv X\nEOF\n)\"",
+            # A runner given a script file, an ANSI-C string, a directory named like a shell.
+            "source .venv/bin/activate && git commit -m \"$(cat <<'EOF'\nvarlock printenv X\nEOF\n)\"",
+            "printf $'x\\n' && git commit -m \"$(cat <<'EOF'\nvarlock printenv X\nEOF\n)\"",
+            "git add completions/bash completions/zsh && git commit -m \"$(cat <<'EOF'\n`varlock printenv`\nEOF\n)\"",
+            "cd ~/dotfiles/zsh && git commit -m \"$(cat <<'EOF'\nvarlock printenv X\nEOF\n)\"",
+            # tee writes the heredoc text to a file.
+            "tee -a CHANGELOG.md <<'EOF'\n- ask before `varlock printenv`\nEOF",
+            # case as an argument, $SHELL as text, four nested substitutions.
+            "n=$(grep -c case README.md); git commit -m \"$(cat <<'EOF'\nvarlock printenv X\nEOF\n)\"",
+            "echo \"shell is $SHELL\"; git commit -m \"$(cat <<'EOF'\nvarlock printenv X\nEOF\n)\"",
+            'echo "$(dirname "$(dirname "$(realpath "$(command -v varlock)")")")"',
+            # $SHELL and shell-named directories as text; an unpaired <( in a script body.
+            "echo \"shell is $SHELL\"\ngit commit -m \"$(cat <<'EOF'\nvarlock printenv X\nEOF\n)\"",
+            "echo $SHELL\ngit commit -m \"$(cat <<'EOF'\nvarlock printenv X\nEOF\n)\"",
+            "git add completions/bash\ngit commit -m \"$(cat <<'EOF'\nvarlock printenv X\nEOF\n)\"",
+            "python3 - <<'EOF'\nprint(\"a <(b\")\nEOF\ngit commit -m \"$(cat <<'EOF'\nvarlock printenv X\nEOF\n)\"",
+            # A descriptor redirect, a `>` in message text, a file named like a command.
+            "npm test 2>&1 | tail -n 3; git commit -m \"$(cat <<'EOF'\nretry when count > 1\nvarlock printenv X\nEOF\n)\"",
+            "git commit -m \"$(cat <<'EOF'\nmove hub -> gh\nvarlock printenv X\nEOF\n)\" && gh pr create --fill",
+            "git diff > patch; patch -p1 < patch; git commit -m \"$(cat <<'EOF'\nvarlock printenv X\nEOF\n)\"",
         )
+        # Many redirects in a large unquoted heredoc stay linear.
+        rows = "".join(f"<tr><td>{n}</td><td>a > b</td></tr>\n" for n in range(3000))
+        command = f"cat > page.html <<EOF\n{rows}EOF\nvarlock load"
+        started = time.monotonic()
+        self.assertAllowed({"tool_name": "Bash", "tool_input": {"command": command}})
+        self.assertLess(time.monotonic() - started, 3)
         for command in asked + allowed:
             with self.subTest(command=command):
                 payload = {"tool_name": "Bash", "tool_input": {"command": command}}
