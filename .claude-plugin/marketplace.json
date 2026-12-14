@@ -229,7 +229,7 @@
     {
       "name": "dotenv-read-gate",
       "source": "./plugins/dotenv-read-gate",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "description": "Security gate: blocks printing .env-style secret files through Read or Bash; listing key names and grepping non-secret keys still pass; asks before varlock prints a sensitive value in plaintext",
       "author": {
         "name": "charliie-dev"
