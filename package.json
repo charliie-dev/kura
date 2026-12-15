@@ -18,7 +18,8 @@
       "./plugins/gate-authoring/skills",
       "./plugins/handoff/skills",
       "./plugins/imp/skills",
-      "./plugins/pr-review/skills"
+      "./plugins/pr-review/skills",
+      "./plugins/sharpen/skills"
     ]
   }
 }

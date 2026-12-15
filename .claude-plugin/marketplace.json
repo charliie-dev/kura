@@ -420,6 +420,23 @@
       "category": "productivity"
     },
     {
+      "name": "sharpen",
+      "source": "./plugins/sharpen",
+      "version": "0.1.0",
+      "description": "Before acting on a one- or two-line request, research the primary sources read-only, then come back with the findings and a sharpened request for the user to approve",
+      "author": {
+        "name": "charliie-dev"
+      },
+      "license": "MIT",
+      "keywords": [
+        "requirements",
+        "research",
+        "alignment",
+        "skill"
+      ],
+      "category": "productivity"
+    },
+    {
       "name": "skill-description-gate",
       "source": "./plugins/skill-description-gate",
       "version": "0.1.0",

@@ -1,0 +1,6 @@
+name = "sharpen"
+version = "0.1.0"
+description = "Before acting on a one- or two-line request, research the primary sources read-only, then come back with the findings and a sharpened request for the user to approve"
+category = "productivity"
+keywords = ["requirements", "research", "alignment", "skill"]
+license = "MIT"
