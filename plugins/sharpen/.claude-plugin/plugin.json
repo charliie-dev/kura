@@ -1,0 +1,17 @@
+{
+  "name": "sharpen",
+  "version": "0.1.0",
+  "description": "Before acting on a one- or two-line request, research the primary sources read-only, then come back with the findings and a sharpened request for the user to approve",
+  "author": {
+    "name": "charliie-dev"
+  },
+  "homepage": "https://github.com/charliie-dev/kura/tree/main/plugins/sharpen",
+  "repository": "https://github.com/charliie-dev/kura",
+  "license": "MIT",
+  "keywords": [
+    "requirements",
+    "research",
+    "alignment",
+    "skill"
+  ]
+}
