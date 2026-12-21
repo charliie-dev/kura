@@ -10,6 +10,8 @@ uv = "latest"
 "aqua:jqlang/jq" = "latest"
 # seed-round.bats greps SKILL.md with rg; the ubuntu runner does not ship ripgrep.
 "aqua:BurntSushi/ripgrep" = "latest"
+# Workflow lint (jactionlint v3), run by lint:workflows.
+"github:jdx/arbitre" = "3.1.0"
 # The bashka plugin's tests run this pinned release against its fixed policy (the tests check the
 # binary's SHA256 per platform). Linux takes the static musl build the hashes were taken from.
 [tools."github:dmtrKovalenko/bashka"]
@@ -85,6 +87,10 @@ run = "python3 -IS tools/install_agents.py codex"
 description = "Copy the generated pi agents into ~/.pi/agent/agents (needs a pi subagent extension)"
 run = "python3 -IS tools/install_agents.py pi"
 
+[tasks."lint:workflows"]
+description = "Lint the GitHub Actions workflows with arbitre"
+run = "arbitre .github/workflows/*.yml"
+
 [tasks.ci]
 description = "What CI runs"
-depends = ["check", "test"]
+depends = ["check", "test", "lint:workflows"]
