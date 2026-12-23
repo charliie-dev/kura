@@ -184,6 +184,21 @@ PY
   [ "${output}" = "raw ancestry-header checks: ok" ]
 }
 
+@test "a tree or parent id whose length differs from the commit id is refused, in both directions" {
+  run python3 -I - "${CHECKER}" <<'PY'
+import importlib.util
+import sys
+
+spec = importlib.util.spec_from_file_location("raw_commit_ancestors_check", sys.argv[1])
+check = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(check)
+check.oid_width_checks()
+print("ok")
+PY
+  [ "${status}" -eq 0 ] || { echo "${output}"; false; }
+  [ "${output}" = "ok" ]
+}
+
 @test "helper and checker parse with the Python 3.6 grammar and reject newer syntax and selected API controls" {
   run python3 - "${HELPER}" "${CHECKER}" <<'PY'
 import ast, pathlib, sys

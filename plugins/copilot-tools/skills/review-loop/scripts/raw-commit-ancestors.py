@@ -46,7 +46,10 @@ def _parent_key(line):
     return token.lower() == b"parent"
 
 
-def parse_commit(raw):
+def parse_commit(raw, oid=None):
+    # One repository has one object format, so the tree and every parent id have the length of
+    # the commit's own id (`oid`); without `oid`, the tree id sets that length. TREE_RE and
+    # PARENT_RE accept 40 or 64 characters each, and only this check ties them together.
     separator = raw.find(b"\n\n")
     if separator < 0:
         raise RawAncestryError("commit has no header separator")
@@ -54,8 +57,12 @@ def parse_commit(raw):
     if b"\x00" in header:
         raise RawAncestryError("commit header contains NUL")
     lines = header.split(b"\n")
-    if not lines or TREE_RE.fullmatch(lines[0]) is None:
+    tree = TREE_RE.fullmatch(lines[0]) if lines else None
+    if tree is None:
         raise RawAncestryError("commit has invalid tree header")
+    width = len(oid) if oid is not None else len(tree.group(1))
+    if len(tree.group(1)) != width:
+        raise RawAncestryError("commit header id length does not match the commit id")
 
     parents = []
     index = 1
@@ -63,6 +70,8 @@ def parse_commit(raw):
         match = PARENT_RE.fullmatch(lines[index])
         if match is None:
             break
+        if len(match.group(1)) != width:
+            raise RawAncestryError("commit header id length does not match the commit id")
         parents.append(match.group(1).decode("ascii"))
         index += 1
 
@@ -92,7 +101,7 @@ class RawCommitGraph(object):
             raise RawAncestryError("object read failed: {}".format(exc))
         if len(raw) > self.limits.object_bytes:
             raise RawAncestryError("object size limit exceeded")
-        parents = parse_commit(raw)
+        parents = parse_commit(raw, oid)
         self.edge_count += len(parents)
         if self.edge_count > self.limits.edges:
             raise RawAncestryError("parent edge limit exceeded")
