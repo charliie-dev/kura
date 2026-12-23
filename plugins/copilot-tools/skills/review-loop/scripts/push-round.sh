@@ -118,7 +118,7 @@ raw_range() {  # <base-full-sha> <head-full-sha>
   [ "${helper_status}" -eq 0 ] || return 1
   [ ! -s "${range_pid_file}" ] || return 1
   LC_ALL=C awk '
-    length($0) != 40 || $0 !~ /^[0-9a-f]+$/ || seen[$0]++ { exit 1 }
+    (length($0) != 40 && length($0) != 64) || $0 !~ /^[0-9a-f]+$/ || seen[$0]++ { exit 1 }
     previous != "" && $0 < previous { exit 1 }
     { previous=$0 }
   ' "${range_output_file}" || return 1

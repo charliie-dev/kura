@@ -653,7 +653,7 @@ PY
 }
 
 @test "STATE_INVALID: an abbreviated ledger sha collides with the full extra_commits sha" {
-  # The schema permits a 4-40 ledger sha while extra_commits is always full 40, so exact string
+  # The schema permits a 4-64 ledger sha while extra_commits is always full length, so exact string
   # equality missed a real collision. Matched by prefix, textually -- no checkout is consulted.
   full="aaaa111111111111111111111111111111111111"
   jq -n --arg f "${full}" '{schema:4, owner:"o", repo:"r", pr:1, baseline:0, round:1, phase:"watching",
@@ -672,6 +672,18 @@ PY
     extra_commits:[{sha:$f, round:1, reason:"x"}]}' > "${BATS_TEST_TMPDIR}/d.json"
   run bash "${SCRIPT}" "${BATS_TEST_TMPDIR}/d.json"
   [ "${status}" -eq 0 ]
+}
+
+@test "STATE_INVALID: a 40- to 63-character ledger prefix of a 64-character extra_commits sha collides" {
+  full=$(printf 'd%.0s' {1..64})
+  for n in 8 40 63 64; do
+    jq -n --arg f "${full}" --arg l "${full:0:${n}}" '{schema:4, owner:"o", repo:"r", pr:1, baseline:0, round:1, phase:"watching",
+      ledger:[{comment_id:1, round:1, source:"copilot", verdict:"accept", commits:[$l]}],
+      extra_commits:[{sha:$f, round:1, reason:"x"}]}' > "${BATS_TEST_TMPDIR}/s.json"
+    run bash "${SCRIPT}" "${BATS_TEST_TMPDIR}/s.json"
+    [ "${status}" -eq 1 ] || { echo "prefix length ${n} was not caught: ${output}"; false; }
+    [[ "${output}" == *"issue #90"* ]]
+  done
 }
 
 # --- the exit-code property, checked statically and by schema-derived enumeration ----------------

@@ -584,8 +584,10 @@ def CHALLENGER_KEYS: ["commit","failure_scenario","notes","verdict"];
       | ( [ $extra[] | select(is_object) | .sha ] ) as $extra_shas
       | ( $ledger_shas - ($ledger_shas - $extra_shas) ) as $exact
       # A ledger sha may legally be an ABBREVIATION (schema: 4-64) while the extra_commits side is
-      # always full 40 (schema, and record-extra-commit.sh resolves before writing). So exact string
-      # equality misses `abcd` vs `abcdef...` naming one commit. Matched by prefix, textually: this
+      # always full length, 40 or 64 (schema, and record-extra-commit.sh resolves before writing).
+      # So exact string equality misses `abcd` vs `abcdef...` naming one commit. A ledger value
+      # shorter than the extra_commits sha it starts is a prefix match, whatever the object
+      # format; equal lengths are already covered by $exact. Matched by prefix, textually: this
       # script resolves nothing against a checkout (it takes no <repo-path> by design), so an
       # abbreviation that is ambiguous in the real repo is neither resolved nor disambiguated here.
       # Safe direction: a false positive is a loud STATE_INVALID, never a silent pass.
@@ -596,9 +598,9 @@ def CHALLENGER_KEYS: ["commit","failure_scenario","notes","verdict"];
       # The empty string is excluded too: `startswith("")` is true of everything, so `commits:[""]`
       # would otherwise be reported as colliding with every extra_commits sha.
       | ( [ $ledger_shas[]
-            | select((type == "string") and (length > 0) and (length < 40)) as $l
+            | select((type == "string") and (length > 0)) as $l
             | $extra_shas[]
-            | select((type == "string") and startswith($l))
+            | select((type == "string") and (length > ($l | length)) and startswith($l))
             | $l ] ) as $prefixed
       | ( ($exact + $prefixed) | unique ) as $collisions
       | if ($collisions | length) > 0

@@ -160,12 +160,12 @@ STUB
   [[ "${lines[0]}" == "POLL_ERROR=input state is invalid: "*"; "* ]]
 }
 
-@test "a state with no 40-hex head_sha is POLL_ERROR before any read, with no header" {
+@test "a state with no 40- or 64-hex head_sha is POLL_ERROR before any read, with no header" {
   jq '.head_sha = null' "${state}" > "${state}.tmp" && mv "${state}.tmp" "${state}"
   watch
   [ "${status}" -eq 2 ]
   [ "${#lines[@]}" -eq 1 ]
-  [[ "${lines[0]}" == "POLL_ERROR=input state has no 40-hex head_sha"* ]]
+  [[ "${lines[0]}" == "POLL_ERROR=input state has no 40- or 64-hex head_sha"* ]]
   [ "$(jq -r .phase "${state}")" = watching ]
 }
 

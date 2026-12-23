@@ -522,7 +522,7 @@ ROUTER_PINS["step6_termination_gate"].extend([
         "source": "scripts/terminate-gate.sh",
         "start": "# REPLAY_ROUTER_PIN_START step6_termination_gate",
         "end": "# REPLAY_ROUTER_PIN_END step6_termination_gate",
-        "sha256": "0379fa8af2f8ac068ddf151b35985e1e105f1e42e6f9a0365d32b7e2bf0664f7",
+        "sha256": "1f655361509338df8122f5861b70f8ef2c4653e919935421a4cfb849e122f3ed",
     },
 ])
 ROUTER_PINS["step6_plain_mode_stop_rules"].extend([

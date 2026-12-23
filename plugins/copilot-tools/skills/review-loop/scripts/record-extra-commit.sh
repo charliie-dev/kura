@@ -199,7 +199,7 @@ normalize_soft() {  # <newline-separated shas> -> NORMALIZED_JSON (sha -> normal
     elif [ "${OBJECT_MATCH_COUNT}" -gt 1 ] && printf '%s\n' "${OBJECT_MATCHES}" | grep -Fqx "${full_sha}"; then
       # A formerly unique prefix covering this commit would bypass collision/idempotence checks
       # if kept short. Unrelated ambiguity and unresolved history remain soft.
-      fail "the state file records sha '${s}', which is now an ambiguous prefix in ${repo_path} (${OBJECT_MATCH_COUNT} objects match) and one of those objects is ${full_sha}, the commit being recorded -- rewrite that entry to its full 40-character sha before re-running, or this call would record the same commit twice"
+      fail "the state file records sha '${s}', which is now an ambiguous prefix in ${repo_path} (${OBJECT_MATCH_COUNT} objects match) and one of those objects is ${full_sha}, the commit being recorded -- rewrite that entry to its full-length sha before re-running, or this call would record the same commit twice"
     fi
     # Each pair is JSON-ENCODED by jq, never hand-assembled as TSV. Nothing constrains what a
     # `.sha` STRING in the state file contains -- step 0 types the container, not its members --

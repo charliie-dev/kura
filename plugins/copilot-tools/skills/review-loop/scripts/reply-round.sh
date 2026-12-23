@@ -191,7 +191,7 @@ ensure_ancestry_cache() {
   [ "${helper_status}" -eq 0 ] || return 1
   [ ! -s "${cat_file_pid_file}" ] || return 1
   awk -v head="${expected_head}" '
-    length($0) != 40 || $0 !~ /^[0-9a-f]+$/ || seen[$0]++ { exit 1 }
+    (length($0) != 40 && length($0) != 64) || $0 !~ /^[0-9a-f]+$/ || seen[$0]++ { exit 1 }
     $0 == head { found=1 }
     END { if (NR == 0 || !found) exit 1 }
   ' "${ancestor_candidate}" || return 1

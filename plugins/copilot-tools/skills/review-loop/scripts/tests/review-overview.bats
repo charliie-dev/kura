@@ -79,7 +79,7 @@ EOF
   [[ "${output}" == REVIEW_OVERVIEW_ERROR=* ]]
 }
 
-@test "REVIEW_OVERVIEW_ERROR: the head must be a 40-hex sha" {
+@test "REVIEW_OVERVIEW_ERROR: the head must be a 40- or 64-hex sha" {
   run "${SCRIPT}" o r 7 abc123
   [ "${status}" -eq 2 ]
   [[ "${output}" == REVIEW_OVERVIEW_ERROR=* ]]

@@ -20,7 +20,7 @@
 # the loop terminates through it. This read is what closes that.
 #
 # Output (one of):
-#   REVIEW_HEAD review=<id> sha=<40-hex>   # the commit this review was submitted against
+#   REVIEW_HEAD review=<id> sha=<40- or 64-hex>   # the commit this review was submitted against
 #   REVIEW_HEAD_ERROR=...                  # broken read -- NEVER a licence to skip the comparison
 #
 # It is a bundled script rather than an inline `gh api` because a review is inside this loop's own
@@ -71,13 +71,13 @@ fi
 
 # Shape, not emptiness. `null` (a review with no commit_id), an empty string, an abbreviated sha and
 # a stray line of gh output are all things this must refuse rather than hand on: the caller's whole
-# use of the value is an equality test against a 40-hex head, and every one of those loses that test
-# in a way that looks like "the head moved" instead of "the read failed".
+# use of the value is an equality test against a 40- or 64-hex head, and every one of those loses
+# that test in a way that looks like "the head moved" instead of "the read failed".
 case "${sha}" in
-  *[!0-9a-f]* | "") echo "REVIEW_HEAD_ERROR=review ${review_id} returned no 40-hex commit_id: '${sha}'"; exit 2 ;;
+  *[!0-9a-f]* | "") echo "REVIEW_HEAD_ERROR=review ${review_id} returned no 40- or 64-hex commit_id: '${sha}'"; exit 2 ;;
 esac
-[ "${#sha}" -eq 40 ] || {
-  echo "REVIEW_HEAD_ERROR=review ${review_id} returned no 40-hex commit_id: '${sha}'"
+{ [ "${#sha}" -eq 40 ] || [ "${#sha}" -eq 64 ]; } || {
+  echo "REVIEW_HEAD_ERROR=review ${review_id} returned no 40- or 64-hex commit_id: '${sha}'"
   exit 2
 }
 

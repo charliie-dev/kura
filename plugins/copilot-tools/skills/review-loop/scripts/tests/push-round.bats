@@ -90,6 +90,21 @@ install_parent_forgery() {
   ' "${state_file}" >/dev/null
 }
 
+@test "PUSHED: a SHA-256 repository pushes and records 64-character ids" {
+  rm -rf "${remote_dir}" "${repo_dir}"
+  export GIT_DEFAULT_HASH=sha256
+  setup
+  [ "${#fix_sha_1}" -eq 64 ]
+  gh_head_facts "feature/x" "${head_sha}" "o/r" | stub_bin gh
+
+  run "${SCRIPT}" "${repo_dir}" o r 7 "${state_file}" "${fix_sha_1}"
+  [ "${status}" -eq 0 ] || { echo "${output}"; false; }
+  [[ "${output}" == *PUSHED* ]]
+  [ "$(git -C "${remote_dir}" rev-parse refs/heads/feature/x)" = "${fix_sha_1}" ]
+  [ "$(jq -r '.push_base' "${state_file}")" = "${head_sha}" ]
+  [ "$(jq -r '.push_stack[0]' "${state_file}")" = "${fix_sha_1}" ]
+}
+
 @test "PUSHED SHA-set sort and comm run with LC_ALL=C" {
   gh_head_facts "feature/x" "${head_sha}" "o/r" | stub_bin gh
   real_sort=$(command -v sort)

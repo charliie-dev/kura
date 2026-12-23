@@ -343,11 +343,11 @@ if ! capture_split live_head gh_err \
 fi
 case "${live_head}" in
   *[!0-9a-f]* | "")
-    fail live-head "pulls/${pr}.head.sha did not return a 40-hex sha: '${live_head}' -- gh exits 0 on a JSON null and prints the four characters 'null', which must never be read as a comparable sha"
+    fail live-head "pulls/${pr}.head.sha did not return a 40- or 64-hex sha: '${live_head}' -- gh exits 0 on a JSON null and prints the four characters 'null', which must never be read as a comparable sha"
     ;;
 esac
-[ "${#live_head}" -eq 40 ] \
-  || fail live-head "pulls/${pr}.head.sha did not return a 40-hex sha: '${live_head}'"
+{ [ "${#live_head}" -eq 40 ] || [ "${#live_head}" -eq 64 ]; } \
+  || fail live-head "pulls/${pr}.head.sha did not return a 40- or 64-hex sha: '${live_head}'"
 echo "LIVE_HEAD ${live_head}"
 
 # Automatic review is awaited only after PR creation or a round-close push. A no-push round reaches
@@ -444,7 +444,7 @@ for review_id in ${processed_ids}; do
   review_head_status=$?
   echo "REVIEW_HEAD_CHECK ${review_head_out}"
   [ "${review_head_status}" -eq 0 ] || fail review-head "${review_head_out}"
-  candidate=$(printf '%s' "${review_head_out}" | sed -n 's/^REVIEW_HEAD review=[0-9]* sha=\([0-9a-f]\{40\}\)$/\1/p')
+  candidate=$(printf '%s' "${review_head_out}" | sed -n 's/^REVIEW_HEAD review=[0-9]* sha=\([0-9a-f]\{40\}\([0-9a-f]\{24\}\)\{0,1\}\)$/\1/p')
   [ -n "${candidate}" ] || fail review-head "could not parse sha from review-head.sh's output: ${review_head_out}"
   [ -n "${newest_reviewed_head}" ] || newest_reviewed_head="${candidate}"
   if [ "${candidate}" = "${live_head}" ]; then
@@ -463,8 +463,8 @@ fi
 overview_out=$(bash "${script_dir}/review-overview.sh" "${owner}" "${repo}" "${pr}" "${live_head}")
 overview_status=$?
 [ "${overview_status}" -eq 0 ] || fail review-overview "${overview_out}"
-overview_re='^REVIEW_OVERVIEW head=[0-9a-f]\{40\} previously_missed=\([0-9]*\) reviews=\([0-9,]*\)$'
-missed=$(printf '%s' "${overview_out}" | sed -n "s/${overview_re}/\1 \2/p")
+overview_re='^REVIEW_OVERVIEW head=[0-9a-f]\{40\}\([0-9a-f]\{24\}\)\{0,1\} previously_missed=\([0-9]*\) reviews=\([0-9,]*\)$'
+missed=$(printf '%s' "${overview_out}" | sed -n "s/${overview_re}/\2 \3/p")
 [ -n "${missed}" ] \
   || fail review-overview "could not parse review-overview.sh's output: ${overview_out}"
 read -r missed_count missed_reviews <<<"${missed}"
@@ -487,9 +487,9 @@ case "${live_head_now}" in
   *[!0-9a-f]* | "") fail live-head "convergence re-read returned a non-sha: '${live_head_now}'" ;;
 esac
 # Same length check the first read makes. Without it a hex-but-wrong-length value could only ever be
-# reported as head_moved_during_gate (equality with the already-validated 40-hex first read being
-# impossible) -- fail-closed, but under a label that names the wrong cause.
-[ "${#live_head_now}" -eq 40 ] \
+# reported as head_moved_during_gate (equality with the already-validated 40- or 64-hex first read
+# being impossible) -- fail-closed, but under a label that names the wrong cause.
+{ [ "${#live_head_now}" -eq 40 ] || [ "${#live_head_now}" -eq 64 ]; } \
   || fail live-head "convergence re-read returned a ${#live_head_now}-char value, not a 40- or 64-char sha: '${live_head_now}'"
 if [ "${live_head_now}" != "${live_head}" ]; then
   echo "NOT_CONVERGED reason=head_moved_during_gate live_head=${live_head} live_head_now=${live_head_now} reviewed_head=${reviewed_head}"

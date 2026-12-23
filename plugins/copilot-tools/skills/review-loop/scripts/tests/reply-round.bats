@@ -169,6 +169,21 @@ EOF
   refute grep -E '<--sha> <(null)?>' "${calls}"
 }
 
+@test "a SHA-256 repository lands a 64-character confirmed commit" {
+  rm -rf "${repo_dir}" "${scripts}"
+  export GIT_DEFAULT_HASH=sha256
+  setup
+  [ "${#SHA1}" -eq 64 ]
+  jq --arg s1 "${SHA1}" '.ledger=[{
+    comment_id:101,review_id:50,round:1,source:"copilot",verdict:"accept",commits:[$s1],
+    challenger:[{commit:$s1,verdict:"CONFIRMED"}]
+  }]' "${state}" >"${state}.new" && mv "${state}.new" "${state}"
+
+  run "${SCRIPT}" o r 7 "${state}"
+  [ "${status}" -eq 0 ] || { echo "${output}"; cat "${calls}"; false; }
+  [[ "$(grep '^reply:' "${calls}")" == *"<--sha> <${SHA1}>"* ]]
+}
+
 @test "migrated null history followed by an abbreviated confirmed commit resolves the full citation" {
   short1=${SHA1:0:8}
   jq --arg s1 "${short1}" '.ledger=[{

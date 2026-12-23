@@ -22,7 +22,7 @@ baseline="${4:?usage: poll-reviews.sh <owner> <repo> <pr> <baseline> [head-sha]}
 expected_head="${5:-}"
 [ "$#" -le 5 ] || { echo "POLL_ERROR=usage: poll-reviews.sh <owner> <repo> <pr> <baseline> [head-sha]"; exit 2; }
 if [ -n "${expected_head}" ] && ! [[ "${expected_head}" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
-  echo "POLL_ERROR=head sha must be 40 lowercase hexadecimal characters"
+  echo "POLL_ERROR=head sha must be 40 or 64 lowercase hexadecimal characters"
   exit 2
 fi
 

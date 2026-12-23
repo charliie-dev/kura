@@ -107,7 +107,7 @@ def graph_targets($entries):
   # Sanctioned writes are full shas, so the common path indexes exact values in O(1). If any
   # historical abbreviation exists, fall back to the either-side prefix scan for the whole graph;
   # mixing the two would miss a short target that also matches a full link.
-  ([$entries[] | .sha] | any(((type == "string") and (length == 40)) | not)) as $has_short
+  ([$entries[] | .sha] | any(((type == "string") and (length == 40 or length == 64)) | not)) as $has_short
   | (reduce range(0; $entries|length) as $i
        ({}; $entries[$i].sha as $sha
         | if ($sha|type) == "string" then .[$sha] = ((.[$sha] // []) + [$i]) else . end)) as $exact
@@ -121,7 +121,7 @@ def graph_targets($entries):
           error("pushable-stack: source index " + ($source_i|tostring)
                 + " has an unusable sha or supersedes value")
         else
-          (if ($has_short or (($source.supersedes|length) != 40)) then
+          (if ($has_short or (($source.supersedes|length) as $n | $n != 40 and $n != 64)) then
              [ range(0; $entries | length) as $target_i
                | select((($entries[$target_i].sha|type) == "string")
                         and (($entries[$target_i].sha|length) > 0)
