@@ -2,6 +2,7 @@
 # Tests for ci-gate.sh -- review-clerk's CI gate (Step 5), mechanical half.
 
 load 'test_helper'
+bats_require_minimum_version 1.5.0
 
 SCRIPT="${BATS_TEST_DIRNAME}/../ci-gate.sh"
 HEAD_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
@@ -75,6 +76,17 @@ printf '%s\n' "$*" >> "${CI_SEQUENCE_DIR}/sleeps"
 EOF
 }
 
+# Slot waits (header: EARLY WAKE-UP) sleep what is LEFT of a POLL_INTERVAL slot, so a stubbed run
+# that crosses a second boundary records 14 instead of 15. Assert the count and that every value is
+# a whole number of seconds in 1..<interval>.
+assert_slot_sleeps() {  # <count> <interval>
+  local f="${CI_SEQUENCE_DIR}/sleeps"
+  [ "$(wc -l < "${f}")" -eq "$1" ] || { cat "${f}"; return 1; }
+  while IFS= read -r v; do
+    [[ "${v}" =~ ^[1-9][0-9]*$ ]] && [ "${v}" -le "$2" ] || { cat "${f}"; return 1; }
+  done < "${f}"
+}
+
 assert_ci_sequence() {
   local expected_status="$1" expected_reads="$2"
   [ "${status}" -eq "${expected_status}" ] || { echo "status=${status}: ${output}"; return 1; }
@@ -130,38 +142,98 @@ assert_ci_sequence() {
   [ "${output}" = "CI_GREEN head=${HEAD_SHA}" ]
   [ "$(wc -l < "${CI_SEQUENCE_DIR}/events")" -eq 1 ]
   [[ "$(cat "${CI_SEQUENCE_DIR}/events")" == *"--timeout 15s" ]]
-  [ "$(cat "${CI_SEQUENCE_DIR}/sleeps")" = "$(printf '15\n15')" ]
+  assert_slot_sleeps 2 15
 }
 
-@test "early wake-up: a woken wait does not spend the poll budget, and free wake-ups are capped" {
+@test "early wake-up: wake-ups re-poll inside the slot, at most twice, then the slot is waited out" {
   setup_ci_sequence always_pending
   export POLL_MAX=2 POLL_INTERVAL=15 CI_GATE_PR_URL=https://github.com/o/r/pull/7
   run "${SCRIPT}" o r "${HEAD_SHA}"
   [ "${status}" -eq 1 ] || { echo "${output}"; false; }
   [[ "${output}" == CI_PENDING* ]]
-  # Two free wake-ups (the cap is POLL_MAX), then one budgeted sleep, then the last poll.
+  # Slot 1: two wake-ups (the per-slot cap), then the slot's remainder; then the last poll.
   [ "$(wc -l < "${CI_SEQUENCE_DIR}/events")" -eq 2 ]
-  [ "$(cat "${CI_SEQUENCE_DIR}/sleeps")" = 15 ]
+  assert_slot_sleeps 1 15
   [ "$(cat "${CI_SEQUENCE_DIR}/check_runs")" -eq 4 ]
 }
 
-@test "early wake-up: a failing listener sleeps out the interval and is not tried again" {
+@test "early wake-up: a listener timeout ends the slot without an extra sleep" {
   setup_ci_sequence double_pending
-  export POLL_INTERVAL=15 CI_GATE_PR_URL=https://github.com/o/r/pull/7 CI_EVENT_RC=1
+  export POLL_INTERVAL=15 CI_GATE_PR_URL=https://github.com/o/r/pull/7 CI_EVENT_RC=8
   run "${SCRIPT}" o r "${HEAD_SHA}"
   assert_ci_sequence 0 5
   [ "${output}" = "CI_GREEN head=${HEAD_SHA}" ]
-  [ "$(wc -l < "${CI_SEQUENCE_DIR}/events")" -eq 1 ]
-  [ "$(wc -l < "${CI_SEQUENCE_DIR}/sleeps")" -eq 3 ]
+  [ "$(wc -l < "${CI_SEQUENCE_DIR}/events")" -eq 2 ]
+  assert_slot_sleeps 1 15
 }
 
-@test "early wake-up: EVENT_MODE=off keeps every wait a plain sleep" {
+@test "early wake-up: a failing listener says so on stderr, sleeps out the slot, and is not tried again" {
   setup_ci_sequence double_pending
-  export POLL_INTERVAL=15 CI_GATE_PR_URL=https://github.com/o/r/pull/7 EVENT_MODE=off
+  export POLL_INTERVAL=15 CI_GATE_PR_URL=https://github.com/o/r/pull/7 CI_EVENT_RC=1
+  run --separate-stderr "${SCRIPT}" o r "${HEAD_SHA}"
+  assert_ci_sequence 0 5
+  [ "${output}" = "CI_GREEN head=${HEAD_SHA}" ]
+  [ "${stderr}" = "ci-gate: event listener exited 1; early wake-up off for this run" ]
+  [ "$(wc -l < "${CI_SEQUENCE_DIR}/events")" -eq 1 ]
+  assert_slot_sleeps 3 15
+}
+
+@test "early wake-up: an in-flight workflow run alone also waits on the event" {
+  setup_ci_sequence workflow_growth
+  export POLL_INTERVAL=15 CI_GATE_PR_URL=https://github.com/o/r/pull/7
+  run "${SCRIPT}" o r "${HEAD_SHA}"
+  assert_ci_sequence 0 5
+  [ "$(wc -l < "${CI_SEQUENCE_DIR}/events")" -eq 1 ]
+}
+
+@test "early wake-up: registration grace and legacy-only pending never listen" {
+  setup_ci_sequence final_after_grace
+  export POLL_INTERVAL=15 GRACE_ITERATIONS=3 CI_GATE_PR_URL=https://github.com/o/r/pull/7
+  run "${SCRIPT}" o r "${HEAD_SHA}"
+  [ ! -e "${CI_SEQUENCE_DIR}/events" ] || { cat "${CI_SEQUENCE_DIR}/events"; false; }
+  rm -rf "${CI_SEQUENCE_DIR}"; mkdir -p "${CI_SEQUENCE_DIR}"
+  export POLL_MAX=3 CI_LEGACY_STATE=pending CI_LEGACY_TOTAL=1
+  setup_ci_sequence stable
+  export POLL_MAX=3 POLL_INTERVAL=15 CI_GATE_PR_URL=https://github.com/o/r/pull/7
+  run "${SCRIPT}" o r "${HEAD_SHA}"
+  [ "${status}" -eq 1 ] || { echo "${output}"; false; }
+  [ ! -e "${CI_SEQUENCE_DIR}/events" ]
+  [ "$(wc -l < "${CI_SEQUENCE_DIR}/sleeps")" -eq 2 ]
+}
+
+@test "early wake-up: off unless POLL_INTERVAL is a whole number of seconds above 0" {
+  for interval in 0 08 0.5; do
+    setup_ci_sequence double_pending
+    rm -f "${CI_SEQUENCE_DIR}"/*
+    export POLL_INTERVAL="${interval}" CI_GATE_PR_URL=https://github.com/o/r/pull/7
+    run --separate-stderr "${SCRIPT}" o r "${HEAD_SHA}"
+    [ "${output}" = "CI_GREEN head=${HEAD_SHA}" ] || { echo "${interval}: ${output} ${stderr}"; false; }
+    [ -z "${stderr}" ] || { echo "${interval}: ${stderr}"; false; }
+    [ ! -e "${CI_SEQUENCE_DIR}/events" ] || { echo "${interval}: listened"; false; }
+  done
+}
+
+@test "early wake-up: CI_GATE_EVENT_MODE=off keeps every wait a plain sleep; other values are refused" {
+  setup_ci_sequence double_pending
+  export POLL_INTERVAL=15 CI_GATE_PR_URL=https://github.com/o/r/pull/7 CI_GATE_EVENT_MODE=off
   run "${SCRIPT}" o r "${HEAD_SHA}"
   assert_ci_sequence 0 5
   [ ! -e "${CI_SEQUENCE_DIR}/events" ]
   [ "$(wc -l < "${CI_SEQUENCE_DIR}/sleeps")" -eq 3 ]
+  for mode in OFF on; do
+    CI_GATE_EVENT_MODE="${mode}" run "${SCRIPT}" o r "${HEAD_SHA}"
+    [ "${status}" -eq 2 ]
+    [ "${output}" = "CI_CHECK_ERROR detail=invalid CI_GATE_EVENT_MODE" ]
+  done
+}
+
+@test "early wake-up: both callers pass the PR URL, and terminate-gate drops an invalid PR number" {
+  code_close=$(grep -v -E '^[[:space:]]*#' "${BATS_TEST_DIRNAME}/../close-round.sh")
+  code_term=$(grep -v -E '^[[:space:]]*#' "${BATS_TEST_DIRNAME}/../terminate-gate.sh")
+  printf '%s\n' "${code_close}" | grep -qF 'ci_block=$(CI_GATE_PR_URL="https://github.com/${owner}/${repo}/pull/${pr}" \'
+  printf '%s\n' "${code_close}" | grep -qF '[[ "${pr}" =~ ^[1-9][0-9]*$ ]] || error usage'
+  printf '%s\n' "${code_term}" | grep -qF '[[ "${pr}" =~ ^[1-9][0-9]*$ ]] && ci_pr_url="https://github.com/${owner}/${repo}/pull/${pr}"'
+  printf '%s\n' "${code_term}" | grep -qF 'ci_out=$(CI_GATE_PR_URL="${ci_pr_url}" bash "${script_dir}/ci-gate.sh"'
 }
 
 @test "early wake-up: CI_GATE_PR_URL must name a PR of the same repository" {
@@ -1350,7 +1422,10 @@ EOF
   # reaches stdout.
   printf '%s\n' "${code}" | grep -qF '[[ "${pr_url}" =~ ^https://github\.com/([^/]+)/([^/]+)/pull/[1-9][0-9]*$ ]]'
   printf '%s\n' "${code}" | grep -qF '[ "${BASH_REMATCH[1]}" = "${owner}" ] && [ "${BASH_REMATCH[2]}" = "${repo}" ]'
-  printf '%s\n' "${code}" | grep -qF -- '--timeout "${poll_interval}s" >/dev/null 2>&1'
+  printf '%s\n' "${code}" | grep -qF -- '--timeout "$1s" >/dev/null 2>&1'
+  # ...and pr_url has exactly one source, the validated CI_GATE_PR_URL.
+  [ "$(printf '%s\n' "${code}" | grep -cE '(^|[^A-Za-z_])pr_url=')" -eq 1 ]
+  printf '%s\n' "${code}" | grep -qxF 'pr_url="${CI_GATE_PR_URL:-}"'
 
   # ...and the two ids that qualify really are products of a head-keyed read: both are read out of
   # one `failing_checks` entry, which is built from the commit-scoped check-runs response. Without

@@ -356,8 +356,11 @@ echo "LIVE_HEAD ${live_head}"
 
 # --- CI, fresh, at the live head. ci-gate.sh's own four-way exit contract IS the classification --
 # no agreement test needed, see the header. ---
-ci_out=$(CI_GATE_PR_URL="https://github.com/${owner}/${repo}/pull/${pr}" \
-  bash "${script_dir}/ci-gate.sh" "${owner}" "${repo}" "${live_head}")
+# CI_GATE_PR_URL is only a timing hint (ci-gate.sh header: EARLY WAKE-UP); a PR number ci-gate
+# would refuse is left out rather than turned into a gate error.
+ci_pr_url=""
+[[ "${pr}" =~ ^[1-9][0-9]*$ ]] && ci_pr_url="https://github.com/${owner}/${repo}/pull/${pr}"
+ci_out=$(CI_GATE_PR_URL="${ci_pr_url}" bash "${script_dir}/ci-gate.sh" "${owner}" "${repo}" "${live_head}")
 ci_status=$?
 echo "CI ${ci_out}"
 case "${ci_status}" in
