@@ -65,9 +65,11 @@
 # check-suite-completed event; an event re-polls at once inside the same slot, at most twice per
 # slot, and the slot's remainder is waited out as before. The event only ends a wait: its payload is
 # discarded and the poll re-reads everything from the head sha, so a missed, duplicated, or
-# unrelated event changes when the gate looks, never what it concludes. Slots end on the same clock
-# as plain sleeps, so the total wait stays (POLL_MAX-1) x POLL_INTERVAL; reads grow to at most three
-# per slot. Registration grace, settling, and legacy-only pending never listen, because their point
+# unrelated event changes when the gate looks, never what it concludes. A re-poll can reset settling
+# (a pending check, a changed ID set) but does not count toward SETTLE_ITERATIONS: only the cadence
+# polls, one slot apart, count, so settling still spans whole slots. Slots end on the same clock as
+# plain sleeps, so the total wait stays (POLL_MAX-1) x POLL_INTERVAL; reads grow to at most three per
+# slot. Registration grace, settling, and legacy-only pending never listen, because their point
 # is to let time pass. A listener failure (gh older than 2.105, Event Streams not enabled for the
 # account, auth, network) prints one line to stderr, sleeps out the slot, and turns the listener off
 # for the rest of the run. Side effect: `gh event listen` creates or reuses one subscription per PR
@@ -261,6 +263,7 @@ wf_pending_label=""
 wf_pending_n=0
 slot_end=0
 slot_wakes=0
+reread=false
 
 # Bounded poll for completion first. A check-run with status != "completed" has conclusion: null
 # -- the failing-conclusion query further down would silently see nothing and read that as green,
@@ -332,7 +335,8 @@ for (( i=1; i<=poll_max; i++ )); do
   fi
   previous_signal_ids="${current_signal_ids}"
   if [ "${pending_n}" -eq 0 ] && [ "${legacy_pending}" = false ] && [ "${wf_pending}" = false ]; then
-    stable_iterations=$((stable_iterations + 1))
+    # An event re-poll is not a cadence poll (header: EARLY WAKE-UP).
+    [ "${reread}" = true ] || stable_iterations=$((stable_iterations + 1))
     if [ "${stable_iterations}" -ge "${settle_iterations}" ] \
        || { [ "${wf_total}" -eq 0 ] && [ "${total_checks}" -eq 0 ]; }; then
       settled=true
@@ -341,6 +345,7 @@ for (( i=1; i<=poll_max; i++ )); do
   else
     stable_iterations=0
   fi
+  reread=false
 
   [ "${i}" -lt "${poll_max}" ] || continue
   if [ "${event_wait}" != true ] && [ "${slot_end}" -eq 0 ]; then
@@ -355,7 +360,7 @@ for (( i=1; i<=poll_max; i++ )); do
      && { [ "${pending_n}" -gt 0 ] || [ "${wf_pending_n}" -gt 0 ]; }; then
     ci_event_wait "${remaining}"
     case $? in
-      0) slot_wakes=$((slot_wakes + 1)); i=$((i - 1)); continue ;;  # re-poll inside this slot
+      0) slot_wakes=$((slot_wakes + 1)); i=$((i - 1)); reread=true; continue ;;  # re-poll inside this slot
       2) event_wait=false ;;
     esac
   elif [ "${remaining}" -gt 0 ]; then
