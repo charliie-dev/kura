@@ -56,6 +56,20 @@
 # Empty sets retain the registration grace alone. Final-fetch identity changes return CI_PENDING;
 # failures/errors still classify even if settling expires. This cannot cover signals that never post.
 #
+# EARLY WAKE-UP (optional). When CI_GATE_PR_URL is https://github.com/<owner>/<repo>/pull/<n> for
+# this same owner/repo, and EVENT_MODE is not "off", a poll that saw a check-run or workflow run
+# still in flight waits with `gh event listen` for that PR's check-suite-completed event instead of
+# a plain sleep, bounded by the same POLL_INTERVAL. The event only ends the wait: its payload is
+# discarded and the next poll re-reads everything from the head sha, so a missed, duplicated, or
+# unrelated event can make the gate look sooner but never changes what it concludes. A wait that
+# an event cut short does not spend the POLL_MAX budget; at most POLL_MAX such wake-ups count as
+# free, so a stream of events cannot extend the run without bound. Registration grace, settling,
+# and legacy-only pending keep the plain sleep, because their point is to let time pass. Any listener
+# failure (gh older than 2.105, Event Streams not enabled for the account, auth, network) sleeps out
+# the rest of the interval and turns the listener off for the remainder of the run. Side effect:
+# `gh event listen` creates or reuses one subscription per PR on the caller's account; it expires
+# after 24 hours. That subscription is the only thing this script can create.
+#
 # Output (one of, on stdout):
 #   CI_GREEN head=<sha>
 #   CI_PENDING checks=<compact JSON array of names/labels still not settled> head=<sha>
@@ -81,7 +95,8 @@
 #
 # Exit: 0 CI_GREEN, 1 CI_PENDING, 2 CI_CHECK_ERROR, 3 CI_FAILING (the orchestrator classifies it).
 #
-# Read-only: it writes nothing and takes no state file.
+# Read-only: it writes nothing and takes no state file (the early wake-up's event subscription above
+# is the one exception, and it is on the account, not on the repository).
 
 set -uo pipefail
 
@@ -105,6 +120,37 @@ if ! github_owner_ok "${owner}" || ! github_repo_ok "${repo}" \
   echo "CI_CHECK_ERROR detail=usage"
   exit 2
 fi
+
+# Early wake-up target (header: EARLY WAKE-UP). Must name a PR of this same repository; anything
+# else is a caller bug and is refused rather than silently ignored.
+pr_url="${CI_GATE_PR_URL:-}"
+if [ -n "${pr_url}" ] \
+   && ! { [[ "${pr_url}" =~ ^https://github\.com/([^/]+)/([^/]+)/pull/[1-9][0-9]*$ ]] \
+          && [ "${BASH_REMATCH[1]}" = "${owner}" ] && [ "${BASH_REMATCH[2]}" = "${repo}" ]; }; then
+  echo "CI_CHECK_ERROR detail=invalid CI_GATE_PR_URL"
+  exit 2
+fi
+event_wait=false
+[ -n "${pr_url}" ] && [ "${EVENT_MODE:-auto}" != off ] && event_wait=true
+
+# Wait up to one poll interval for a check suite on the PR to complete. 0 = an event ended the wait
+# early; 1 = the interval elapsed; 2 = the listener is unusable (the rest of the interval has been
+# slept, and the caller turns the listener off). stdout and stderr are both discarded: stdout is
+# this script's verdict channel, and the payload is never read (header: EARLY WAKE-UP).
+ci_event_wait() {
+  local started="${SECONDS}" rc remaining
+  "${GH}" event listen --resource "${pr_url}" \
+    --event com.github.pull_request.check_suite.status.changed.v1 \
+    --timeout "${poll_interval}s" >/dev/null 2>&1
+  rc=$?
+  case "${rc}" in
+    0) return 0 ;;
+    8) return 1 ;;
+  esac
+  remaining=$((poll_interval - (SECONDS - started)))
+  [ "${remaining}" -gt 0 ] && sleep "${remaining}"
+  return 2
+}
 
 # Capture the complete outcome before exposing it.
 run_body() {
@@ -203,6 +249,8 @@ pending_checks='[]'
 pending_n=0
 legacy_pending_label=""
 wf_pending_label=""
+wf_pending_n=0
+free_wakes=0
 
 # Bounded poll for completion first. A check-run with status != "completed" has conclusion: null
 # -- the failing-conclusion query further down would silently see nothing and read that as green,
@@ -284,7 +332,19 @@ for (( i=1; i<=poll_max; i++ )); do
     stable_iterations=0
   fi
 
-  [ "${i}" -lt "${poll_max}" ] && sleep "${poll_interval}"
+  [ "${i}" -lt "${poll_max}" ] || continue
+  # Only an in-flight check-run or workflow run has a completion event to wait for (header: EARLY
+  # WAKE-UP); grace, settling, and legacy-only pending keep the plain sleep.
+  if [ "${event_wait}" = true ] && [ "${poll_interval}" -gt 0 ] && [ "${free_wakes}" -lt "${poll_max}" ] \
+     && { [ "${pending_n}" -gt 0 ] || [ "${wf_pending_n}" -gt 0 ]; }; then
+    ci_event_wait
+    case $? in
+      0) free_wakes=$((free_wakes + 1)); i=$((i - 1)) ;;
+      2) event_wait=false ;;
+    esac
+  else
+    sleep "${poll_interval}"
+  fi
 done
 
 # A fetch/parse failure is not the same thing as "still pending" -- silently retrying it into

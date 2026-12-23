@@ -356,7 +356,8 @@ echo "LIVE_HEAD ${live_head}"
 
 # --- CI, fresh, at the live head. ci-gate.sh's own four-way exit contract IS the classification --
 # no agreement test needed, see the header. ---
-ci_out=$(bash "${script_dir}/ci-gate.sh" "${owner}" "${repo}" "${live_head}")
+ci_out=$(CI_GATE_PR_URL="https://github.com/${owner}/${repo}/pull/${pr}" \
+  bash "${script_dir}/ci-gate.sh" "${owner}" "${repo}" "${live_head}")
 ci_status=$?
 echo "CI ${ci_out}"
 case "${ci_status}" in

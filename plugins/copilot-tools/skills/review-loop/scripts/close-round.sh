@@ -170,7 +170,8 @@ if [ -z "${token}" ]; then
 fi
 
 if [ -z "${token}" ]; then
-  ci_block=$(bash "${script_dir}/ci-gate.sh" "${owner}" "${repo}" "${expected_head}")
+  ci_block=$(CI_GATE_PR_URL="https://github.com/${owner}/${repo}/pull/${pr}" \
+    bash "${script_dir}/ci-gate.sh" "${owner}" "${repo}" "${expected_head}")
   rc=$?
   # Only the stdout ci-gate.sh's header pairs with each exit code counts as that result: its fields
   # in order, a JSON array of strings in the CI_PENDING checks field, a bracketed field for each
