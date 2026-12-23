@@ -48,7 +48,7 @@ fi
 
 head_sha=$("${GH}" api --hostname github.com "repos/${owner}/${repo}/pulls/${pr}" --jq '.head.sha') \
   || fail "failed to read the PR's head sha"
-[[ "${head_sha}" =~ ^[0-9a-f]{40}$ ]] || fail "PR head sha is not a 40-character lowercase sha"
+[[ "${head_sha}" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || fail "PR head sha is not a 40- or 64-character lowercase sha"
 
 encoded_branch=$(jq -rn --arg branch "${branch}" '$branch | @uri') \
   || fail "could not URL-encode the PR head branch"

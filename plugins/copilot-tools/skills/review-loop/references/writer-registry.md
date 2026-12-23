@@ -87,7 +87,7 @@ see that script's own header too.
 
 | Field | Owning script | Code path | Other writes |
 |---|---|---|---|
-| `sha` | `record-extra-commit.sh` — *hand-verified* | `sha: $s` in the entry's object literal, `$s` already normalized to full 40-char form | none |
+| `sha` | `record-extra-commit.sh` — *hand-verified* | `sha: $s` in the entry's object literal, `$s` already normalized to full-length form | none |
 | `reason` | `record-extra-commit.sh` — *hand-verified* | `reason: $reason` | none |
 | `supersedes` | `record-extra-commit.sh` | an optional `supersedes` field on stdin (JSON, not a flag — every other input this script takes arrives that way), resolved and validated, then written in a second pipeline stage, `.extra_commits[-1].supersedes = $supersedes`, right after the entry's own object-literal creation | none |
 

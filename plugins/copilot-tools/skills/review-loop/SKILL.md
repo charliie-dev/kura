@@ -1080,8 +1080,8 @@ printf '%s' "${commits_json}" | bash <skill-dir>/scripts/record-commits.sh <repo
 
 `commits_json` is `[{sha, subject, comment_ids}]`, one element per commit you just made, each
 naming **every** comment it addresses. The script adds each sha to `ledger[].commits` for each
-`comment_id` it names, orders touched rows ancestor-before-descendant, normalizes shas to full
-40-char form, and writes `phase = "fixed"` and `updated_at` in the same pass. Get the `comment_ids`
+`comment_id` it names, orders touched rows ancestor-before-descendant, normalizes shas to
+full-length form, and writes `phase = "fixed"` and `updated_at` in the same pass. Get the `comment_ids`
 mapping right: `commits` is many-to-many with comments, and the script trusts that mapping
 verbatim.
 
@@ -1191,7 +1191,7 @@ never overwrites an existing entry — a re-challenge appends alongside the supe
 `REFUTED` one, which stays as history — and never appends an entry structurally identical to one already
 there, which is the resume-idempotence rule stated in the State file section above, not a
 weakening of append-only. Four things it enforces that hand-written `jq` here did not:
-every sha is normalized to full 40-char form before it is written or compared (abbreviated ledger
+every sha is normalized to full-length form before it is written or compared (abbreviated ledger
 shas produce a spurious `PUSH_FAILED` — see push-round.sh);
 two elements naming the **same** normalized commit are `CHALLENGER_ERROR` rather than silently
 collapsing to the last one (a `CONFIRMED` and a `REFUTED` for one sha would otherwise lose a verdict
@@ -1485,7 +1485,7 @@ Route on the first line of the output, the leading token:
   ```bash
   gate=$(<skill-dir>/scripts/ci-gate.sh <owner> <repo> <head>); rc=$?
   case "${rc}" in
-    3) jq -Rc 'capture("^CI_FAILING failing_checks=(?<f>.*) legacy_failing=\\[\\] bad_workflow_runs=\\[\\] head=[0-9a-f]{40}$").f
+    3) jq -Rc 'capture("^CI_FAILING failing_checks=(?<f>.*) legacy_failing=\\[\\] bad_workflow_runs=\\[\\] head=[0-9a-f]{40}([0-9a-f]{24})?$").f
          | fromjson | map({name, run_id, check_run_id, log_excerpt})' <<<"${gate}" ;;
     *) printf '%s\n' "${gate}" ;;
   esac

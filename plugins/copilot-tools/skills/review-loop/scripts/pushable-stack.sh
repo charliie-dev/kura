@@ -71,14 +71,14 @@ esac
 
 base=$(jq -r '.head_sha // empty' "${state_file}") \
   || fail "could not inspect head_sha"
-[[ "${base}" =~ ^[0-9a-f]{40}$ ]] \
+[[ "${base}" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] \
   || fail "state file has no usable head_sha, so the pending range has no reviewed base"
 resolve_commit_object "${repo_path}" "${base}" \
   || fail "head_sha names '${base}': ${OBJECT_ERROR}"
 base="${RESOLVED_SHA}"
 
 # Shas are compared by PREFIX, not by string equality, and both sides are candidates for being the
-# short one. `ledgerRow.commits` accepts ^[0-9a-f]{4,40}$ per the schema, while
+# short one. `ledgerRow.commits` accepts ^[0-9a-f]{4,64}$ per the schema, while
 # record-challenger.sh normalises every sha it writes into `challenger[].commit` (and `supersedes`
 # targets it names) to full length -- so a row recorded with an abbreviated sha string-compared
 # unequal to its own CONFIRMED verdict, did not proceed, and came out of here as a silent count=0
@@ -107,7 +107,7 @@ def graph_targets($entries):
   # Sanctioned writes are full shas, so the common path indexes exact values in O(1). If any
   # historical abbreviation exists, fall back to the either-side prefix scan for the whole graph;
   # mixing the two would miss a short target that also matches a full link.
-  ([$entries[] | .sha] | any(((type == "string") and (length == 40)) | not)) as $has_short
+  ([$entries[] | .sha] | any(((type == "string") and (length == 40 or length == 64)) | not)) as $has_short
   | (reduce range(0; $entries|length) as $i
        ({}; $entries[$i].sha as $sha
         | if ($sha|type) == "string" then .[$sha] = ((.[$sha] // []) + [$i]) else . end)) as $exact
@@ -121,7 +121,7 @@ def graph_targets($entries):
           error("pushable-stack: source index " + ($source_i|tostring)
                 + " has an unusable sha or supersedes value")
         else
-          (if ($has_short or (($source.supersedes|length) != 40)) then
+          (if ($has_short or (($source.supersedes|length) as $n | $n != 40 and $n != 64)) then
              [ range(0; $entries | length) as $target_i
                | select((($entries[$target_i].sha|type) == "string")
                         and (($entries[$target_i].sha|length) > 0)
@@ -245,7 +245,7 @@ while IFS= read -r sha; do
   # An empty entry is a hard stop, not a skip. A blank sha in a PROCEEDING row's `commits` dropped
   # by a `[ -n ]` guard would leave the row counted as proceeding and contributing nothing: the
   # stack comes out short, exit 0, no diagnostic -- the exact shape this script refuses everywhere
-  # else. It is schema-invalid (`^[0-9a-f]{4,40}$`), so reaching this line at all means the state
+  # else. It is schema-invalid (`^[0-9a-f]{4,64}$`), so reaching this line at all means the state
   # file is wrong and the answer is to say so.
   [ -n "${sha}" ] \
     || fail "a proceeding row or extra_commits entry carries an empty sha. That is schema-invalid, and skipping it would hand the clerk a short stack with no sign anything was missing; fix the state file"

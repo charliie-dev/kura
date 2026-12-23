@@ -147,19 +147,19 @@ head_read() {
   "${GH}" api --hostname github.com "repos/${owner}/${repo}/pulls/${pr}" --jq '.head.sha' 2>/dev/null
 }
 expected_head=$(head_read) || error operation
-[[ "${expected_head}" =~ ^[0-9a-f]{40}$ ]] || error operation
+[[ "${expected_head}" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || error operation
 expected_type=$("${GIT}" --no-replace-objects -C "${repo_path}" cat-file -t \
   "${expected_head}" 2>/dev/null) || error operation
 [ "${expected_type}" = commit ] || error operation
 
 resolve_commit_ref() {
   local ref="$1" matches match_n obj_type
-  [[ "${ref}" =~ ^[0-9a-f]{4,40}$ ]] || return 1
+  [[ "${ref}" =~ ^[0-9a-f]{4,64}$ ]] || return 1
   matches=$("${GIT}" -C "${repo_path}" rev-parse --disambiguate="${ref}" 2>/dev/null) \
     || return 1
   match_n=$(printf '%s' "${matches}" | grep -c . || true)
   [ "${match_n}" -eq 1 ] || return 1
-  [[ "${matches}" =~ ^[0-9a-f]{40}$ ]] || return 1
+  [[ "${matches}" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || return 1
   obj_type=$("${GIT}" --no-replace-objects -C "${repo_path}" cat-file -t "${matches}" 2>/dev/null) \
     || return 1
   [ "${obj_type}" = commit ] || return 1
@@ -191,7 +191,7 @@ ensure_ancestry_cache() {
   [ "${helper_status}" -eq 0 ] || return 1
   [ ! -s "${cat_file_pid_file}" ] || return 1
   awk -v head="${expected_head}" '
-    length($0) != 40 || $0 !~ /^[0-9a-f]+$/ || seen[$0]++ { exit 1 }
+    (length($0) != 40 && length($0) != 64) || $0 !~ /^[0-9a-f]+$/ || seen[$0]++ { exit 1 }
     $0 == head { found=1 }
     END { if (NR == 0 || !found) exit 1 }
   ' "${ancestor_candidate}" || return 1
@@ -258,18 +258,18 @@ while IFS= read -r row; do
     accept|refine)
       ordered_raw=$(printf '%s' "${row}" | jq -cer '
         (.commits // [])
-        | select(length>0 and all(.[]; type=="string" and test("^[0-9a-f]{4,40}$")))' 2>/dev/null) \
+        | select(length>0 and all(.[]; type=="string" and test("^[0-9a-f]{4,64}$")))' 2>/dev/null) \
         || error row "${cid}"
       challenger_raw=$(printf '%s' "${row}" | jq -cer '
         (.challenger // [])
         | select(type=="array" and all(.[]; type=="object"
-          and ((.commit==null) or ((.commit|type)=="string" and (.commit|test("^[0-9a-f]{4,40}$"))))))' 2>/dev/null) \
+          and ((.commit==null) or ((.commit|type)=="string" and (.commit|test("^[0-9a-f]{4,64}$"))))))' 2>/dev/null) \
         || error row "${cid}"
       override_raw=$(printf '%s' "${row}" | jq -cer '
         (.risk_override // null)
         | if .==null then []
           else select(type=="array" and length>0
-            and all(.[]; type=="string" and test("^[0-9a-f]{4,40}$"))) end' 2>/dev/null) \
+            and all(.[]; type=="string" and test("^[0-9a-f]{4,64}$"))) end' 2>/dev/null) \
         || error row "${cid}"
 
       ordered='[]'
@@ -340,7 +340,7 @@ done <<<"${rows}"
 
 cmp -s -- "${snapshot}" "${state_file}" || error operation
 final_head=$(head_read) || error operation
-[[ "${final_head}" =~ ^[0-9a-f]{40}$ ]] || error operation
+[[ "${final_head}" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || error operation
 [ "${final_head}" = "${expected_head}" ] || error operation
 line="REPLY_ROUND_COMPLETE round=${round} threaded=${threaded} followups=${followups}"
 echo "${line}"

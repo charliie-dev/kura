@@ -121,6 +121,15 @@ PYEOF
   [[ "${output}" != *"RUN_CHECK"* ]]
 }
 
+@test "TERMINATE_CONVERGED: a 64-character (SHA-256) head passes every --deep read and parse" {
+  H=$(printf 'c%.0s' {1..64})
+  base_state 2 > "${state_file}"
+  make_gh "${H}"
+  run "${SCRIPT}" --deep o r 7 "${state_file}"
+  [ "${status}" -eq 0 ] || { echo "${output}"; false; }
+  [[ "${output}" == *"TERMINATE_CONVERGED head=${H} round=2"* ]]
+}
+
 @test "stop rule: TERMINATE_ROUND_CAP fires at the persisted cap without any network read" {
   jq --argjson r 41 '.round = $r | .round_cap = 40
     | .processed_reviews += [{round:41, review_ids:[999], new_comment_count:1, contract_line_delta:1}]' \

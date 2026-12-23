@@ -48,8 +48,8 @@ if [ "${3:-}" = "--run-id" ]; then
   [ "$#" -eq 5 ] || { echo "RUN_CHECK_ERROR=${usage}"; exit 2; }
   run_id="${4:?$usage}"
   expected_head="${5:?$usage}"
-  [[ "${expected_head}" =~ ^[0-9a-f]{40}$ ]] \
-    || { echo "RUN_CHECK_ERROR=head sha must be 40 lowercase hexadecimal characters"; exit 2; }
+  [[ "${expected_head}" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] \
+    || { echo "RUN_CHECK_ERROR=head sha must be 40 or 64 lowercase hexadecimal characters"; exit 2; }
 
   # Direct, checked fetch of the exact run -- no filtering, no list to scan. A 404 (bogus id) or
   # any other fetch failure surfaces here as RUN_CHECK_ERROR, distinct from a legit "found
@@ -74,8 +74,8 @@ else
   [ "$#" -eq 4 ] || { echo "RUN_CHECK_ERROR=${usage}"; exit 2; }
   branch="${3:?$usage}"
   expected_head="${4:?$usage}"
-  if ! [[ "${expected_head}" =~ ^[0-9a-f]{40}$ ]]; then
-    echo "RUN_CHECK_ERROR=head sha must be 40 lowercase hexadecimal characters"
+  if ! [[ "${expected_head}" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
+    echo "RUN_CHECK_ERROR=head sha must be 40 or 64 lowercase hexadecimal characters"
     exit 2
   fi
 

@@ -71,7 +71,7 @@ JQ
 }
 
 @test "an abbreviated commits entry still matches its full-length challenger verdict" {
-  # `ledgerRow.commits` accepts ^[0-9a-f]{4,40}$, and record-challenger.sh normalises every sha it
+  # `ledgerRow.commits` accepts ^[0-9a-f]{4,64}$, and record-challenger.sh normalises every sha it
   # writes into `challenger[].commit` to full length. Comparing the two as strings would make a
   # legitimately-abbreviated row fail to match its own CONFIRMED verdict: the stack would come out
   # short with exit 0 -- a silent wrong answer from the one place whose contract is that an
@@ -273,8 +273,8 @@ assert_identity_error() { # <source> <sha> <diagnostic>
   git branch deadbeef "${C2}"
   for source in ledger extra excluded override; do
     assert_identity_error "${source}" deadbeef "no object"
-    for bad in HEAD 'HEAD~1' 'abc' 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadb'; do
-      assert_identity_error "${source}" "${bad}" "4-40 hex"
+    for bad in HEAD 'HEAD~1' 'abc' 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadb'; do
+      assert_identity_error "${source}" "${bad}" "4-64 hex"
     done
   done
 }

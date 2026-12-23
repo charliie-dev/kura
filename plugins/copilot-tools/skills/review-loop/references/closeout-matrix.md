@@ -324,7 +324,7 @@ bullet is the one place in the pause-point list that already names this option b
 > that to a revert loop and it reverts commits nobody refuted. The `grep -Fx` keeps only the input
 > set
 > while preserving rev-list's relative order, and the normalization is what makes it match at all:
-> rev-list prints 40 chars, so an abbreviated input sha would silently drop out of the output.
+> rev-list prints full-length ids, so an abbreviated input sha would silently drop out of the output.
 >
 > **Do not reach for `--no-walk` / `--no-walk=sorted` instead.** It bounds the output correctly and
 > then orders by *committer date*, which is not ancestry. Two measured failure modes:

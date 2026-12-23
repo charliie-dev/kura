@@ -83,8 +83,8 @@ while IFS= read -r el; do
   # damaged ledger already has, which is the same job every other guard in this directory does.
   # `\z`, not `$`: jq's `$` matches before a trailing newline (measured), so the anchor that reads
   # as obviously correct is the one that would leave the defect in place.
-  printf '%s' "${el}" | jq -e '.sha | test("^[0-9a-fA-F]{4,40}\\z")' >/dev/null 2>&1 \
-    || fail "challenger element's 'sha' must be 4-40 hex characters and nothing else -- no surrounding whitespace, no trailing newline, no revision expression: ${el}"
+  printf '%s' "${el}" | jq -e '.sha | test("^[0-9a-fA-F]{4,64}\\z")' >/dev/null 2>&1 \
+    || fail "challenger element's 'sha' must be 4-64 hex characters and nothing else -- no surrounding whitespace, no trailing newline, no revision expression: ${el}"
 
   sha=$(printf '%s' "${el}" | jq -r '.sha')
 
@@ -172,7 +172,7 @@ incoming_map="${NORMALIZED_JSON}"
 
 # Reject duplicates after normalization: `from_entries` below keys the entries map on the
 # normalized sha, so two payload elements for the same commit (whether given as identical shas or
-# as a short/full-sha pair that normalize to the same 40-char value) would silently collapse to
+# as a short/full-sha pair that normalize to the same full-length value) would silently collapse to
 # whichever one is last, while `entries_n` below still reports the pre-collapse count -- a
 # CONFIRMED/REFUTED pair on one commit would then lose one verdict and still print success.
 dupes=$(printf '%s' "${payload}" | jq -r --argjson inmap "${incoming_map}" '[ .[] | ($inmap[.sha] // .sha) ] | group_by(.) | map(select(length > 1) | .[0]) | join(" ")')

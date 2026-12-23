@@ -118,7 +118,7 @@ raw_range() {  # <base-full-sha> <head-full-sha>
   [ "${helper_status}" -eq 0 ] || return 1
   [ ! -s "${range_pid_file}" ] || return 1
   LC_ALL=C awk '
-    length($0) != 40 || $0 !~ /^[0-9a-f]+$/ || seen[$0]++ { exit 1 }
+    (length($0) != 40 && length($0) != 64) || $0 !~ /^[0-9a-f]+$/ || seen[$0]++ { exit 1 }
     previous != "" && $0 < previous { exit 1 }
     { previous=$0 }
   ' "${range_output_file}" || return 1
@@ -154,7 +154,7 @@ raw_range() {  # <base-full-sha> <head-full-sha>
 state_shape_ok "${state_file}" \
   || fail "state file is not a single JSON object: ${state_file} -- an empty file, a JSON null root, a non-object root (array/string/number/bool), two or more concatenated JSON documents, or unparseable content. Refusing to push against a state file this script cannot record the result into"
 
-# Normalize newline-separated hexadecimal object ids in $1 to full 40-char form; result lands in
+# Normalize newline-separated hexadecimal object ids in $1 to full-length form; result lands in
 # NORMALIZED_SHAS. Every set comparison below pits a supplied list against full ids from the raw
 # range helper, so an ABBREVIATED sha that names exactly the right commit must normalize first.
 # Without it, a ledger sha recorded as `f87344f` passes through into the pushable stack, and
@@ -178,12 +178,12 @@ RESOLVED_COMMIT=""
 resolve_commit_ref() {
   local ref="$1" matches match_n obj_type
   RESOLVED_COMMIT=""
-  [[ "${ref}" =~ ^[0-9a-f]{4,40}$ ]] || return 1
+  [[ "${ref}" =~ ^[0-9a-f]{4,64}$ ]] || return 1
   matches=$("${GIT}" -C "${repo_path}" rev-parse --disambiguate="${ref}" 2>/dev/null) \
     || return 1
   match_n=$(printf '%s' "${matches}" | grep -c . || true)
   [ "${match_n}" -eq 1 ] || return 1
-  [[ "${matches}" =~ ^[0-9a-f]{40}$ ]] || return 1
+  [[ "${matches}" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || return 1
   obj_type=$("${GIT}" --no-replace-objects -C "${repo_path}" cat-file -t "${matches}" 2>/dev/null) \
     || return 1
   [ "${obj_type}" = commit ] || return 1
@@ -307,7 +307,7 @@ fetched_head=$("${GIT}" -C "${repo_path}" rev-parse FETCH_HEAD 2>/dev/null) \
   || fail "the PR head read from the API is ${head_sha}, but fetching ${head_ref} from ${remote_name} found ${fetched_head} -- the remote moved between the two reads, so nothing here describes what is actually on the branch"
 local_head=$("${GIT}" -C "${repo_path}" rev-parse HEAD 2>/dev/null) \
   || fail "could not read local HEAD in ${repo_path}"
-[[ "${local_head}" =~ ^[0-9a-f]{40}$ ]] \
+[[ "${local_head}" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] \
   || fail "local HEAD is not a full commit object id: ${local_head}"
 raw_range "${head_sha}" "${local_head}" \
   || fail "could not derive an intrinsic raw commit range from PR head ${head_sha} to local HEAD ${local_head}"

@@ -122,7 +122,7 @@ script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd) \
   || { echo "CI_CHECK_ERROR detail=could not source lib.sh from ${script_dir}"; exit 2; }
 
 if ! github_owner_ok "${owner}" || ! github_repo_ok "${repo}" \
-   || ! [[ "${head_sha}" =~ ^[0-9a-f]{40}$ ]]; then
+   || ! [[ "${head_sha}" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
   echo "CI_CHECK_ERROR detail=usage"
   exit 2
 fi

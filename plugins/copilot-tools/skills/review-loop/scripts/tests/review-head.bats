@@ -23,6 +23,25 @@ EOF
   [ "${output}" = "REVIEW_HEAD review=4835805538 sha=0123456789abcdef0123456789abcdef01234567" ]
 }
 
+@test "returns a 64-character (SHA-256) commit_id and refuses lengths in between" {
+  sha256=$(printf 'b%.0s' {1..64})
+  stub_bin gh <<EOF
+#!/usr/bin/env bash
+echo "${sha256}"
+EOF
+  run "${SCRIPT}" o r 7 4835805538
+  [ "${status}" -eq 0 ] || { echo "${output}"; false; }
+  [ "${output}" = "REVIEW_HEAD review=4835805538 sha=${sha256}" ]
+
+  stub_bin gh <<EOF
+#!/usr/bin/env bash
+echo "${sha256:0:41}"
+EOF
+  run "${SCRIPT}" o r 7 4835805538
+  [ "${status}" -eq 2 ]
+  [[ "${output}" == *"REVIEW_HEAD_ERROR=review 4835805538 returned no 40- or 64-hex commit_id"* ]]
+}
+
 @test "GH_HOST cannot redirect the review-head authority read" {
   export GH_HOST=example.ghe.test
   log="${BATS_TEST_TMPDIR}/gh.log"
@@ -47,7 +66,7 @@ EOF
 
   run "${SCRIPT}" o r 7 999
   [ "${status}" -eq 2 ]
-  [[ "${output}" == *"REVIEW_HEAD_ERROR=review 999 returned no 40-hex commit_id"* ]]
+  [[ "${output}" == *"REVIEW_HEAD_ERROR=review 999 returned no 40- or 64-hex commit_id"* ]]
 }
 
 @test "REVIEW_HEAD_ERROR: an abbreviated sha is refused rather than compared" {
@@ -58,7 +77,7 @@ EOF
 
   run "${SCRIPT}" o r 7 999
   [ "${status}" -eq 2 ]
-  [[ "${output}" == *"REVIEW_HEAD_ERROR=review 999 returned no 40-hex commit_id"* ]]
+  [[ "${output}" == *"REVIEW_HEAD_ERROR=review 999 returned no 40- or 64-hex commit_id"* ]]
 }
 
 @test "REVIEW_HEAD_ERROR: a 40-character non-hex string is refused" {
@@ -71,7 +90,7 @@ EOF
 
   run "${SCRIPT}" o r 7 999
   [ "${status}" -eq 2 ]
-  [[ "${output}" == *"REVIEW_HEAD_ERROR=review 999 returned no 40-hex commit_id"* ]]
+  [[ "${output}" == *"REVIEW_HEAD_ERROR=review 999 returned no 40- or 64-hex commit_id"* ]]
 }
 
 @test "REVIEW_HEAD_ERROR: an empty commit_id is refused" {
@@ -82,7 +101,7 @@ EOF
 
   run "${SCRIPT}" o r 7 999
   [ "${status}" -eq 2 ]
-  [[ "${output}" == *"REVIEW_HEAD_ERROR=review 999 returned no 40-hex commit_id"* ]]
+  [[ "${output}" == *"REVIEW_HEAD_ERROR=review 999 returned no 40- or 64-hex commit_id"* ]]
 }
 
 @test "REVIEW_HEAD_ERROR: a failed fetch carries gh's own diagnosis" {
