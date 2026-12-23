@@ -618,7 +618,7 @@ PY
   [[ "${output}" == *"ledger[0].challenger[0] must be an object (got number)"* ]]
 }
 
-@test "STATE_INVALID: challenger.commit is required, and must be null or 4-40 hex" {
+@test "STATE_INVALID: challenger.commit is required, and must be null or 4-64 hex" {
   # Load-bearing, not decoration: the proceeds derivation matches the latest challenger entry
   # against `commits`' last element, so a garbage commit makes a row silently never proceed.
   jq -n '{schema:4, owner:"o", repo:"r", pr:1, baseline:0, round:1, phase:"watching",
@@ -634,7 +634,7 @@ PY
                challenger:[{verdict:"CONFIRMED", commit:$b}]}]}' > "${BATS_TEST_TMPDIR}/s.json"
     run bash "${SCRIPT}" "${BATS_TEST_TMPDIR}/s.json"
     [ "${status}" -eq 1 ] || { echo "${bad}: ${output}"; false; }
-    [[ "${output}" == *"commit must be null or 4-40 hex"* ]]
+    [[ "${output}" == *"commit must be null or 4-64 hex"* ]]
   done
 
   jq -n --arg s "$(printf 'a%.0s' {1..40})" '{schema:4, owner:"o", repo:"r", pr:1, baseline:0, round:1, phase:"watching",
@@ -649,7 +649,7 @@ PY
     extra_commits:[{sha:$s, round:1, reason:"x", supersedes:"nope"}]}' > "${BATS_TEST_TMPDIR}/s.json"
   run bash "${SCRIPT}" "${BATS_TEST_TMPDIR}/s.json"
   [ "${status}" -eq 1 ]
-  [[ "${output}" == *"supersedes must be null or a 40-char hex sha"* ]]
+  [[ "${output}" == *"supersedes must be null or a full-length (40- or 64-char) hex sha"* ]]
 }
 
 @test "STATE_INVALID: an abbreviated ledger sha collides with the full extra_commits sha" {
@@ -849,9 +849,9 @@ PY
     > "${BATS_TEST_TMPDIR}/bad-members.json"
   run bash "${SCRIPT}" "${BATS_TEST_TMPDIR}/bad-members.json"
   [ "${status}" -eq 1 ] || { echo "${output}"; false; }
-  [[ "${output}" == *".sha must be a 40-char hex sha"* ]]
+  [[ "${output}" == *".sha must be a full-length (40- or 64-char) hex sha"* ]]
   [[ "${output}" == *".round must be a positive integer"* ]]
-  [[ "${output}" == *".supersedes must be null or a 40-char hex sha"* ]]
+  [[ "${output}" == *".supersedes must be null or a full-length (40- or 64-char) hex sha"* ]]
   [[ "${output}" != *"dangling supersedes"* ]]
   [[ "${output}" != *VALIDATE_ERROR* ]]
 }
@@ -918,20 +918,20 @@ PY
     > "${BATS_TEST_TMPDIR}/c.json"
   run bash "${SCRIPT}" "${BATS_TEST_TMPDIR}/c.json"
   [ "${status}" -eq 1 ]
-  [[ "${output}" == *"is not 4-40 hex characters"* ]]
+  [[ "${output}" == *"is not 4-64 hex characters"* ]]
 
   jq -n --arg s "${sha}" '{schema:4, owner:"o", repo:"r", pr:1, baseline:0, round:1, phase:"watching",
     ledger:[{comment_id:1, round:1, source:"copilot", verdict:"accept",
              challenger:[{commit:($s + "\n"), verdict:"CONFIRMED"}]}]}' > "${BATS_TEST_TMPDIR}/h.json"
   run bash "${SCRIPT}" "${BATS_TEST_TMPDIR}/h.json"
   [ "${status}" -eq 1 ]
-  [[ "${output}" == *"commit must be null or 4-40 hex"* ]]
+  [[ "${output}" == *"commit must be null or 4-64 hex"* ]]
 
   jq -n --arg s "${sha}" '{schema:4, owner:"o", repo:"r", pr:1, baseline:0, round:1, phase:"watching",
     extra_commits:[{sha:$s, round:1, reason:"x", supersedes:($s + "\n")}]}' > "${BATS_TEST_TMPDIR}/u.json"
   run bash "${SCRIPT}" "${BATS_TEST_TMPDIR}/u.json"
   [ "${status}" -eq 1 ]
-  [[ "${output}" == *"supersedes must be null or a 40-char hex sha"* ]]
+  [[ "${output}" == *"supersedes must be null or a full-length (40- or 64-char) hex sha"* ]]
 }
 
 @test "no sha predicate in validate-state.sh uses a \$ anchor" {
@@ -958,7 +958,7 @@ PY
       > "${BATS_TEST_TMPDIR}/s.json"
     run bash "${SCRIPT}" "${BATS_TEST_TMPDIR}/s.json"
     [ "${status}" -eq 1 ] || { echo "${f}: null was accepted: ${output}"; false; }
-    [[ "${output}" == *"${f}\`, when present, must be a 40-char hex sha"* ]]
+    [[ "${output}" == *"${f}\`, when present, must be a full-length (40- or 64-char) hex sha"* ]]
   done
 
   # Control: the two genuinely nullable ones still pass.
@@ -967,6 +967,24 @@ PY
       > "${BATS_TEST_TMPDIR}/s.json"
     run bash "${SCRIPT}" "${BATS_TEST_TMPDIR}/s.json"
     [ "${status}" -eq 0 ] || { echo "${f}: null was refused but the schema allows it: ${output}"; false; }
+  done
+}
+
+@test "head fields accept 40- and 64-character IDs and refuse lengths in between or beyond" {
+  sha1=$(printf 'a%.0s' {1..40}); sha256=$(printf 'b%.0s' {1..64})
+  for f in head_sha loop_start_head session_head push_base; do
+    for v in "${sha1}" "${sha256}"; do
+      jq -n --arg f "${f}" --arg v "${v}" '{schema:4, owner:"o", repo:"r", pr:1, baseline:0, round:1, phase:"watching"} + {($f): $v}' \
+        > "${BATS_TEST_TMPDIR}/s.json"
+      run bash "${SCRIPT}" "${BATS_TEST_TMPDIR}/s.json"
+      [ "${status}" -eq 0 ] || { echo "${f}: ${#v}-char ID refused: ${output}"; false; }
+    done
+    for v in "${sha1}c" "${sha256}c"; do
+      jq -n --arg f "${f}" --arg v "${v}" '{schema:4, owner:"o", repo:"r", pr:1, baseline:0, round:1, phase:"watching"} + {($f): $v}' \
+        > "${BATS_TEST_TMPDIR}/s.json"
+      run bash "${SCRIPT}" "${BATS_TEST_TMPDIR}/s.json"
+      [ "${status}" -eq 1 ] || { echo "${f}: ${#v}-char ID accepted"; false; }
+    done
   done
 }
 

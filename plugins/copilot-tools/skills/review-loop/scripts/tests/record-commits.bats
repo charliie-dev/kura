@@ -400,7 +400,7 @@ EOF
   run bash -c "'${SCRIPT}' '${repo_dir}' '${state_file}' < '${payload}'"
   [ "${status}" -eq 2 ]
   [[ "${output}" == COMMITS_ERROR=* ]]
-  [[ "${output}" == *"4-40 hex characters"* ]]
+  [[ "${output}" == *"4-64 hex characters"* ]]
   cmp "${before}" "${state_file}"
 
   # Compared as JSON, never through `jq -r` and a command substitution: that strips trailing
@@ -421,7 +421,7 @@ EOF
     jq -nc --arg s "${s}" '[{sha: $s, subject: "x", comment_ids: [111]}]' > "${payload}"
     run bash -c "'${SCRIPT}' '${repo_dir}' '${state_file}' < '${payload}'"
     [ "${status}" -eq 2 ]
-    [[ "${output}" == *"4-40 hex characters"* ]]
+    [[ "${output}" == *"4-64 hex characters"* ]]
     cmp "${before}" "${state_file}"
   done
 }

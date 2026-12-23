@@ -17,10 +17,10 @@ import time
 
 Limits = collections.namedtuple("Limits", "commits edges object_bytes")
 PRODUCTION_LIMITS = Limits(10000, 50000, 1024 * 1024)
-OID_RE = re.compile(br"[0-9a-f]{40}")
-BATCH_RE = re.compile(br"([0-9a-f]{40}) ([a-z]+) ([0-9]+)\n")
-TREE_RE = re.compile(br"tree ([0-9a-f]{40})")
-PARENT_RE = re.compile(br"parent ([0-9a-f]{40})")
+OID_RE = re.compile(br"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+BATCH_RE = re.compile(br"([0-9a-f]{40}(?:[0-9a-f]{24})?) ([a-z]+) ([0-9]+)\n")
+TREE_RE = re.compile(br"tree ([0-9a-f]{40}(?:[0-9a-f]{24})?)")
+PARENT_RE = re.compile(br"parent ([0-9a-f]{40}(?:[0-9a-f]{24})?)")
 GROUP_GRACE_SECONDS = 1.0
 GROUP_POLL_SECONDS = 0.02
 

@@ -112,7 +112,7 @@ round=$(jq -er --arg owner "${owner}" --arg repo "${repo}" --arg pr "${pr}" '
     | .round | select(type=="number" and .==floor and .>0) | tostring' "${state}" 2>/dev/null) \
   || error state
 expected_head=$("${GIT}" -C "${repo_path}" rev-parse HEAD 2>/dev/null) || error head
-[[ "${expected_head}" =~ ^[0-9a-f]{40}$ ]] || error head
+[[ "${expected_head}" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || error head
 
 stack=()
 if [ "${push_flag}" = push-required ]; then
@@ -124,7 +124,7 @@ if [ "${push_flag}" = push-required ]; then
   while IFS= read -r sha; do stack+=("${sha}"); done < <(printf '%s\n' "${stack_out}" | awk '
     /^PUSHABLE_STACK / || /^OVERRIDE_MARKER / { take=1; next }
     /^EXCLUDED_EXTRA_COMMITS / { take=0; next }
-    take && /^[0-9a-f]{40}$/ { print }')
+    take && /^[0-9a-f]{40}([0-9a-f]{24})?$/ { print }')
 fi
 
 lock="$(dirname -- "${state}")/.review-loop-close.${pr}.lock"
@@ -227,8 +227,8 @@ fi
 
 if [ -z "${token}" ]; then
   live_head=$("${GH}" api --hostname github.com "repos/${owner}/${repo}/pulls/${pr}" --jq '.head.sha' 2>/dev/null)
-  if ! [[ "${live_head}" =~ ^[0-9a-f]{40}$ ]]; then
-    token="CI_CHECK_ERROR detail=head sha re-fetch returned '${live_head:0:128}', not a 40-character sha"
+  if ! [[ "${live_head}" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
+    token="CI_CHECK_ERROR detail=head sha re-fetch returned '${live_head:0:128}', not a 40- or 64-character sha"
   elif [ "${live_head}" != "${expected_head}" ]; then
     token="CI_CHECK_ERROR detail=head moved: expected ${expected_head}, PR head is ${live_head}"
   fi
@@ -308,13 +308,13 @@ head_ok() {
   [ "$("${GIT}" -C "${repo_path}" rev-parse HEAD 2>/dev/null)" = "${expected_head}" ] || return 1
   local want="${expected_head}" live
   live=$("${GH}" api --hostname github.com "repos/${owner}/${repo}/pulls/${pr}" --jq '.head.sha' 2>/dev/null) || return 1
-  [[ "${live}" =~ ^[0-9a-f]{40}$ ]] || return 1
+  [[ "${live}" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || return 1
   if [ "${word}" = PUSH_FAILED ]; then
     jq -e --arg live "${live}" '.head_sha == $live' "${snapshot}" >/dev/null
     return
   fi
-  [[ "${token}" =~ ^CI_CHECK_ERROR\ detail=head\ moved:\ expected\ [0-9a-f]{40},\ PR\ head\ is\ ([0-9a-f]{40})$ ]] \
-    && want="${BASH_REMATCH[1]}"
+  [[ "${token}" =~ ^CI_CHECK_ERROR\ detail=head\ moved:\ expected\ [0-9a-f]{40}([0-9a-f]{24})?,\ PR\ head\ is\ ([0-9a-f]{40}([0-9a-f]{24})?)$ ]] \
+    && want="${BASH_REMATCH[2]}"
   [ "${live}" = "${want}" ]
 }
 head_ok || error head-moved

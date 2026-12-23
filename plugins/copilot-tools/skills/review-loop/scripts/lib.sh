@@ -58,8 +58,8 @@ resolve_commit_object() {
   RESOLVED_SHA=""
   OBJECT_MATCHES=""
   OBJECT_MATCH_COUNT=0
-  OBJECT_ERROR="sha must be 4-40 hex characters and nothing else"
-  [[ "$2" =~ ^[0-9a-fA-F]{4,40}$ ]] || return 1
+  OBJECT_ERROR="sha must be 4-64 hex characters and nothing else"
+  [[ "$2" =~ ^[0-9a-fA-F]{4,64}$ ]] || return 1
   candidate=$(printf '%s' "$2" | tr 'A-F' 'a-f')
 
   OBJECT_ERROR="could not look up object id prefix '${candidate}' in ${repo}"

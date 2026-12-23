@@ -22,7 +22,7 @@
 #   * Keep every touched row in ancestor-before-descendant order. Arrival order is not chronology:
 #     resume backfill can record an ancestor after its rework was already recorded, while Step 4's
 #     proceeds derivation reads the last element as the current attempt.
-#   * Every incoming sha is 4-40 hex characters and nothing else, checked against the JSON value
+#   * Every incoming sha is 4-64 hex characters and nothing else, checked against the JSON value
 #     itself, and is then normalized only when it uniquely names a commit object
 #     (`rev-parse --disambiguate` plus intrinsic `cat-file` type), never through a ref-resolving
 #     revision expression. The text-form check is what makes the normalization
@@ -128,17 +128,17 @@ while IFS= read -r el; do
   # newline-bearing string: a payload sha of `<40-hex>\n` would leave `commits` as
   # `["<40-hex>\n"]`, which no `git rev-list` output can ever match again.
   #
-  # `\z`, not `$`: jq's `$` matches BEFORE a trailing newline, so `^[0-9a-fA-F]{4,40}$` returns true
+  # `\z`, not `$`: jq's `$` matches BEFORE a trailing newline, so `^[0-9a-fA-F]{4,64}$` returns true
   # for `"<40-hex>\n"` and would leave this defect in place. `\z` is end-of-string with no such
   # allowance.
   #
-  # 4..40 hex is the widest bound that still rejects every form the newline split cannot carry:
+  # 4..64 hex is the widest bound that still rejects every form the newline split cannot carry:
   # `git rev-parse --verify --quiet` resolves a 4-character abbreviation and uppercase hex, and
   # refuses a 3-character one, so every form `git rev-parse --verify` resolves from
   # hex is accepted. A revision EXPRESSION (`HEAD`, a branch name) is refused -- the payload is
   # the caller's own just-made commit shas, per this script's own header, and never carries one.
-  printf '%s' "${el}" | jq -e '.sha | test("^[0-9a-fA-F]{4,40}\\z")' >/dev/null 2>&1 \
-    || fail "commit element's 'sha' must be 4-40 hex characters and nothing else -- no surrounding whitespace, no trailing newline, no revision expression: ${el}"
+  printf '%s' "${el}" | jq -e '.sha | test("^[0-9a-fA-F]{4,64}\\z")' >/dev/null 2>&1 \
+    || fail "commit element's 'sha' must be 4-64 hex characters and nothing else -- no surrounding whitespace, no trailing newline, no revision expression: ${el}"
 
   sha=$(printf '%s' "${el}" | jq -r '.sha')
 
@@ -176,7 +176,7 @@ while IFS= read -r el; do
   fi
 done <<<"${elements}"
 
-# 2. Normalize every incoming sha to full 40-char form. Strict: these are the caller's own
+# 2. Normalize every incoming sha to full-length form. Strict: these are the caller's own
 # just-made local commits, so a resolution failure means the dispatch handed back a sha that was
 # never actually committed in this checkout -- an error, not a silent skip.
 # Runs in this shell, not a subshell: fail() exits, and inside $( ) that would only end the

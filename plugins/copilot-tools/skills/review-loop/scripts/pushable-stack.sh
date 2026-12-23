@@ -71,14 +71,14 @@ esac
 
 base=$(jq -r '.head_sha // empty' "${state_file}") \
   || fail "could not inspect head_sha"
-[[ "${base}" =~ ^[0-9a-f]{40}$ ]] \
+[[ "${base}" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] \
   || fail "state file has no usable head_sha, so the pending range has no reviewed base"
 resolve_commit_object "${repo_path}" "${base}" \
   || fail "head_sha names '${base}': ${OBJECT_ERROR}"
 base="${RESOLVED_SHA}"
 
 # Shas are compared by PREFIX, not by string equality, and both sides are candidates for being the
-# short one. `ledgerRow.commits` accepts ^[0-9a-f]{4,40}$ per the schema, while
+# short one. `ledgerRow.commits` accepts ^[0-9a-f]{4,64}$ per the schema, while
 # record-challenger.sh normalises every sha it writes into `challenger[].commit` (and `supersedes`
 # targets it names) to full length -- so a row recorded with an abbreviated sha string-compared
 # unequal to its own CONFIRMED verdict, did not proceed, and came out of here as a silent count=0
@@ -245,7 +245,7 @@ while IFS= read -r sha; do
   # An empty entry is a hard stop, not a skip. A blank sha in a PROCEEDING row's `commits` dropped
   # by a `[ -n ]` guard would leave the row counted as proceeding and contributing nothing: the
   # stack comes out short, exit 0, no diagnostic -- the exact shape this script refuses everywhere
-  # else. It is schema-invalid (`^[0-9a-f]{4,40}$`), so reaching this line at all means the state
+  # else. It is schema-invalid (`^[0-9a-f]{4,64}$`), so reaching this line at all means the state
   # file is wrong and the answer is to say so.
   [ -n "${sha}" ] \
     || fail "a proceeding row or extra_commits entry carries an empty sha. That is schema-invalid, and skipping it would hand the clerk a short stack with no sign anything was missing; fix the state file"

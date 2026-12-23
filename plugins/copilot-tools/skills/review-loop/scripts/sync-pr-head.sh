@@ -54,7 +54,7 @@ head_facts=$("${GH}" api --hostname github.com "repos/${owner}/${repo}/pulls/${p
   --jq '[.head.ref, .head.sha, .head.repo.full_name] | @tsv') \
   || fail "failed to fetch PR head facts"
 IFS=$'\t' read -r head_ref pr_head head_repo <<<"${head_facts}"
-[[ "${pr_head}" =~ ^[0-9a-f]{40}$ ]] && [ -n "${head_ref}" ] \
+[[ "${pr_head}" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] && [ -n "${head_ref}" ] \
   || fail "PR head facts incomplete: ref='${head_ref}' sha='${pr_head}'"
 [ "${head_repo}" = "${owner}/${repo}" ] \
   || fail "PR head lives in ${head_repo}, not ${owner}/${repo} (fork head is out of scope by design)"

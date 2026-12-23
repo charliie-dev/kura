@@ -217,6 +217,25 @@ PY
   [ ! -s "${pid_file}" ]
 }
 
+@test "real Git traversal and range mode publish 64-character IDs from a SHA-256 repository" {
+  sha_repo="${BATS_TEST_TMPDIR}/repo-sha256"
+  git init -q --object-format=sha256 "${sha_repo}"
+  git -C "${sha_repo}" -c user.name=Test -c user.email=test@example.com commit --allow-empty -qm base
+  git -C "${sha_repo}" -c user.name=Test -c user.email=test@example.com commit --allow-empty -qm next
+  head=$(git -C "${sha_repo}" rev-parse HEAD)
+  parent=$(git -C "${sha_repo}" rev-parse HEAD~1)
+  [ "${#head}" -eq 64 ]
+
+  run "${HELPER}" "${sha_repo}" "${head}" "${pid_file}" "${ancestor_file}"
+  [ "${status}" -eq 0 ] || { echo "${output}"; false; }
+  [ "$(cat "${ancestor_file}")" = "$(printf '%s\n%s\n' "${head}" "${parent}" | sort)" ]
+
+  run "${HELPER}" --range "${sha_repo}" "${parent}" "${head}" "${pid_file}" "${ancestor_file}"
+  [ "${status}" -eq 0 ] || { echo "${output}"; false; }
+  [ "$(cat "${ancestor_file}")" = "${head}" ]
+  [ ! -s "${pid_file}" ]
+}
+
 @test "publication requires a zero cat-file exit; an otherwise valid nonzero exit publishes nothing" {
   run env GIT_BIN="${fake_git}" FAKE_CAT_MODE=normal \
     "${HELPER}" "${repo_dir}" "${HEAD_SHA}" "${pid_file}" "${ancestor_file}"

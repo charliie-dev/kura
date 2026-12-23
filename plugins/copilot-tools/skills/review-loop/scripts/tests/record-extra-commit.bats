@@ -346,7 +346,7 @@ setup() {
   for rev in HEAD main "HEAD~1" "v1.0"; do
     run bash -c "printf '{\"sha\":\"${rev}\",\"round\":1,\"reason\":\"x\"}' | '${SCRIPT}' '${repo_dir}' '${state_file}'"
     [ "${status}" -eq 2 ] || { echo "accepted ${rev}: ${output}"; false; }
-    [[ "${output}" == *"not a revision expression"* ]] || [[ "${output}" == *"4-40 hex"* ]]
+    [[ "${output}" == *"not a revision expression"* ]] || [[ "${output}" == *"4-64 hex"* ]]
   done
 }
 
@@ -363,7 +363,7 @@ setup() {
     jq -n --arg s "${extra_sha}${suffix}" '{sha: $s, round: 1, reason: "x"}' > "${payload_file}"
     run bash -c "'${SCRIPT}' '${repo_dir}' '${state_file}' < '${payload_file}'"
     [ "${status}" -eq 2 ] || { echo "accepted a sha with a trailing separator: ${output}"; false; }
-    [[ "${output}" == *"4-40 hex"* ]] || { echo "${output}"; false; }
+    [[ "${output}" == *"4-64 hex"* ]] || { echo "${output}"; false; }
     [ "$(jq '.extra_commits // [] | length' "${state_file}")" -eq 0 ]
   done
 
@@ -371,7 +371,7 @@ setup() {
   jq -n --arg s " ${extra_sha}" '{sha: $s, round: 1, reason: "x"}' > "${payload_file}"
   run bash -c "'${SCRIPT}' '${repo_dir}' '${state_file}' < '${payload_file}'"
   [ "${status}" -eq 2 ] || { echo "${output}"; false; }
-  [[ "${output}" == *"4-40 hex"* ]] || { echo "${output}"; false; }
+  [[ "${output}" == *"4-64 hex"* ]] || { echo "${output}"; false; }
 
   # ...and the clean value still records, so this is a shape check and not a refusal of everything.
   run bash -c "printf '{\"sha\":\"${extra_sha}\",\"round\":1,\"reason\":\"x\"}' | '${SCRIPT}' '${repo_dir}' '${state_file}'"
@@ -683,7 +683,7 @@ EOF
   for bad in '"not-hex"' '"ab"' '123' '{}' '[]' 'true'; do
     run bash -c "printf '{\"sha\":\"${extra_sha}\",\"round\":1,\"reason\":\"bump\",\"supersedes\":${bad}}' | '${SCRIPT}' '${repo_dir}' '${state_file}'"
     [ "${status}" -eq 2 ] || { echo "accepted supersedes=${bad}: ${output}"; false; }
-    [[ "${output}" == *"'supersedes'"*"4-40 hex"* ]] || { echo "${output}"; false; }
+    [[ "${output}" == *"'supersedes'"*"4-64 hex"* ]] || { echo "${output}"; false; }
   done
   after=$(cat "${state_file}")
   [ "${before}" = "${after}" ]

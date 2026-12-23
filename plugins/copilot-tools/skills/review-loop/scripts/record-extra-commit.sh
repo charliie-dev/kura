@@ -20,7 +20,7 @@
 #   * The sha names exactly one COMMIT OBJECT in this checkout -- `rev-parse --disambiguate=<sha>`
 #     for the id (refs are never consulted, so a hex-shaped branch name is not an object id) and
 #     `cat-file -t` for the type (never `^{commit}`, which peels an annotated tag instead of
-#     refusing it) -- and is stored normalized to full 40-char form, never by hand. The state
+#     refusing it) -- and is stored normalized to full-length form, never by hand. The state
 #     file's own shas resolve the same way, softly: a value that is not exactly one commit object
 #     keeps whatever it already said -- with one exception, because softness there can produce the
 #     duplicate this normalization exists to prevent. A recorded abbreviation that has since become
@@ -45,7 +45,7 @@
 #     yields an empty list when the field is actually a string or an object, which would make a
 #     corrupt state file look like "no entries yet" instead of failing loud.
 #   * `supersedes` is OPTIONAL. Absent or `null` records no rework and is
-#     stored as `supersedes: null`. When present it must be a string of 4-40 hex characters and
+#     stored as `supersedes: null`. When present it must be a string of 4-64 hex characters and
 #     nothing else (checked on the JSON value, same as `sha`), must resolve -- via the same strict
 #     object-id path `sha` resolves through, never a second hand-rolled one -- to a commit that
 #     exists in this checkout, must not equal this entry's own sha, and must name an EXISTING
@@ -160,9 +160,9 @@ jq_nonempty_field "${payload}" reason \
 # back into the exact original string, rather than `--arg` re-quoting whatever the shell has left.
 reason_json=$(printf '%s' "${payload}" | jq -c '.reason') || fail "jq extraction of 'reason' failed"
 
-# 2. Normalize the incoming sha to full 40-char form. Strict: this is meant to be a just-made local
+# 2. Normalize the incoming sha to full-length form. Strict: this is meant to be a just-made local
 # commit, so a resolution failure means it was never actually committed in this checkout.
-# Hex only, 4-40 characters, before git ever sees it -- the same bound record-commits.sh applies,
+# Hex only, 4-64 characters, before git ever sees it -- the same bound record-commits.sh applies,
 # and for the same reason. `rev-parse` resolves `HEAD`, a branch name or a tag just as happily as a
 # sha, so a caller passing one of those would record whatever that name points at rather than the
 # commit it means to name. The sibling recorders refuse anything but a sha, and so does this one.
@@ -171,13 +171,13 @@ reason_json=$(printf '%s' "${payload}" | jq -c '.reason') || fail "jq extraction
 # anchored test record-challenger.sh and record-commits.sh already carry, and for the same reason.
 # `sha=$(… | jq -r '.sha')` strips every trailing newline in the command substitution, so a payload
 # of `{"sha": "<40-hex>\n"}` reaches a check on the shell variable as clean hex, and would pass a
-# guard whose own message says "4-40 hex characters and nothing else".
+# guard whose own message says "4-64 hex characters and nothing else".
 #
 # `\z`, not `$`: jq's `$` matches BEFORE a trailing newline (measured: `"deadbeef\n" |
-# test("^[0-9a-fA-F]{4,40}$")` is true), so the anchor that reads as obviously correct is the one
+# test("^[0-9a-fA-F]{4,64}$")` is true), so the anchor that reads as obviously correct is the one
 # that would leave this open.
-printf '%s' "${payload}" | jq -e '.sha | test("^[0-9a-fA-F]{4,40}\\z")' >/dev/null 2>&1 \
-  || fail "sha must be 4-40 hex characters and nothing else -- no surrounding whitespace, no trailing newline, not a revision expression (got '${sha}')"
+printf '%s' "${payload}" | jq -e '.sha | test("^[0-9a-fA-F]{4,64}\\z")' >/dev/null 2>&1 \
+  || fail "sha must be 4-64 hex characters and nothing else -- no surrounding whitespace, no trailing newline, not a revision expression (got '${sha}')"
 
 # Strict payload fields and soft history share object discovery, not failure policy.
 resolve_strict_sha() {  # <label for messages> <hex prefix> -> sets RESOLVED_SHA, or calls fail
@@ -268,9 +268,9 @@ supersedes_json="null"
 if ! printf '%s' "${payload}" | jq -e '(has("supersedes") | not) or (.supersedes == null)' >/dev/null 2>&1; then
   # Present and non-null. Same hex-shape bound as `sha`, checked the same way -- `\z`, not `$`, for
   # the same reason `sha`'s own check above uses it (jq's `$` matches BEFORE a trailing newline).
-  printf '%s' "${payload}" | jq -e '.supersedes | type == "string" and test("^[0-9a-fA-F]{4,40}\\z")' \
+  printf '%s' "${payload}" | jq -e '.supersedes | type == "string" and test("^[0-9a-fA-F]{4,64}\\z")' \
     >/dev/null 2>&1 \
-    || fail "payload's 'supersedes', when present, must be a string of 4-40 hex characters and nothing else (got $(printf '%s' "${payload}" | jq -c '.supersedes'))"
+    || fail "payload's 'supersedes', when present, must be a string of 4-64 hex characters and nothing else (got $(printf '%s' "${payload}" | jq -c '.supersedes'))"
   supersedes_in=$(printf '%s' "${payload}" | jq -r '.supersedes')
 
   # Resolved the STRICT way `full_sha` is resolved above, through the same `resolve_strict_sha` --

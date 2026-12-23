@@ -464,7 +464,7 @@ _SKILL_REGIONS = {
     "step4_challenger_route": {
         "start": "### Every commit goes to the challenger",
         "end": "## Step 5 — Close the round: run close-round.sh",
-        "sha256": "bce22958573f5705ced990a2ce994c581c019021900af0e528e8a2230abc9d2b",
+        "sha256": "24506e50e4faa185df87d4a80e5374b7fbe8456e9f91dbc44245c4cc07eff405",
     },
     # `step6_termination_gate` models `--deep` mode against terminate-gate.sh's control flow (the
     # script pins below), and `step6_plain_mode_stop_rules` models plain mode, where the no-progress
@@ -522,7 +522,7 @@ ROUTER_PINS["step6_termination_gate"].extend([
         "source": "scripts/terminate-gate.sh",
         "start": "# REPLAY_ROUTER_PIN_START step6_termination_gate",
         "end": "# REPLAY_ROUTER_PIN_END step6_termination_gate",
-        "sha256": "15f78ceb308c0f7a012541c6838272b78329846ff751613e2e56ead1b45c8a59",
+        "sha256": "0379fa8af2f8ac068ddf151b35985e1e105f1e42e6f9a0365d32b7e2bf0664f7",
     },
 ])
 ROUTER_PINS["step6_plain_mode_stop_rules"].extend([

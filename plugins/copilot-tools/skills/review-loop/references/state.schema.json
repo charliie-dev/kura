@@ -64,7 +64,7 @@
         "string",
         "null"
       ],
-      "pattern": "^[0-9a-f]{40}$",
+      "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$",
       "description": "The exact PR head whose review is being processed or awaited. Round-zero hydration initializes it, push-round.sh advances it after a push is verified on the remote, and sync-pr-head.sh sets it to the live PR head on a head-moved route, with or without a fast-forward."
     },
     "phase": {
@@ -89,12 +89,12 @@
     },
     "loop_start_head": {
       "type": "string",
-      "pattern": "^[0-9a-f]{40}$",
+      "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$",
       "description": "The repo HEAD captured once during round-zero state creation. The summarizer uses loop_start_head..HEAD for the session commit range."
     },
     "session_head": {
       "type": "string",
-      "pattern": "^[0-9a-f]{40}$",
+      "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$",
       "description": "The repo HEAD captured at the start of the current round, before that round's first fix commit, for commit reconciliation and per-round metrics."
     },
     "run_id": {
@@ -110,15 +110,15 @@
         "string",
         "null"
       ],
-      "pattern": "^[0-9a-f]{40}$",
+      "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$",
       "description": "The remote head sha as it stood immediately before the most recent push. Top-level, written only by push-round.sh, written together with `push_stack` right before `git push` runs. The pair are durable resume anchors. Intrinsic raw repository commit objects and the current fetched head supply the recomputed `push_base..<current head>` range, which is compared against `push_stack` independently of replacement refs or legacy grafts."
     },
     "push_stack": {
       "type": "array",
-      "description": "The exact pushable stack (sorted, deduped, full-40-char shas) that the most recent push validated and sent -- superseded reworked shas and override-marker shas included. Written by push-round.sh together with `push_base`; see that field's description.",
+      "description": "The exact pushable stack (sorted, deduped, full-length shas) that the most recent push validated and sent -- superseded reworked shas and override-marker shas included. Written by push-round.sh together with `push_base`; see that field's description.",
       "items": {
         "type": "string",
-        "pattern": "^[0-9a-f]{40}$"
+        "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$"
       }
     },
     "ledger": {
@@ -428,7 +428,7 @@
           "minItems": 1,
           "items": {
             "type": "string",
-            "pattern": "^[0-9a-f]{4,40}$"
+            "pattern": "^[0-9a-f]{4,64}$"
           },
           "description": "Orchestrator-owned (written through record-commits.sh, never by hand): a non-empty array of every commit sha addressing this comment, ordered ancestor-before-descendant by the writer so a later backfill cannot displace the current attempt from the LAST element read by Step 4's proceed derivation and Step 5's pushable stack. A REFUTED commit's rework adds a fresh sha rather than amending it away, so both shas stay recorded. Absent on a verdict that never gets one (`push-back`/`defer`/`followup`/`external-fix`)."
         },
@@ -466,7 +466,7 @@
           "uniqueItems": true,
           "items": {
             "type": "string",
-            "pattern": "^[0-9a-f]{4,40}$"
+            "pattern": "^[0-9a-f]{4,64}$"
           },
           "description": "The exact shas the user explicitly accepted despite a second REFUTED challenger verdict, via Step 4's 'accept the risk' option on a double-REFUTED pause. Written by record-decision.sh's `risk` kind from SKILL.md's Step 4 Accept-the-risk branch; Step 5's override-marker rule reads it to build the clerk's marker, and loop-summarizer.md reports it as an override. Distinct from `user_decision`, which is reserved for a genuine resolved `defer` -- do not write a risk override into `user_decision`, and do not read `user_decision` as evidence of a risk override. `null`/absent on every row that never hit this path. `verdict` on such a row keeps its original `accept`/`refine` value; it is never overwritten to or read as `defer`."
         }
@@ -485,8 +485,8 @@
             "string",
             "null"
           ],
-          "pattern": "^[0-9a-f]{4,40}$",
-          "description": "The sha this challenger pass verdict applies to. `record-challenger.sh` -- the only writer of this container -- normalizes every sha to full 40-char form via `lib.sh`'s strict commit-object resolver before writing, so a freshly recorded entry is always full-length. The 4-40 `pattern` above is the tolerance floor for a hand-written or pre-normalization value, NOT a licence to write a new abbreviated one; do not tighten it to 40 without a migration for older entries. (The abbreviated-sha incident on PR #68 / issue #101 was in `ledger[].commits`, which is why THAT field's 4-40 pattern is correct; it does not establish short values here.) `null` only on a migrated legacy scalar `challenger` value ('unknown commit'), never on a freshly recorded entry."
+          "pattern": "^[0-9a-f]{4,64}$",
+          "description": "The sha this challenger pass verdict applies to. `record-challenger.sh` -- the only writer of this container -- normalizes every sha to full-length form via `lib.sh`'s strict commit-object resolver before writing, so a freshly recorded entry is always full-length. The 4-64 `pattern` above is the tolerance floor for a hand-written or pre-normalization value, NOT a licence to write a new abbreviated one; do not tighten it to 40 without a migration for older entries. (The abbreviated-sha incident on PR #68 / issue #101 was in `ledger[].commits`, which is why THAT field's 4-64 pattern is correct; it does not establish short values here.) `null` only on a migrated legacy scalar `challenger` value ('unknown commit'), never on a freshly recorded entry."
         },
         "verdict": {
           "type": "string",
@@ -523,8 +523,8 @@
       "properties": {
         "sha": {
           "type": "string",
-          "pattern": "^[0-9a-f]{40}$",
-          "description": "Full 40-char commit sha, normalized by record-extra-commit.sh -- never written abbreviated or by hand."
+          "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$",
+          "description": "Full-length (40- or 64-char) commit sha, normalized by record-extra-commit.sh -- never written abbreviated or by hand."
         },
         "round": {
           "type": "integer",
@@ -548,7 +548,7 @@
             "string",
             "null"
           ],
-          "pattern": "^[0-9a-f]{40}$",
+          "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$",
           "description": "The sha of the earlier extra_commits entry this entry reworks; `null` when it is not a rework of one. Cross-entry semantics, enforced by validate-state.sh and independently by pushable-stack.sh because JSON Schema cannot express them: the link must match exactly one distinct target under either-side prefix comparison, the target must have the same round, and it must appear earlier in the array. Earlier-target ordering makes every sanctioned graph acyclic while allowing multiple later entries to supersede one target (valid forks). Gives a flat array the lineage a ledger row gets from its own commits array. Issue #92; for who writes and reads it, see references/writer-registry.md."
         }
       }

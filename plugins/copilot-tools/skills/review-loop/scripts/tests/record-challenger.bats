@@ -757,7 +757,7 @@ EOF
   run bash -c "'${SCRIPT}' '${repo_dir}' '${state_file}' < '${payload}'"
   [ "${status}" -eq 2 ]
   [[ "${output}" == CHALLENGER_ERROR=* ]]
-  [[ "${output}" == *"4-40 hex characters"* ]]
+  [[ "${output}" == *"4-64 hex characters"* ]]
   cmp "${before}" "${state_file}"
 
   # JSON form, not `jq -r` through a command substitution -- that strips the trailing newline and

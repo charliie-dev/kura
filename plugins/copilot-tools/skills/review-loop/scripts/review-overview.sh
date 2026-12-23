@@ -46,7 +46,7 @@ case "${5-}" in
 esac
 [ "$#" -le 5 ] || { echo "REVIEW_OVERVIEW_ERROR=too many arguments; ${usage}"; exit 2; }
 
-[[ "${head}" =~ ^[0-9a-f]{40}$ ]] || {
+[[ "${head}" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || {
   echo "REVIEW_OVERVIEW_ERROR=head must be a 40-hex sha, got '${head}'"
   exit 2
 }

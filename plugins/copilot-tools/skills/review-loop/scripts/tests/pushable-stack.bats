@@ -273,8 +273,8 @@ assert_identity_error() { # <source> <sha> <diagnostic>
   git branch deadbeef "${C2}"
   for source in ledger extra excluded override; do
     assert_identity_error "${source}" deadbeef "no object"
-    for bad in HEAD 'HEAD~1' 'abc' 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadb'; do
-      assert_identity_error "${source}" "${bad}" "4-40 hex"
+    for bad in HEAD 'HEAD~1' 'abc' 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadb'; do
+      assert_identity_error "${source}" "${bad}" "4-64 hex"
     done
   done
 }

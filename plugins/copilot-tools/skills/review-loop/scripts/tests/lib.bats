@@ -45,9 +45,24 @@ setup_object_repo() {
   [ -z "${output}" ]
 }
 
+@test "resolve_commit_object resolves full and abbreviated IDs in a SHA-256 repository" {
+  object_repo="${BATS_TEST_TMPDIR}/objects-sha256"
+  git init -q --object-format=sha256 "${object_repo}"
+  git -C "${object_repo}" -c user.name=Test -c user.email=test@example.com commit --allow-empty -qm base
+  commit=$(git -C "${object_repo}" rev-parse HEAD)
+  [ "${#commit}" -eq 64 ]
+  for candidate in "${commit}" "${commit:0:40}" "${commit:0:8}"; do
+    resolve_commit_object "${object_repo}" "${candidate}"
+    [ "${RESOLVED_SHA}" = "${commit}" ]
+    [ -z "${OBJECT_ERROR}" ]
+  done
+}
+
 @test "resolve_commit_object returns without exiting and clears prior results on invalid input" {
   setup_object_repo
-  for value in '' abc HEAD 'HEAD~1' " ${commit}" "${commit} " "${commit}"$'\n' "${commit}"$'\t' "${commit}a"; do
+  # 65 hex characters: one past the longest (SHA-256) object ID.
+  overlong="${commit}$(printf 'a%.0s' {1..25})"
+  for value in '' abc HEAD 'HEAD~1' " ${commit}" "${commit} " "${commit}"$'\n' "${commit}"$'\t' "${overlong}"; do
     resolve_commit_object "${object_repo}" "${commit}"
     if resolve_commit_object "${object_repo}" "${value}"; then
       echo "accepted invalid object ID: ${value}"
@@ -56,7 +71,7 @@ setup_object_repo() {
     [ -z "${RESOLVED_SHA}" ]
     [ -z "${OBJECT_MATCHES}" ]
     [ "${OBJECT_MATCH_COUNT}" -eq 0 ]
-    [[ "${OBJECT_ERROR}" == *"4-40 hex"* ]]
+    [[ "${OBJECT_ERROR}" == *"4-64 hex"* ]]
   done
   run resolve_commit_object "${object_repo}" HEAD
   [ "${status}" -eq 1 ]

@@ -490,7 +490,7 @@ esac
 # reported as head_moved_during_gate (equality with the already-validated 40-hex first read being
 # impossible) -- fail-closed, but under a label that names the wrong cause.
 [ "${#live_head_now}" -eq 40 ] \
-  || fail live-head "convergence re-read returned a ${#live_head_now}-char value, not a 40-char sha: '${live_head_now}'"
+  || fail live-head "convergence re-read returned a ${#live_head_now}-char value, not a 40- or 64-char sha: '${live_head_now}'"
 if [ "${live_head_now}" != "${live_head}" ]; then
   echo "NOT_CONVERGED reason=head_moved_during_gate live_head=${live_head} live_head_now=${live_head_now} reviewed_head=${reviewed_head}"
   exit 1

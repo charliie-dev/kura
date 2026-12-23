@@ -114,7 +114,7 @@ fi
 baseline=$(jq -r '.baseline' "${state_file}")
 head_sha=$(jq -r '.head_sha' "${state_file}")
 run_id=$(jq -r '.run_id // "null"' "${state_file}")
-[[ "${head_sha}" =~ ^[0-9a-f]{40}$ ]] \
+[[ "${head_sha}" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] \
   || { echo "POLL_ERROR=input state has no 40-hex head_sha (got '${head_sha}')"; exit 2; }
 
 # finish <exit> <conclusion> <result>: record, then print the header and the one result line.

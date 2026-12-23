@@ -63,7 +63,7 @@
 #   * Every ledger row: required comment_id/round/source/verdict, `source`/`verdict` enums, the
 #     followup exactly-one-of(issue_draft, issue_reuse_url) rule, commits/challenger sha shape,
 #     challenger verdict in {CONFIRMED, REFUTED} (SKIPPED refused, same reasoning as `phase`).
-#   * Every extra_commits entry: required sha/round/reason, sha is a full 40-char hex sha, round is
+#   * Every extra_commits entry: required sha/round/reason, sha is a full-length (40- or 64-char) hex sha, round is
 #     a positive integer.
 #   * Cross-field invariants no single field's type can express:
 #       - ledger/extra_commits sha disjointness, checked as one set-intersection test that catches
@@ -182,8 +182,8 @@ read -r -d '' JQ_PROGRAM <<'JQ' || true
 # below sanitizes, one level earlier and with worse consequences. record-challenger.sh:135 already
 # uses `\z` for exactly this reason, because a newline-bearing sha causes a spurious PUSH_FAILED
 # with `$`. Do not "simplify" these back to `$`.
-def is_sha40: (type == "string") and test("^[0-9a-f]{40}\\z");
-def is_sha_short: (type == "string") and test("^[0-9a-f]{4,40}\\z");
+def is_sha40: (type == "string") and test("^[0-9a-f]{40}([0-9a-f]{24})?\\z");
+def is_sha_short: (type == "string") and test("^[0-9a-f]{4,64}\\z");
 def is_nonempty_string: (type == "string") and (length > 0);
 def is_pos_int: (type == "number") and (. == floor) and (. > 0);
 def is_nonneg_int: (type == "number") and (. == floor) and (. >= 0);
@@ -252,8 +252,8 @@ def is_object: (type == "object");
 # text cannot answer a type question. So the invariant is structural: `join(` occurs exactly once,
 # here, and every call site goes through this name.
 def joined_values: (map(tostring) | join(", "));
-# challengerEntry.commit: null is legal only on a migrated legacy scalar; otherwise 4-40 hex.
-def is_commit_ref: (. == null) or ((type == "string") and test("^[0-9a-f]{4,40}\\z"));
+# challengerEntry.commit: null is legal only on a migrated legacy scalar; otherwise 4-64 hex.
+def is_commit_ref: (. == null) or ((type == "string") and test("^[0-9a-f]{4,64}\\z"));
 def is_array_or_null: (. == null) or (type == "array");
 # Prefix-aware identity used only for cross-entry graph checks. No Git lookup is available here;
 # either side may be a historical abbreviation, so exact-one textual prefix matching is the
@@ -319,13 +319,13 @@ def CHALLENGER_KEYS: ["commit","failure_scenario","notes","verdict"];
     # schema types them non-nullable, so an explicit null there is a violation, and skipping it was
     # how `loop_start_head: null` read as STATE_VALID.
     (if ($s | has("head_sha")) and ($s.head_sha != null) and (($s.head_sha | is_sha40) | not)
-      then "top-level `head_sha`, when present and non-null, must be a 40-char hex sha" else empty end),
+      then "top-level `head_sha`, when present and non-null, must be a full-length (40- or 64-char) hex sha" else empty end),
     (if ($s | has("loop_start_head")) and (($s.loop_start_head | is_sha40) | not)
-      then "top-level `loop_start_head`, when present, must be a 40-char hex sha" else empty end),
+      then "top-level `loop_start_head`, when present, must be a full-length (40- or 64-char) hex sha" else empty end),
     (if ($s | has("session_head")) and (($s.session_head | is_sha40) | not)
-      then "top-level `session_head`, when present, must be a 40-char hex sha" else empty end),
+      then "top-level `session_head`, when present, must be a full-length (40- or 64-char) hex sha" else empty end),
     (if ($s | has("push_base")) and ($s.push_base != null) and (($s.push_base | is_sha40) | not)
-      then "top-level `push_base`, when present and non-null, must be a 40-char hex sha" else empty end),
+      then "top-level `push_base`, when present and non-null, must be a full-length (40- or 64-char) hex sha" else empty end),
     # The four that had no type check at all, so `updated_at: 7` read as STATE_VALID while the
     # header claimed timestamps get at least an is-this-a-string check. `run_id` tolerates an
     # integer as well as a string because record-monitor-conclusion.sh writes it as an integer --
@@ -364,7 +364,7 @@ def CHALLENGER_KEYS: ["commit","failure_scenario","notes","verdict"];
     ( $pushstack
       | to_entries[]
       | select((.value | is_sha40) | not)
-      | "push_stack[" + (.key | tostring) + "] must be a 40-char hex sha, got: " + (.value | tostring) ),
+      | "push_stack[" + (.key | tostring) + "] must be a full-length (40- or 64-char) hex sha, got: " + (.value | tostring) ),
 
     # -- processed_reviews entries ------------------------------------------------------------
     ( $proc
@@ -464,7 +464,7 @@ def CHALLENGER_KEYS: ["commit","failure_scenario","notes","verdict"];
         ( if ($row.risk_override? // null) == null then empty
           elif (($row.risk_override | type) != "array") then "ledger[" + ($i|tostring) + "].risk_override, when present, must be an array (got " + ($row.risk_override | type) + ")"
           elif (($row.risk_override | length) == 0) then "ledger[" + ($i|tostring) + "].risk_override is an empty array -- use null/absent for no override"
-          elif (($row.risk_override | map(select(is_sha_short | not)) | length) > 0) then "ledger[" + ($i|tostring) + "].risk_override must contain only 4-40 hex shas"
+          elif (($row.risk_override | map(select(is_sha_short | not)) | length) > 0) then "ledger[" + ($i|tostring) + "].risk_override must contain only 4-64 hex shas"
           elif (($row.risk_override | unique | length) != ($row.risk_override | length)) then "ledger[" + ($i|tostring) + "].risk_override contains duplicate shas"
           else empty end ),
         ( if ($row | has("commits") | not) then empty
@@ -474,7 +474,7 @@ def CHALLENGER_KEYS: ["commit","failure_scenario","notes","verdict"];
         ( ($row.commits? | as_array)
           | to_entries[]
           | select((.value | is_sha_short) | not)
-          | "ledger[" + ($i|tostring) + "].commits[" + (.key|tostring) + "] is not 4-40 hex characters: " + (.value | tostring) ),
+          | "ledger[" + ($i|tostring) + "].commits[" + (.key|tostring) + "] is not 4-64 hex characters: " + (.value | tostring) ),
         ( if ($row | has("challenger") | not) or ($row.challenger | is_array_when_present) then empty
           else "ledger[" + ($i|tostring) + "].challenger, when present, must be an array (got " + ($row.challenger | type) + ")" end ),
         ( ($row.challenger? | as_array)
@@ -491,7 +491,7 @@ def CHALLENGER_KEYS: ["commit","failure_scenario","notes","verdict"];
             ( if ($c | has("commit")) then empty
               else "ledger[" + ($i|tostring) + "].challenger[" + ($j|tostring) + "] is missing commit" end ),
             ( if ($c | has("commit") | not) or ($c.commit | is_commit_ref) then empty
-              else "ledger[" + ($i|tostring) + "].challenger[" + ($j|tostring) + "].commit must be null or 4-40 hex, got: " + ($c.commit | tostring) end ),
+              else "ledger[" + ($i|tostring) + "].challenger[" + ($j|tostring) + "].commit must be null or 4-64 hex, got: " + ($c.commit | tostring) end ),
             ( ($c | keys) - CHALLENGER_KEYS
               | if length > 0 then "ledger[" + ($i|tostring) + "].challenger[" + ($j|tostring) + "] carries unknown field(s): " + joined_values else empty end ) ) ) ) ),
     # Compared as strings: the schema types comment_id as integer-OR-string on purpose, and every
@@ -507,14 +507,14 @@ def CHALLENGER_KEYS: ["commit","failure_scenario","notes","verdict"];
       | .key as $i | .value as $e
       | ( if ($e | is_object) then empty else "extra_commits[" + ($i|tostring) + "] must be an object (got " + ($e|type) + ")" end ),
         ( select($e | is_object)
-        | ( if ($e.sha? | is_sha40) then empty else "extra_commits[" + ($i|tostring) + "].sha must be a 40-char hex sha, got: " + ($e.sha? | tostring) end ),
+        | ( if ($e.sha? | is_sha40) then empty else "extra_commits[" + ($i|tostring) + "].sha must be a full-length (40- or 64-char) hex sha, got: " + ($e.sha? | tostring) end ),
         ( if ($e.round? | is_pos_int) then empty else "extra_commits[" + ($i|tostring) + "].round must be a positive integer" end ),
         ( if ($e.round? | is_pos_int) and ($e.round > ($s.round // 0))
           then "extra_commits[" + ($i|tostring) + "].round (" + ($e.round|tostring) + ") is greater than the state file's current round (" + (($s.round // 0)|tostring) + ")"
           else empty end ),
         ( if ($e.reason? | is_nonempty_string) then empty else "extra_commits[" + ($i|tostring) + "].reason must be a non-empty string" end ),
-        ( if ($e | has("supersedes") | not) or ($e.supersedes == null) or (($e.supersedes | type) == "string" and ($e.supersedes | test("^[0-9a-f]{40}\\z"))) then empty
-          else "extra_commits[" + ($i|tostring) + "].supersedes must be null or a 40-char hex sha, got: " + ($e.supersedes | tostring) end ),
+        ( if ($e | has("supersedes") | not) or ($e.supersedes == null) or (($e.supersedes | type) == "string" and ($e.supersedes | test("^[0-9a-f]{40}([0-9a-f]{24})?\\z"))) then empty
+          else "extra_commits[" + ($i|tostring) + "].supersedes must be null or a full-length (40- or 64-char) hex sha, got: " + ($e.supersedes | tostring) end ),
         ( ($e | keys) - EXTRA_COMMIT_KEYS
           | if length > 0 then "extra_commits[" + ($i|tostring) + "] carries unknown field(s): " + joined_values else empty end ),
         ( if ($e | has("challenger") | not) or ($e.challenger | is_array_when_present) then empty
@@ -533,7 +533,7 @@ def CHALLENGER_KEYS: ["commit","failure_scenario","notes","verdict"];
             ( if ($c | has("commit")) then empty
               else "extra_commits[" + ($i|tostring) + "].challenger[" + ($j|tostring) + "] is missing commit" end ),
             ( if ($c | has("commit") | not) or ($c.commit | is_commit_ref) then empty
-              else "extra_commits[" + ($i|tostring) + "].challenger[" + ($j|tostring) + "].commit must be null or 4-40 hex, got: " + ($c.commit | tostring) end ),
+              else "extra_commits[" + ($i|tostring) + "].challenger[" + ($j|tostring) + "].commit must be null or 4-64 hex, got: " + ($c.commit | tostring) end ),
             ( ($c | keys) - CHALLENGER_KEYS
               | if length > 0 then "extra_commits[" + ($i|tostring) + "].challenger[" + ($j|tostring) + "] carries unknown field(s): " + joined_values else empty end ) ) ) ) ),
     ( $extra | map(select(is_object)) | map(select(.sha != null) | .sha) | group_by(.) | map(select(length > 1)) | map(.[0])
@@ -583,7 +583,7 @@ def CHALLENGER_KEYS: ["commit","failure_scenario","notes","verdict"];
     ( ( [ $ledger[] | select(is_object) | ((.commits // []) | as_array | .[]) ] ) as $ledger_shas
       | ( [ $extra[] | select(is_object) | .sha ] ) as $extra_shas
       | ( $ledger_shas - ($ledger_shas - $extra_shas) ) as $exact
-      # A ledger sha may legally be an ABBREVIATION (schema: 4-40) while the extra_commits side is
+      # A ledger sha may legally be an ABBREVIATION (schema: 4-64) while the extra_commits side is
       # always full 40 (schema, and record-extra-commit.sh resolves before writing). So exact string
       # equality misses `abcd` vs `abcdef...` naming one commit. Matched by prefix, textually: this
       # script resolves nothing against a checkout (it takes no <repo-path> by design), so an
@@ -672,7 +672,7 @@ if [ -n "${repo_path}" ]; then
       .ledger | to_entries[]
       | select((.value | type) == "object")
       | select((.value.commits | type) == "array" and (.value.commits | length) > 1)
-      | select(all(.value.commits[]; type == "string" and test("^[0-9a-f]{4,40}\\z")))
+      | select(all(.value.commits[]; type == "string" and test("^[0-9a-f]{4,64}\\z")))
     else empty end
   ' "${state_file}" 2>/dev/null)
 fi
