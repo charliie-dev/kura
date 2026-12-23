@@ -437,3 +437,133 @@ SH
   [ "${lines[0]}" = "ROUND_CLOSED unresolved=0 foreign=0 foreign_human=0 ci=green head=${fix}" ]
   [ "$(jq -r '.phase' "${state}")" = round-closed ]
 }
+
+# Head settle wake-up (close-round.sh header: HEAD SETTLE WAKE-UP). event-gh sends `gh event listen`
+# to the listener stub and logs each settle-style head read (`--jq .head.sha`) as `read`.
+event_fixture() {
+  push_fixture
+  stub_event_waits
+  cat >"${STUB_BIN}/event-gh" <<'SH'
+#!/usr/bin/env bash
+[ "$1" != event ] || exec "$(dirname "$0")/listener" "$@"
+case " $* " in *" --jq .head.sha "*) echo read >>"${EVENT_SEQ}" ;; esac
+exec "$(dirname "$0")/gh" "$@"
+SH
+  chmod +x "${STUB_BIN}/event-gh"
+  export GH_BIN="${STUB_BIN}/event-gh" HEAD_SETTLE_INTERVAL=30 FLOW_LAG=2
+}
+
+@test "head settle: the listener attaches before the head read, and an event ends the slot early" {
+  event_fixture
+  export EVENT_MODES=event EVENT_READY_DELAY=0.3 EVENT_DELAY=0.3
+  run --separate-stderr bash "${scripts}/close-round.sh" "${repo}" o r 7 "${state}" full-close push-required
+  [ "${status}" -eq 0 ] || { echo "${output}${stderr}"; false; }
+  [ "${lines[0]}" = "ROUND_CLOSED unresolved=0 foreign=0 foreign_human=0 ci=green head=${fix}" ]
+  # No slot was waited out: the event re-read the head inside the first slot.
+  [[ "$(event_seq)" =~ ^read\ listen\ ready\ read\ listen\ ready\ read(\ read)*$ ]] || { event_seq; false; }
+  [ "$(head -n 1 "${EVENT_LOG}")" = "event listen --resource https://github.com/o/r/pull/7 --event com.github.pull_request.head.changed.v1 --timeout 30s" ] \
+    || { cat "${EVENT_LOG}"; false; }
+  [[ "${stderr}" != *close-round:* ]]
+}
+
+@test "head settle: at most two event re-reads per slot, then the slot is waited out" {
+  event_fixture
+  export EVENT_MODES=event FLOW_LAG=1000 HEAD_SETTLE_POLLS=2
+  run --separate-stderr bash "${scripts}/close-round.sh" "${repo}" o r 7 "${state}" full-close push-required
+  slot='listen ready read listen ready read read sleep '
+  [[ "$(event_seq)" =~ ^read\ ${slot}(30|29)\ ${slot}(30|29)\ read ]] || { event_seq; false; }
+  [ "$(wc -l <"${EVENT_LOG}")" -eq 4 ]
+}
+
+@test "head settle: a slot with no event ends on the clock and the next slot listens again" {
+  event_fixture
+  # Two-second slots: a one-second slot can end on the tick that starts the next, leaving it no
+  # time to attach (which the close then correctly skips).
+  export EVENT_MODES=quiet HEAD_SETTLE_INTERVAL=2
+  run --separate-stderr bash "${scripts}/close-round.sh" "${repo}" o r 7 "${state}" full-close push-required
+  [ "${status}" -eq 0 ] || { echo "${output}${stderr}"; false; }
+  [ "${lines[0]}" = "ROUND_CLOSED unresolved=0 foreign=0 foreign_human=0 ci=green head=${fix}" ]
+  [[ "$(event_seq)" =~ ^read\ listen\ ready\ read\ (sleep\ [12]\ )?listen\ ready\ read(\ read)*$ ]] || { event_seq; false; }
+  [[ "${stderr}" != *close-round:* ]]
+}
+
+@test "head settle: a failing listener says so once on stderr, the slot is waited out, and it is not tried again" {
+  for mode in fail fail-after; do
+    rm -rf "${BATS_TEST_TMPDIR:?}"/remote.git "${repo}" "${BATS_TEST_TMPDIR}"/lag "${BATS_TEST_TMPDIR}"/events
+    git init -q "${repo}"
+    git -C "${repo}" -c user.name=Test -c user.email=test@example.com commit --allow-empty -qm base
+    head=$(git -C "${repo}" rev-parse HEAD)
+    export FLOW_HEAD="${head}"
+    jq -n '{schema:4,owner:"o",repo:"r",pr:7,baseline:0,round:1,phase:"fixed",
+      processed_reviews:[{round:1,review_ids:[50]}],
+      ledger:[{comment_id:1,review_id:50,round:1,source:"copilot",verdict:"push-back",reply_draft:"handled"}]}' \
+      >"${state}"
+    : >"${FLOW_RESOLVED}"
+    event_fixture
+    export EVENT_MODES="${mode}" HEAD_SETTLE_INTERVAL=5
+    run --separate-stderr bash "${scripts}/close-round.sh" "${repo}" o r 7 "${state}" full-close push-required
+    [ "${status}" -eq 0 ] || { echo "${mode}: ${output}${stderr}"; false; }
+    case "${mode}" in
+      fail) want='close-round: event listener exited 1 before it attached; early wake-up off for this run'
+            prefix='read listen read' ;;
+      fail-after) want='close-round: event listener exited 1; early wake-up off for this run'
+                  prefix='read listen ready read' ;;
+    esac
+    [ "$(printf '%s\n' "${stderr}" | grep -c '^close-round:')" -eq 1 ] || { echo "${mode}: ${stderr}"; false; }
+    printf '%s\n' "${stderr}" | grep -qxF "${want}" || { echo "${mode}: ${stderr}"; false; }
+    [[ "$(event_seq)" =~ ^${prefix}\ sleep\ [1-5]\ read(\ read)*$ ]] || { echo "${mode}"; event_seq; false; }
+    [ "$(wc -l <"${EVENT_LOG}")" -eq 1 ]
+  done
+}
+
+@test "head settle: no listener when CI_GATE_EVENT_MODE=off or the interval is 0; other modes are refused" {
+  event_fixture
+  export HEAD_SETTLE_INTERVAL=5 CI_GATE_EVENT_MODE=off
+  run --separate-stderr bash "${scripts}/close-round.sh" "${repo}" o r 7 "${state}" full-close push-required
+  [ "${status}" -eq 0 ] || { echo "${output}${stderr}"; false; }
+  [[ "$(event_seq)" =~ ^read\ sleep\ 5\ read\ sleep\ 5\ read(\ read)*$ ]] || { event_seq; false; }
+  [ ! -e "${EVENT_LOG}" ]
+
+  for mode in on OFF; do
+    CI_GATE_EVENT_MODE="${mode}" run --separate-stderr bash "${scripts}/close-round.sh" "${repo}" o r 7 \
+      "${state}" full-close no-push
+    [ "${status}" -eq 2 ] || { echo "${output}${stderr}"; false; }
+    [ "${output}" = "CLOSE_ROUND_ERROR code=settle detail=CI_GATE_EVENT_MODE: auto or off" ]
+  done
+}
+
+@test "head settle: an interval of 0 never listens" {
+  event_fixture
+  export HEAD_SETTLE_INTERVAL=0
+  run --separate-stderr bash "${scripts}/close-round.sh" "${repo}" o r 7 "${state}" full-close push-required
+  [ "${status}" -eq 0 ] || { echo "${output}${stderr}"; false; }
+  [ ! -e "${EVENT_LOG}" ]
+  [[ "$(event_seq)" =~ ^read(\ read)*$ ]] || { event_seq; false; }
+}
+
+@test "head settle: a head already there is read once, with no listener" {
+  event_fixture
+  export FLOW_LAG=0
+  run --separate-stderr bash "${scripts}/close-round.sh" "${repo}" o r 7 "${state}" full-close push-required
+  [ "${status}" -eq 0 ] || { echo "${output}${stderr}"; false; }
+  [ ! -e "${EVENT_LOG}" ]
+  [[ "$(event_seq)" =~ ^read(\ read)*$ ]] || { event_seq; false; }
+}
+
+@test "head settle: gh's new-subscription attach message counts as attached" {
+  event_fixture
+  export EVENT_READY_TEXT='Listening for events on a new subscription.' EVENT_DELAY=0.3
+  run --separate-stderr bash "${scripts}/close-round.sh" "${repo}" o r 7 "${state}" full-close push-required
+  [ "${status}" -eq 0 ] || { echo "${output}${stderr}"; false; }
+  [[ "$(event_seq)" =~ ^read\ listen\ ready\ read\ listen\ ready\ read(\ read)*$ ]] || { event_seq; false; }
+  [[ "${stderr}" != *close-round:* ]]
+}
+
+@test "head settle: a listener that attaches too late loses that slot only and is tried again" {
+  event_fixture
+  export HEAD_SETTLE_INTERVAL=1 FLOW_LAG=3 EVENT_READY_DELAY=3
+  run --separate-stderr bash "${scripts}/close-round.sh" "${repo}" o r 7 "${state}" full-close push-required
+  [ "${status}" -eq 0 ] || { echo "${output}${stderr}"; false; }
+  [[ "${stderr}" != *close-round:* ]] || { echo "${stderr}"; false; }
+  [ "$(wc -l <"${EVENT_LOG}")" -ge 2 ] || { event_seq; false; }
+}

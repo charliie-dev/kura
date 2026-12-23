@@ -406,3 +406,96 @@ capture_split() {
   rm -f -- "${_cs_err_file}"
   return "${_cs_rc}"
 }
+
+# PR event waits: a wait between API reads that a GitHub event on the PR may end early. Shared by
+# close-round.sh and watch-review.sh; ci-gate.sh keeps its own single-call listener (its header:
+# EARLY WAKE-UP). Each caller's header states when it listens and for which events.
+#
+# pr_event_start <gh> <pr-url> <timeout-seconds> <ready-deadline> <event>[,<event>...]
+#   Starts `<gh> event listen` for the PR in the background: stdout to /dev/null (callers' stdout is
+#   a parsed contract, and the payload is never read), stderr to a temp file, fds 3 and up closed.
+#   Then waits until that stderr shows "Listening for events", which gh prints once the stream is
+#   attached (gh 2.107.0 prints "Listening for events." or, after recreating an expired
+#   subscription, "Listening for events on a new subscription."). Events from before it are not
+#   replayed, so a caller reads state only AFTER a 0 here. Returns 0 attached (PR_EVENT_PID set);
+#   1 unusable -- the listener exited with an error before attaching -- with PR_EVENT_ERROR set;
+#   3 out of time -- SECONDS reached <ready-deadline>, or the listener's own --timeout (exit 8) came
+#   first -- which says nothing about the listener, so callers keep it on. The listener is stopped
+#   on every non-zero return.
+# pr_event_wait <deadline>
+#   Waits until the listener exits or SECONDS reaches <deadline>, and stops it either way. Returns
+#   0 an event arrived; 1 the deadline or the listener's own --timeout came first; 2 the listener
+#   failed (PR_EVENT_ERROR set).
+# pr_event_stop
+#   Stops and reaps a running listener (TERM, then KILL after 2 seconds); does nothing when none
+#   runs. Callers also run it on EXIT.
+#
+# The waits poll in fractions of a second, so a trapped HUP/INT/TERM runs within that much. Like
+# the rest of this file, nothing here prints: PR_EVENT_ERROR is the caller's one stderr line.
+PR_EVENT_PID=""
+PR_EVENT_LOG=""
+PR_EVENT_ERROR=""
+pr_event_start() {
+  local gh="$1" url="$2" timeout="$3" ready_by="$4" events="$5" rc
+  pr_event_stop
+  PR_EVENT_ERROR=""
+  PR_EVENT_LOG=$(mktemp "${TMPDIR:-/tmp}/pr-event.XXXXXX") \
+    || { PR_EVENT_LOG=""; PR_EVENT_ERROR="event listener log could not be created"; return 1; }
+  "${gh}" event listen --resource "${url}" --event "${events}" --timeout "${timeout}s" \
+    </dev/null >/dev/null 2>"${PR_EVENT_LOG}" 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- &
+  PR_EVENT_PID=$!
+  while ! grep -qF 'Listening for events' "${PR_EVENT_LOG}" 2>/dev/null; do
+    if ! kill -0 "${PR_EVENT_PID}" 2>/dev/null; then
+      wait "${PR_EVENT_PID}" 2>/dev/null; rc=$?
+      PR_EVENT_PID=""
+      pr_event_stop
+      [ "${rc}" -ne 8 ] || return 3
+      PR_EVENT_ERROR="event listener exited ${rc} before it attached"
+      return 1
+    fi
+    if [ "${SECONDS}" -ge "${ready_by}" ]; then
+      pr_event_stop
+      return 3
+    fi
+    sleep 0.1
+  done
+  return 0
+}
+pr_event_wait() {
+  local deadline="$1" rc
+  [ -n "${PR_EVENT_PID}" ] || return 1
+  while kill -0 "${PR_EVENT_PID}" 2>/dev/null; do
+    if [ "${SECONDS}" -ge "${deadline}" ]; then
+      pr_event_stop
+      return 1
+    fi
+    sleep 0.2
+  done
+  wait "${PR_EVENT_PID}" 2>/dev/null; rc=$?
+  PR_EVENT_PID=""
+  pr_event_stop
+  case "${rc}" in
+    0) return 0 ;;
+    8) return 1 ;;
+  esac
+  PR_EVENT_ERROR="event listener exited ${rc}"
+  return 2
+}
+pr_event_stop() {
+  if [ -n "${PR_EVENT_PID}" ]; then
+    kill -TERM "${PR_EVENT_PID}" 2>/dev/null
+    local tries=0
+    while kill -0 "${PR_EVENT_PID}" 2>/dev/null && [ "${tries}" -lt 20 ]; do
+      sleep 0.1
+      tries=$((tries + 1))
+    done
+    kill -KILL "${PR_EVENT_PID}" 2>/dev/null
+    wait "${PR_EVENT_PID}" 2>/dev/null
+    PR_EVENT_PID=""
+  fi
+  if [ -n "${PR_EVENT_LOG}" ]; then
+    rm -f -- "${PR_EVENT_LOG}"
+    PR_EVENT_LOG=""
+  fi
+  return 0
+}

@@ -20,9 +20,28 @@
 #   ACTIVE_WINDOW=900  an active run still without a review at this point is WATCH_TIMEOUT
 #   REVIEW_GRACE=180   a successful completed run gets this long for its review to appear
 #   SETTLE_DELAY=20    wait after the first Copilot review, then poll once more for siblings
-#   WATCH_INTERVAL=15  sleep between passes
+#   WATCH_INTERVAL=15  wait between passes (a slot; see EARLY WAKE-UP)
 #   CALL_TIMEOUT=120   each GitHub-reading child call is stopped, with its process group, after this
-# GH_BIN overrides gh for the PR head read; the sibling scripts are resolved from this directory.
+# GH_BIN overrides gh for the PR head read and the event listener; the sibling scripts are resolved
+# from this directory.
+#
+# EARLY WAKE-UP. The wait between passes can end early on a PR event (review submitted, check suite
+# completed, head changed, or PR state changed) when CI_GATE_EVENT_MODE is "auto" (the default;
+# "off" disables it, anything else is a POLL_ERROR before any read; the same knob drives ci-gate.sh
+# and close-round.sh) and WATCH_INTERVAL and CALL_TIMEOUT are whole numbers above 0. Each pass then
+# starts `gh event listen` first and reads only once the listener reports it is attached, so an
+# event between the reads and the wait is not missed. After the pass the wait is a slot of
+# WATCH_INTERVAL seconds; an event starts a new pass inside the same slot, at most twice per slot,
+# and every pass that attached or was started by an event first re-checks both heads, so a moved
+# head fails as it does at the start. The slot's remainder is then waited out as before. The windows and SETTLE_DELAY are unchanged: they are
+# measured on the clock, and an earlier pass only observes sooner. The event only ends a wait: its
+# payload is discarded and every pass re-reads from the API. A listener that exits with an error
+# writes one `watch-review:` line to the stderr log, the slot is waited out, and the listener stays
+# off for the rest of the run. That log is never the output and the next call clears it, so the line
+# is not kept: the fallback is the plain wait, which needs no report. One that does not attach
+# within WATCH_INTERVAL only runs that pass without it. `gh event listen` creates or reuses one
+# subscription per PR and event set on the caller's account, so this, ci-gate.sh and close-round.sh
+# can hold one each (ci-gate.sh header: EARLY WAKE-UP).
 #
 # Output: first line `baseline=<id> head_sha=<sha> run_id=<id-or-null>`, then exactly one of
 #   NEW_REVIEWS=<json array of {id, user, state, commit_id, submitted_at, comments}>   exit 0
@@ -45,6 +64,8 @@ repo_path="$1" owner="$2" repo="$3" pr="$4" state_file="$5"
 
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd) \
   || { echo "POLL_ERROR=could not resolve this script's own directory"; exit 2; }
+# shellcheck source=lib.sh
+. "${script_dir}/lib.sh" || { echo "POLL_ERROR=could not source lib.sh from ${script_dir}"; exit 2; }
 GH="${GH_BIN:-gh}"
 appear_window="${APPEAR_WINDOW:-120}"
 active_window="${ACTIVE_WINDOW:-900}"
@@ -52,11 +73,22 @@ review_grace="${REVIEW_GRACE:-180}"
 settle_delay="${SETTLE_DELAY:-20}"
 watch_interval="${WATCH_INTERVAL:-15}"
 call_timeout="${CALL_TIMEOUT:-120}"
+event_wait=false
+case "${CI_GATE_EVENT_MODE:-auto}" in
+  auto) [[ "${pr}" =~ ^[1-9][0-9]*$ ]] && github_owner_ok "${owner}" && github_repo_ok "${repo}" \
+          && [[ "${watch_interval}" =~ ^[1-9][0-9]*$ ]] && [[ "${call_timeout}" =~ ^[1-9][0-9]*$ ]] \
+          && event_wait=true ;;
+  off) ;;
+  *) echo "POLL_ERROR=CI_GATE_EVENT_MODE must be auto or off"; exit 2 ;;
+esac
+pr_url="https://github.com/${owner}/${repo}/pull/${pr}"
+pr_events=com.github.pull_request.review.submitted.v1,com.github.pull_request.check_suite.status.changed.v1
+pr_events="${pr_events},com.github.pull_request.head.changed.v1,com.github.pull_request.state.changed.v1"
 err_log=$(mktemp "${TMPDIR:-/tmp}/watch-review.XXXXXX") \
   || { echo "POLL_ERROR=could not create the stderr log"; exit 2; }
 out_file=$(mktemp "${TMPDIR:-/tmp}/watch-review-out.XXXXXX") \
   || { rm -f "${err_log}"; echo "POLL_ERROR=could not create the call output file"; exit 2; }
-trap 'rm -f "${err_log}" "${out_file}"' EXIT
+trap 'pr_event_stop; rm -f "${err_log}" "${out_file}"' EXIT
 # on_signal <number>: stops the GitHub call in flight (bounded kills its process group on TERM),
 # then exits. The trap runs at once because bounded waits with the `wait` builtin, which a trapped
 # signal interrupts; a shell blocked reading a $(...) instead defers HUP/INT/TERM until the call
@@ -187,7 +219,24 @@ has_copilot() {
 }
 
 run_state=none run_conclusion="" run_done_at=0
+slot_end=0 slot_wakes=0 woke=false
 while :; do
+  # Attach before reading (header: EARLY WAKE-UP); the cap only bounds a listener this script
+  # somehow fails to stop, since the slot's own end stops it.
+  listening=false
+  if [ "${event_wait}" = true ] && [ "${slot_wakes}" -lt 2 ]; then
+    pr_event_start "${GH}" "${pr_url}" "$((2 * watch_interval + 3 * call_timeout))" \
+      "$((SECONDS + watch_interval))" "${pr_events}"
+    case $? in
+      0) listening=true ;;
+      1) echo "watch-review: ${PR_EVENT_ERROR}; early wake-up off for this run" >&2
+         event_wait=false ;;
+    esac  # 3: not attached within WATCH_INTERVAL; this pass runs without a listener
+  fi
+  # A pass an event started, or one that just attached, re-checks the heads: a push before the
+  # attach sent no event this listener will see.
+  [ "${woke}" = false ] && [ "${listening}" = false ] || check_heads
+  woke=false
   if [ "${run_id}" = null ]; then
     bounded bash "${script_dir}/check-copilot-run.sh" "${owner}" "${repo}" "${branch}" \
       "${head_sha}"; rc=$?
@@ -217,6 +266,7 @@ while :; do
 
   poll_set
   if has_copilot "${REVIEWS}"; then
+    pr_event_stop
     sleep "${settle_delay}"
     first="${REVIEWS}"
     poll_set
@@ -252,5 +302,19 @@ while :; do
       [ "${SECONDS}" -lt "${appear_window}" ] \
         || fail "automatic review did not appear for current head ${head_sha}; check that the repository ruleset requests Copilot review on push" ;;
   esac
-  sleep "${watch_interval}"
+  if [ "${event_wait}" != true ] && [ "${slot_end}" -eq 0 ]; then
+    sleep "${watch_interval}"
+    continue
+  fi
+  [ "${slot_end}" -gt 0 ] || slot_end=$((SECONDS + watch_interval))
+  if [ "${listening}" = true ]; then
+    pr_event_wait "${slot_end}"
+    case $? in
+      0) slot_wakes=$((slot_wakes + 1)); woke=true; continue ;;  # a new pass inside this slot
+      2) echo "watch-review: ${PR_EVENT_ERROR}; early wake-up off for this run" >&2
+         event_wait=false ;;
+    esac
+  fi
+  [ "$((slot_end - SECONDS))" -le 0 ] || sleep "$((slot_end - SECONDS))"
+  slot_end=0 slot_wakes=0
 done

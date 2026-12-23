@@ -213,3 +213,148 @@ STUB
   for _ in $(seq 50); do kill -0 "${gh_pid}" 2>/dev/null || break; sleep 0.1; done
   refute kill -0 "${gh_pid}"
 }
+
+# Early wake-up (watch-review.sh header: EARLY WAKE-UP). The gh stub sends `gh event listen` to the
+# listener stub, logs each PR head read as `head` and every other read as `read`, and serves a
+# Copilot review only once the listener has been started REVIEW_AFTER_LISTENS times (default never).
+event_fixture() {
+  stub_event_waits
+  export RUN_JSON="{\"workflow_runs\":[{\"id\":42,\"name\":\"Running Copilot Code Review\",\"status\":\"in_progress\",\"conclusion\":null,\"created_at\":\"2026-01-01T00:00:00Z\",\"head_sha\":\"${HEAD_SHA}\"}]}"
+  export RUN_BY_ID="${RUN_JSON#*\[}"; RUN_BY_ID="${RUN_BY_ID%\]*}"
+  export COPILOT_JSON="{\"id\":7,\"user\":{\"login\":\"copilot-pull-request-reviewer[bot]\"},\"state\":\"COMMENTED\",\"commit_id\":\"${HEAD_SHA}\",\"submitted_at\":\"2026-01-01T00:00:00Z\"}"
+  export APPEAR_WINDOW=120 ACTIVE_WINDOW=5 REVIEW_GRACE=180 WATCH_INTERVAL=30
+  # Named gh: the sibling scripts call gh from PATH, not through GH_BIN.
+  cat >"${STUB_BIN}/gh" <<'SH'
+#!/usr/bin/env bash
+[ "$1" != event ] || exec "$(dirname "$0")/listener" "$@"
+listens=0; [ ! -e "${EVENT_LOG}" ] || listens=$(wc -l <"${EVENT_LOG}")
+case "$*" in
+  *pulls/1/reviews*)
+    echo read >>"${EVENT_SEQ}"
+    if [ "${listens}" -ge "${REVIEW_AFTER_LISTENS:-99}" ]; then printf '[[%s]]' "${COPILOT_JSON}"; else printf '[[]]'; fi ;;
+  *pulls/1*)
+    echo head >>"${EVENT_SEQ}"
+    sha="${PR_HEAD}"
+    [ "${listens}" -lt "${HEAD_MOVES_AFTER_LISTENS:-99}" ] || sha=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+    printf 'feature/x\t%s\n' "${sha}" ;;
+  *actions/runs/*) echo read >>"${EVENT_SEQ}"; printf '%s' "${RUN_BY_ID}" ;;
+  *actions/runs*) echo read >>"${EVENT_SEQ}"; printf '[%s]' "${RUN_JSON}" ;;
+esac
+SH
+  chmod +x "${STUB_BIN}/gh"
+}
+
+@test "early wake-up: the listener attaches before the pass reads, and an event starts the next pass early" {
+  event_fixture
+  export REVIEW_AFTER_LISTENS=2 EVENT_DELAY=0.3
+  watch
+  [ "${status}" -eq 0 ] || { echo "${output}"; event_seq; false; }
+  [ "$(jq -c 'map(.id)' <<<"${lines[1]#NEW_REVIEWS=}")" = "[7]" ] || { echo "${output}"; false; }
+  # Pass 1 attaches, then reads; the event starts pass 2 at once, which re-checks the head first.
+  [[ "$(event_seq)" =~ ^head\ listen\ ready\ head\ (read\ )+listen\ ready\ head\ (read\ )+head$ ]] || { event_seq; false; }
+  [ "$(head -n 1 "${EVENT_LOG}")" = "event listen --resource https://github.com/o/r/pull/1 --event com.github.pull_request.review.submitted.v1,com.github.pull_request.check_suite.status.changed.v1,com.github.pull_request.head.changed.v1,com.github.pull_request.state.changed.v1 --timeout 420s" ] \
+    || { cat "${EVENT_LOG}"; false; }
+}
+
+@test "early wake-up: at most two event passes per slot, then the slot is waited out" {
+  event_fixture
+  export ACTIVE_WINDOW=3
+  watch
+  [ "${status}" -eq 3 ] || { echo "${output}"; false; }
+  [ "${lines[1]}" = "WATCH_TIMEOUT run_id=42 status=in_progress" ]
+  # Every waited-out slot was preceded by exactly two listeners, and some slot was waited out.
+  seq=$(event_seq)
+  # A slot's remainder is 30 or 29 seconds, depending on whether its passes crossed a second.
+  [[ "${seq}" =~ sleep\ (30|29) ]] || { echo "${seq}"; false; }
+  while read -r segment; do
+    [ "$(grep -o listen <<<"${segment}" | wc -l)" -eq 2 ] || { echo "${seq}"; false; }
+  done < <(sed -E 's/sleep (30|29)/\n/g' <<<"${seq}" | sed '$d')
+}
+
+@test "early wake-up: a head that moved wakes the watch and fails it at once" {
+  event_fixture
+  export HEAD_MOVES_AFTER_LISTENS=1 EVENT_DELAY=0.2
+  watch
+  [ "${status}" -eq 2 ] || { echo "${output}"; false; }
+  [ "${lines[1]}" = "POLL_ERROR=head moved while waiting for automatic review" ]
+  [[ "$(event_seq)" != *sleep* ]] || { event_seq; false; }
+  [ "$(jq -r .phase "${state}")" = error ]
+}
+
+@test "early wake-up: a failing listener stays out of the output, the slot is waited out, and it is not tried again" {
+  for mode in fail fail-after; do
+    rm -f "${BATS_TEST_TMPDIR}/events"
+    jq '.phase = "watching" | .run_id = null' "${state}" >"${state}.tmp" && mv "${state}.tmp" "${state}"
+    event_fixture
+    export EVENT_MODES="${mode}" WATCH_INTERVAL=1 ACTIVE_WINDOW=3 SLEEP_REAL=1
+    watch
+    [ "${status}" -eq 3 ] || { echo "${mode}: ${output}"; false; }
+    [ "${#lines[@]}" -eq 2 ] || { echo "${mode}: ${output}"; false; }
+    [ "${lines[1]}" = "WATCH_TIMEOUT run_id=42 status=in_progress" ]
+    [ "$(wc -l <"${EVENT_LOG}")" -eq 1 ]
+    [[ "$(event_seq)" == *"sleep 1"* ]] || { echo "${mode}"; event_seq; false; }
+  done
+}
+
+@test "early wake-up: off when CI_GATE_EVENT_MODE=off or CALL_TIMEOUT is not whole; other modes are refused" {
+  event_fixture
+  export WATCH_INTERVAL=1 ACTIVE_WINDOW=2 SLEEP_REAL=1
+  for setting in CI_GATE_EVENT_MODE=off CALL_TIMEOUT=1.5; do
+    : >"${EVENT_SEQ}"
+    jq '.phase = "watching" | .run_id = null' "${state}" >"${state}.tmp" && mv "${state}.tmp" "${state}"
+    run env "${setting}" bash "${scripts}/watch-review.sh" "${repo}" o r 1 "${state}"
+    [ "${status}" -eq 3 ] || { echo "${setting}: ${output}"; false; }
+    [ ! -e "${EVENT_LOG}" ] || { echo "${setting}"; false; }
+    [[ "$(event_seq)" =~ ^head\ (read\ )+sleep\ 1 ]] || { echo "${setting}"; event_seq; false; }
+  done
+  for mode in on OFF; do
+    CI_GATE_EVENT_MODE="${mode}" watch
+    [ "${status}" -eq 2 ]
+    [ "${output}" = "POLL_ERROR=CI_GATE_EVENT_MODE must be auto or off" ]
+  done
+}
+
+@test "early wake-up: SETTLE_DELAY and the windows behave as before with the listener on" {
+  event_fixture
+  # Settle: the first Copilot review stops the listener, then SETTLE_DELAY is slept in full.
+  export REVIEW_AFTER_LISTENS=1 SETTLE_DELAY=7
+  watch
+  [ "${status}" -eq 0 ] || { echo "${output}"; false; }
+  [[ "$(event_seq)" =~ ^head\ listen\ ready\ head\ (read\ )+sleep\ 7\ (read\ ?)+head$ ]] || { event_seq; false; }
+  [ "$(wc -l <"${EVENT_LOG}")" -eq 1 ]
+
+  # Grace: a completed run with no review still waits REVIEW_GRACE on the clock.
+  rm -f "${EVENT_LOG}"
+  jq '.phase = "watching" | .run_id = null' "${state}" >"${state}.tmp" && mv "${state}.tmp" "${state}"
+  export REVIEW_AFTER_LISTENS=99 EVENT_MODES=quiet WATCH_INTERVAL=1 REVIEW_GRACE=2 SLEEP_REAL=1
+  export RUN_JSON="{\"workflow_runs\":[{\"id\":42,\"name\":\"Running Copilot Code Review\",\"status\":\"completed\",\"conclusion\":\"success\",\"created_at\":\"2026-01-01T00:00:00Z\",\"head_sha\":\"${HEAD_SHA}\"}]}"
+  export RUN_BY_ID="${RUN_JSON#*\[}"; RUN_BY_ID="${RUN_BY_ID%\]*}"
+  start=${SECONDS}
+  watch
+  [ "${status}" -eq 0 ] || { echo "${output}"; false; }
+  [ "${lines[1]}" = "NO_NEW_REVIEW evidence=completed-current-head-run" ]
+  [ $((SECONDS - start)) -ge 2 ]
+
+  # Appearance: no run and no review within APPEAR_WINDOW is still POLL_ERROR.
+  jq '.phase = "watching" | .run_id = null' "${state}" >"${state}.tmp" && mv "${state}.tmp" "${state}"
+  export RUN_JSON='{"workflow_runs":[]}' APPEAR_WINDOW=0
+  watch
+  [ "${status}" -eq 2 ]
+  [[ "${lines[1]}" == "POLL_ERROR=automatic review did not appear"* ]] || { echo "${output}"; false; }
+}
+
+@test "early wake-up: a cancelled watcher stops its attached listener and leaves no listener log" {
+  event_fixture
+  export EVENT_MODES=quiet ACTIVE_WINDOW=60 TMPDIR="${BATS_TEST_TMPDIR}/tmp"
+  mkdir -p "${TMPDIR}"
+  bash "${scripts}/watch-review.sh" "${repo}" o r 1 "${state}" >"${BATS_TEST_TMPDIR}/out" 3>&- &
+  watcher=$!
+  for _ in $(seq 100); do [[ "$(event_seq)" == *"read read"* ]] && break; /bin/sleep 0.1; done
+  listener=$(head -n 1 "${EVENT_PIDS}")
+  kill -0 "${listener}" || { cat "${BATS_TEST_TMPDIR}/out"; event_seq; cat "${EVENT_LOG}"; false; }
+  kill -TERM "${watcher}"
+  for _ in $(seq 50); do kill -0 "${listener}" 2>/dev/null || break; /bin/sleep 0.1; done
+  refute kill -0 "${listener}"
+  wait "${watcher}" || true
+  assert_matching_files "${TMPDIR}" 'pr-event.*' ''
+}
