@@ -135,23 +135,26 @@ EOF
 #     quiet       attach, then exit 8 at --timeout unless stopped first -- no event
 #     fail        exit 1 before attaching
 #     fail-after  attach, then exit 1
-#   EVENT_READY_DELAY delays the attach message. Each call's argv is appended to EVENT_LOG.
+#   EVENT_READY_DELAY delays the attach message and EVENT_READY_TEXT replaces it. Each call's argv
+#   is appended to EVENT_LOG and its PID to EVENT_PIDS.
 stub_event_waits() {
   export EVENT_LOG="${BATS_TEST_TMPDIR}/events" EVENT_SEQ="${BATS_TEST_TMPDIR}/seq"
+  export EVENT_PIDS="${EVENT_LOG}.pids"
   : >"${EVENT_SEQ}"
   stub_bin listener <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"${EVENT_LOG}"
+echo "$$" >>"${EVENT_LOG}.pids"
 echo listen >>"${EVENT_SEQ}"
 n=$(wc -l <"${EVENT_LOG}")
 read -r -a modes <<<"${EVENT_MODES:-event}"
 i=$((n - 1)); [ "${i}" -lt "${#modes[@]}" ] || i=$((${#modes[@]} - 1))
 mode="${modes[${i}]}"
-timeout="${*##*--timeout }"; timeout="${timeout%s}"
+args="$*"; timeout="${args##*--timeout }"; timeout="${timeout%s}"
 [ "${mode}" != fail ] || exit 1
 /bin/sleep "${EVENT_READY_DELAY:-0}"
 echo ready >>"${EVENT_SEQ}"
-echo 'Listening for events.' >&2
+echo "${EVENT_READY_TEXT:-Listening for events.}" >&2
 case "${mode}" in
   event) /bin/sleep "${EVENT_DELAY:-0}"; echo '{"type":"com.github.pull_request.x.v1"}'; exit 0 ;;
   fail-after) exit 1 ;;

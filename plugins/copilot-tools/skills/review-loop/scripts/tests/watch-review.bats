@@ -251,7 +251,7 @@ SH
   [ "${status}" -eq 0 ] || { echo "${output}"; event_seq; false; }
   [ "$(jq -c 'map(.id)' <<<"${lines[1]#NEW_REVIEWS=}")" = "[7]" ] || { echo "${output}"; false; }
   # Pass 1 attaches, then reads; the event starts pass 2 at once, which re-checks the head first.
-  [[ "$(event_seq)" =~ ^head\ listen\ ready\ (read\ )+listen\ ready\ head\ (read\ )+head$ ]] || { event_seq; false; }
+  [[ "$(event_seq)" =~ ^head\ listen\ ready\ head\ (read\ )+listen\ ready\ head\ (read\ )+head$ ]] || { event_seq; false; }
   [ "$(head -n 1 "${EVENT_LOG}")" = "event listen --resource https://github.com/o/r/pull/1 --event com.github.pull_request.review.submitted.v1,com.github.pull_request.check_suite.status.changed.v1,com.github.pull_request.head.changed.v1,com.github.pull_request.state.changed.v1 --timeout 420s" ] \
     || { cat "${EVENT_LOG}"; false; }
 }
@@ -264,10 +264,11 @@ SH
   [ "${lines[1]}" = "WATCH_TIMEOUT run_id=42 status=in_progress" ]
   # Every waited-out slot was preceded by exactly two listeners, and some slot was waited out.
   seq=$(event_seq)
-  [[ "${seq}" == *"sleep 30"* ]] || { echo "${seq}"; false; }
+  # A slot's remainder is 30 or 29 seconds, depending on whether its passes crossed a second.
+  [[ "${seq}" =~ sleep\ (30|29) ]] || { echo "${seq}"; false; }
   while read -r segment; do
     [ "$(grep -o listen <<<"${segment}" | wc -l)" -eq 2 ] || { echo "${seq}"; false; }
-  done < <(sed 's/sleep 30/\n/g' <<<"${seq}" | sed '$d')
+  done < <(sed -E 's/sleep (30|29)/\n/g' <<<"${seq}" | sed '$d')
 }
 
 @test "early wake-up: a head that moved wakes the watch and fails it at once" {
@@ -319,7 +320,7 @@ SH
   export REVIEW_AFTER_LISTENS=1 SETTLE_DELAY=7
   watch
   [ "${status}" -eq 0 ] || { echo "${output}"; false; }
-  [[ "$(event_seq)" =~ ^head\ listen\ ready\ (read\ )+sleep\ 7\ (read\ ?)+head$ ]] || { event_seq; false; }
+  [[ "$(event_seq)" =~ ^head\ listen\ ready\ head\ (read\ )+sleep\ 7\ (read\ ?)+head$ ]] || { event_seq; false; }
   [ "$(wc -l <"${EVENT_LOG}")" -eq 1 ]
 
   # Grace: a completed run with no review still waits REVIEW_GRACE on the clock.
@@ -340,4 +341,20 @@ SH
   watch
   [ "${status}" -eq 2 ]
   [[ "${lines[1]}" == "POLL_ERROR=automatic review did not appear"* ]] || { echo "${output}"; false; }
+}
+
+@test "early wake-up: a cancelled watcher stops its attached listener and leaves no listener log" {
+  event_fixture
+  export EVENT_MODES=quiet ACTIVE_WINDOW=60 TMPDIR="${BATS_TEST_TMPDIR}/tmp"
+  mkdir -p "${TMPDIR}"
+  bash "${scripts}/watch-review.sh" "${repo}" o r 1 "${state}" >"${BATS_TEST_TMPDIR}/out" 3>&- &
+  watcher=$!
+  for _ in $(seq 100); do [[ "$(event_seq)" == *"read read"* ]] && break; /bin/sleep 0.1; done
+  listener=$(head -n 1 "${EVENT_PIDS}")
+  kill -0 "${listener}" || { cat "${BATS_TEST_TMPDIR}/out"; event_seq; cat "${EVENT_LOG}"; false; }
+  kill -TERM "${watcher}"
+  for _ in $(seq 50); do kill -0 "${listener}" 2>/dev/null || break; /bin/sleep 0.1; done
+  refute kill -0 "${listener}"
+  wait "${watcher}" || true
+  assert_matching_files "${TMPDIR}" 'pr-event.*' ''
 }

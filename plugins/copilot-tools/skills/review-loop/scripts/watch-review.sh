@@ -32,14 +32,16 @@
 # starts `gh event listen` first and reads only once the listener reports it is attached, so an
 # event between the reads and the wait is not missed. After the pass the wait is a slot of
 # WATCH_INTERVAL seconds; an event starts a new pass inside the same slot, at most twice per slot,
-# and that pass first re-checks both heads, so a moved head fails as it does at the start. The slot's
-# remainder is then waited out as before. The windows and SETTLE_DELAY are unchanged: they are
+# and every pass that attached or was started by an event first re-checks both heads, so a moved
+# head fails as it does at the start. The slot's remainder is then waited out as before. The windows and SETTLE_DELAY are unchanged: they are
 # measured on the clock, and an earlier pass only observes sooner. The event only ends a wait: its
-# payload is discarded and every pass re-reads from the API. A listener that fails or does not
-# attach within WATCH_INTERVAL writes one `watch-review:` line to the stderr log (never the output),
-# the slot is waited out, and the listener stays off for the rest of the run. `gh event listen`
-# creates or reuses one subscription per PR on the caller's account (ci-gate.sh header: EARLY
-# WAKE-UP).
+# payload is discarded and every pass re-reads from the API. A listener that exits with an error
+# writes one `watch-review:` line to the stderr log, the slot is waited out, and the listener stays
+# off for the rest of the run. That log is never the output and the next call clears it, so the line
+# is not kept: the fallback is the plain wait, which needs no report. One that does not attach
+# within WATCH_INTERVAL only runs that pass without it. `gh event listen` creates or reuses one
+# subscription per PR and event set on the caller's account, so this, ci-gate.sh and close-round.sh
+# can hold one each (ci-gate.sh header: EARLY WAKE-UP).
 #
 # Output: first line `baseline=<id> head_sha=<sha> run_id=<id-or-null>`, then exactly one of
 #   NEW_REVIEWS=<json array of {id, user, state, commit_id, submitted_at, comments}>   exit 0
@@ -223,15 +225,17 @@ while :; do
   # somehow fails to stop, since the slot's own end stops it.
   listening=false
   if [ "${event_wait}" = true ] && [ "${slot_wakes}" -lt 2 ]; then
-    if pr_event_start "${GH}" "${pr_url}" "$((2 * watch_interval + 3 * call_timeout))" \
-         "$((SECONDS + watch_interval))" "${pr_events}"; then
-      listening=true
-    else
-      echo "watch-review: ${PR_EVENT_ERROR}; early wake-up off for this run" >&2
-      event_wait=false
-    fi
+    pr_event_start "${GH}" "${pr_url}" "$((2 * watch_interval + 3 * call_timeout))" \
+      "$((SECONDS + watch_interval))" "${pr_events}"
+    case $? in
+      0) listening=true ;;
+      1) echo "watch-review: ${PR_EVENT_ERROR}; early wake-up off for this run" >&2
+         event_wait=false ;;
+    esac  # 3: not attached within WATCH_INTERVAL; this pass runs without a listener
   fi
-  [ "${woke}" = false ] || check_heads
+  # A pass an event started, or one that just attached, re-checks the heads: a push before the
+  # attach sent no event this listener will see.
+  [ "${woke}" = false ] && [ "${listening}" = false ] || check_heads
   woke=false
   if [ "${run_id}" = null ]; then
     bounded bash "${script_dir}/check-copilot-run.sh" "${owner}" "${repo}" "${branch}" \

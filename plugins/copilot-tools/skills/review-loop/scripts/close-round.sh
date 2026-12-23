@@ -22,17 +22,19 @@
 #
 # HEAD SETTLE WAKE-UP. After a push the close reads the PR head up to HEAD_SETTLE_POLLS times
 # (default 12), one slot of HEAD_SETTLE_INTERVAL seconds (default 5) per read, until it equals the
-# expected head. The slot's wait can end early on the PR's head-changed event when
+# expected head. The first read is a plain one; only a head not there yet starts the slots. The
+# slot's wait can end early on the PR's head-changed event when
 # CI_GATE_EVENT_MODE is "auto" (the default; "off" disables it, anything else is a `settle` error;
 # the same knob drives ci-gate.sh and watch-review.sh) and HEAD_SETTLE_INTERVAL is above 0. Each
 # read then starts `gh event listen` first and reads the head only once the listener reports it is
 # attached, so a head change between the read and the wait is not missed. An event re-reads at once
 # inside the same slot, at most twice per slot; the slot's remainder is waited out as before, so the
 # wait stays within HEAD_SETTLE_POLLS x HEAD_SETTLE_INTERVAL. The event only ends a wait: its
-# payload is discarded and the head is read from the API. A listener that fails or does not attach
-# within the slot prints one `close-round:` line to stderr, the slot is waited out, and the listener
-# stays off for the rest of the close. `gh event listen` creates or reuses one subscription per PR
-# on the caller's account (ci-gate.sh header: EARLY WAKE-UP).
+# payload is discarded and the head is read from the API. A listener that exits with an error
+# prints one `close-round:` line to stderr, the slot is waited out, and the listener stays off for
+# the rest of the close; one that has not attached when the slot ends only loses that slot.
+# `gh event listen` creates or reuses one subscription per PR and event set on the caller's account,
+# so this, ci-gate.sh and watch-review.sh can hold one each (ci-gate.sh header: EARLY WAKE-UP).
 #
 # Whether a failing check is a mechanical fix is a judgement, so it stays with the orchestrator.
 # A failing gate returns `CI_FAILING head=<sha>`; the orchestrator runs `ci-gate.sh <owner> <repo>
@@ -166,17 +168,19 @@ if [ "${push_flag}" = push-required ]; then
       sleep "${HEAD_SETTLE_INTERVAL:-5}"
       continue
     fi
+    # A head that is already there needs no listener (and no subscription).
+    [ "${settle}" -gt 1 ] || [ "$(pr_head_sha)" != "${expected_head}" ] || break
     slot_end=$((SECONDS + HEAD_SETTLE_INTERVAL)) slot_wakes=0 settled=false
     while :; do
       listening=false
       if [ "${event_wait}" = true ] && [ "${slot_wakes}" -lt 2 ] && [ "${slot_end}" -gt "${SECONDS}" ]; then
-        if pr_event_start "${GH}" "${pr_url}" "$((slot_end - SECONDS))" "${slot_end}" \
-             com.github.pull_request.head.changed.v1; then
-          listening=true
-        else
-          echo "close-round: ${PR_EVENT_ERROR}; early wake-up off for this run" >&2
-          event_wait=false
-        fi
+        pr_event_start "${GH}" "${pr_url}" "$((slot_end - SECONDS))" "${slot_end}" \
+          com.github.pull_request.head.changed.v1
+        case $? in
+          0) listening=true ;;
+          1) echo "close-round: ${PR_EVENT_ERROR}; early wake-up off for this run" >&2
+             event_wait=false ;;
+        esac  # 3: the slot ran out first; read the head and wait out what is left
       fi
       if [ "$(pr_head_sha)" = "${expected_head}" ]; then
         settled=true

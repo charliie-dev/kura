@@ -414,16 +414,21 @@ capture_split() {
 # pr_event_start <gh> <pr-url> <timeout-seconds> <ready-deadline> <event>[,<event>...]
 #   Starts `<gh> event listen` for the PR in the background: stdout to /dev/null (callers' stdout is
 #   a parsed contract, and the payload is never read), stderr to a temp file, fds 3 and up closed.
-#   Then waits until that stderr shows "Listening for events.", which gh prints once the stream is
-#   attached. Events from before it are not replayed, so a caller reads state only AFTER a 0 here.
-#   Returns 0 attached (PR_EVENT_PID set); 1 unusable -- the listener exited, or had not attached
-#   when SECONDS reached <ready-deadline> -- with the listener stopped and PR_EVENT_ERROR set.
+#   Then waits until that stderr shows "Listening for events", which gh prints once the stream is
+#   attached (gh 2.107.0 prints "Listening for events." or, after recreating an expired
+#   subscription, "Listening for events on a new subscription."). Events from before it are not
+#   replayed, so a caller reads state only AFTER a 0 here. Returns 0 attached (PR_EVENT_PID set);
+#   1 unusable -- the listener exited with an error before attaching -- with PR_EVENT_ERROR set;
+#   3 out of time -- SECONDS reached <ready-deadline>, or the listener's own --timeout (exit 8) came
+#   first -- which says nothing about the listener, so callers keep it on. The listener is stopped
+#   on every non-zero return.
 # pr_event_wait <deadline>
 #   Waits until the listener exits or SECONDS reaches <deadline>, and stops it either way. Returns
 #   0 an event arrived; 1 the deadline or the listener's own --timeout came first; 2 the listener
 #   failed (PR_EVENT_ERROR set).
 # pr_event_stop
-#   Stops and reaps a running listener; does nothing when none runs. Callers also run it on EXIT.
+#   Stops and reaps a running listener (TERM, then KILL after 2 seconds); does nothing when none
+#   runs. Callers also run it on EXIT.
 #
 # The waits poll in fractions of a second, so a trapped HUP/INT/TERM runs within that much. Like
 # the rest of this file, nothing here prints: PR_EVENT_ERROR is the caller's one stderr line.
@@ -439,18 +444,18 @@ pr_event_start() {
   "${gh}" event listen --resource "${url}" --event "${events}" --timeout "${timeout}s" \
     </dev/null >/dev/null 2>"${PR_EVENT_LOG}" 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- &
   PR_EVENT_PID=$!
-  while ! grep -qF 'Listening for events.' "${PR_EVENT_LOG}" 2>/dev/null; do
+  while ! grep -qF 'Listening for events' "${PR_EVENT_LOG}" 2>/dev/null; do
     if ! kill -0 "${PR_EVENT_PID}" 2>/dev/null; then
       wait "${PR_EVENT_PID}" 2>/dev/null; rc=$?
       PR_EVENT_PID=""
-      PR_EVENT_ERROR="event listener exited ${rc} before it attached"
       pr_event_stop
+      [ "${rc}" -ne 8 ] || return 3
+      PR_EVENT_ERROR="event listener exited ${rc} before it attached"
       return 1
     fi
     if [ "${SECONDS}" -ge "${ready_by}" ]; then
       pr_event_stop
-      PR_EVENT_ERROR="event listener did not attach in time"
-      return 1
+      return 3
     fi
     sleep 0.1
   done
@@ -479,6 +484,12 @@ pr_event_wait() {
 pr_event_stop() {
   if [ -n "${PR_EVENT_PID}" ]; then
     kill -TERM "${PR_EVENT_PID}" 2>/dev/null
+    local tries=0
+    while kill -0 "${PR_EVENT_PID}" 2>/dev/null && [ "${tries}" -lt 20 ]; do
+      sleep 0.1
+      tries=$((tries + 1))
+    done
+    kill -KILL "${PR_EVENT_PID}" 2>/dev/null
     wait "${PR_EVENT_PID}" 2>/dev/null
     PR_EVENT_PID=""
   fi
