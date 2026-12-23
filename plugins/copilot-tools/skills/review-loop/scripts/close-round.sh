@@ -20,6 +20,20 @@
 # push-required close takes its stack from pushable-stack.sh and refuses to start while an
 # unconfirmed extra commit is pending, because push-round.sh would refuse that range anyway.
 #
+# HEAD SETTLE WAKE-UP. After a push the close reads the PR head up to HEAD_SETTLE_POLLS times
+# (default 12), one slot of HEAD_SETTLE_INTERVAL seconds (default 5) per read, until it equals the
+# expected head. The slot's wait can end early on the PR's head-changed event when
+# CI_GATE_EVENT_MODE is "auto" (the default; "off" disables it, anything else is a `settle` error;
+# the same knob drives ci-gate.sh and watch-review.sh) and HEAD_SETTLE_INTERVAL is above 0. Each
+# read then starts `gh event listen` first and reads the head only once the listener reports it is
+# attached, so a head change between the read and the wait is not missed. An event re-reads at once
+# inside the same slot, at most twice per slot; the slot's remainder is waited out as before, so the
+# wait stays within HEAD_SETTLE_POLLS x HEAD_SETTLE_INTERVAL. The event only ends a wait: its
+# payload is discarded and the head is read from the API. A listener that fails or does not attach
+# within the slot prints one `close-round:` line to stderr, the slot is waited out, and the listener
+# stays off for the rest of the close. `gh event listen` creates or reuses one subscription per PR
+# on the caller's account (ci-gate.sh header: EARLY WAKE-UP).
+#
 # Whether a failing check is a mechanical fix is a judgement, so it stays with the orchestrator.
 # A failing gate returns `CI_FAILING head=<sha>`; the orchestrator runs `ci-gate.sh <owner> <repo>
 # <sha>` for the per-check detail and log excerpts. A ci-gate.sh result whose stdout does not match
@@ -70,9 +84,25 @@ esac
 [[ "${HEAD_SETTLE_POLLS:-12}" =~ ^(0|[1-9][0-9]*)$ ]] \
   && [[ "${HEAD_SETTLE_INTERVAL:-5}" =~ ^(0|[1-9][0-9]*)$ ]] \
   || error settle "HEAD_SETTLE_POLLS/HEAD_SETTLE_INTERVAL: decimal integer, no leading zero"
+case "${CI_GATE_EVENT_MODE:-auto}" in
+  auto|off) ;;
+  *) error settle "CI_GATE_EVENT_MODE: auto or off" ;;
+esac
 script_dir=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || error operation
 # shellcheck source=lib.sh
 . "${script_dir}/lib.sh" || error operation
+# Head settle wake-up (header: HEAD SETTLE WAKE-UP). pr_url is built only from the validated owner,
+# repo and PR number.
+pr_url=""
+github_owner_ok "${owner}" && github_repo_ok "${repo}" \
+  && pr_url="https://github.com/${owner}/${repo}/pull/${pr}"
+event_wait=false
+[ "${CI_GATE_EVENT_MODE:-auto}" = auto ] && [ -n "${pr_url}" ] \
+  && [[ "${HEAD_SETTLE_INTERVAL:-5}" =~ ^[1-9][0-9]*$ ]] && event_wait=true
+HEAD_SETTLE_INTERVAL="${HEAD_SETTLE_INTERVAL:-5}"
+pr_head_sha() {
+  "${GH}" api --hostname github.com "repos/${owner}/${repo}/pulls/${pr}" --jq '.head.sha' 2>/dev/null
+}
 [ -f "${state}" ] && [ ! -L "${state}" ] || error state
 # The state must name this owner/repo/PR: a state for another target is not authority to push here.
 round=$(jq -er --arg owner "${owner}" --arg repo "${repo}" --arg pr "${pr}" '
@@ -98,7 +128,7 @@ fi
 lock="$(dirname -- "${state}")/.review-loop-close.${pr}.lock"
 # Only an existing lock directory means another close holds the lock.
 lock_err=$(mkdir -- "${lock}" 2>&1) || { [ -d "${lock}" ] && error locked "${lock}"; error operation "${lock_err}"; }
-trap 'rm -f -- "${snapshot:-}"; rmdir -- "${lock}"' EXIT
+trap 'pr_event_stop; rm -f -- "${snapshot:-}"; rmdir -- "${lock}"' EXIT
 # Bash runs these only after the running stage ends, so the lock outlives that stage.
 trap 'exit 129' HUP
 trap 'exit 130' INT
@@ -128,11 +158,42 @@ if [ "${push_flag}" = push-required ]; then
     "push-round.sh exit ${push_rc} broke its output contract: ${push_block:0:128}"
   # GitHub's PR head can lag a push, and reply-round.sh cites only commits that reach the PR head.
   # Wait a bounded time for it; a head that never settles fails reply-round.sh or the head check.
+  # Each poll owns a slot of HEAD_SETTLE_INTERVAL seconds (header: HEAD SETTLE WAKE-UP).
   for (( settle = 1; settle <= ${HEAD_SETTLE_POLLS:-12}; settle++ )); do
     [ -z "${token}" ] || break
-    [ "$("${GH}" api --hostname github.com "repos/${owner}/${repo}/pulls/${pr}" --jq '.head.sha' \
-      2>/dev/null)" != "${expected_head}" ] || break
-    sleep "${HEAD_SETTLE_INTERVAL:-5}"
+    if [ "${event_wait}" != true ]; then
+      [ "$(pr_head_sha)" != "${expected_head}" ] || break
+      sleep "${HEAD_SETTLE_INTERVAL:-5}"
+      continue
+    fi
+    slot_end=$((SECONDS + HEAD_SETTLE_INTERVAL)) slot_wakes=0 settled=false
+    while :; do
+      listening=false
+      if [ "${event_wait}" = true ] && [ "${slot_wakes}" -lt 2 ] && [ "${slot_end}" -gt "${SECONDS}" ]; then
+        if pr_event_start "${GH}" "${pr_url}" "$((slot_end - SECONDS))" "${slot_end}" \
+             com.github.pull_request.head.changed.v1; then
+          listening=true
+        else
+          echo "close-round: ${PR_EVENT_ERROR}; early wake-up off for this run" >&2
+          event_wait=false
+        fi
+      fi
+      if [ "$(pr_head_sha)" = "${expected_head}" ]; then
+        settled=true
+        break
+      fi
+      [ "${listening}" = true ] || break
+      pr_event_wait "${slot_end}"
+      case $? in
+        0) slot_wakes=$((slot_wakes + 1)); continue ;;  # re-read inside this slot
+        2) echo "close-round: ${PR_EVENT_ERROR}; early wake-up off for this run" >&2
+           event_wait=false ;;
+      esac
+      break
+    done
+    pr_event_stop
+    [ "${settled}" = false ] || break
+    [ "$((slot_end - SECONDS))" -le 0 ] || sleep "$((slot_end - SECONDS))"
   done
 fi
 

@@ -123,3 +123,55 @@ EOF
   chmod +x "${STUB_BIN}/fake-git"
   export GIT_BIN="${STUB_BIN}/fake-git"
 }
+
+# stub_event_waits
+#   Stubs for the PR event waits (lib.sh: pr_event_start/pr_event_wait). Writes ${STUB_BIN}/listener,
+#   a fake `gh event listen`, and a `sleep` that runs fractional sleeps (the helpers' own polling)
+#   for real and only records whole-second ones, which are the slot waits; `sleep 0` is a no-op.
+#   SLEEP_REAL=1 makes recorded sleeps real too. EVENT_SEQ collects one line per step in order:
+#   `listen`, `ready`, `sleep <n>`, and whatever the test's own stubs append (`read`).
+#   EVENT_MODES is a space-separated list, one mode per listener call, the last one repeating:
+#     event       attach, then exit 0 after EVENT_DELAY seconds (default 0) -- an event arrived
+#     quiet       attach, then exit 8 at --timeout unless stopped first -- no event
+#     fail        exit 1 before attaching
+#     fail-after  attach, then exit 1
+#   EVENT_READY_DELAY delays the attach message. Each call's argv is appended to EVENT_LOG.
+stub_event_waits() {
+  export EVENT_LOG="${BATS_TEST_TMPDIR}/events" EVENT_SEQ="${BATS_TEST_TMPDIR}/seq"
+  : >"${EVENT_SEQ}"
+  stub_bin listener <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"${EVENT_LOG}"
+echo listen >>"${EVENT_SEQ}"
+n=$(wc -l <"${EVENT_LOG}")
+read -r -a modes <<<"${EVENT_MODES:-event}"
+i=$((n - 1)); [ "${i}" -lt "${#modes[@]}" ] || i=$((${#modes[@]} - 1))
+mode="${modes[${i}]}"
+timeout="${*##*--timeout }"; timeout="${timeout%s}"
+[ "${mode}" != fail ] || exit 1
+/bin/sleep "${EVENT_READY_DELAY:-0}"
+echo ready >>"${EVENT_SEQ}"
+echo 'Listening for events.' >&2
+case "${mode}" in
+  event) /bin/sleep "${EVENT_DELAY:-0}"; echo '{"type":"com.github.pull_request.x.v1"}'; exit 0 ;;
+  fail-after) exit 1 ;;
+esac
+trap 'kill "${pid}" 2>/dev/null; exit 143' TERM
+/bin/sleep "${timeout}" &
+pid=$!
+wait "${pid}"
+exit 8
+STUB
+  stub_bin sleep <<'STUB'
+#!/usr/bin/env bash
+case "$1" in
+  0) exit 0 ;;
+  *.*) exec /bin/sleep "$1" ;;
+esac
+echo "sleep $1" >>"${EVENT_SEQ}"
+[ "${SLEEP_REAL:-0}" != 1 ] || exec /bin/sleep "$1"
+STUB
+}
+
+# event_seq: the EVENT_SEQ lines joined by spaces.
+event_seq() { tr '\n' ' ' <"${EVENT_SEQ}" | sed 's/ $//'; }
