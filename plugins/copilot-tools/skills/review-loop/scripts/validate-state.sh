@@ -177,12 +177,12 @@ fi
 # not shared via lib.sh, since lib.sh's helpers are payload-shape predicates for the WRITER scripts'
 # own narrow inputs, not a general schema-walking toolkit.
 read -r -d '' JQ_PROGRAM <<'JQ' || true
-# `\z`, never `$`. In jq's Oniguruma `$` matches before a trailing newline, so `<40hex>\n` passed
-# every one of these as valid and was never reported -- the same value class the output boundary
-# below sanitizes, one level earlier and with worse consequences. record-challenger.sh:135 already
-# uses `\z` for exactly this reason, because a newline-bearing sha causes a spurious PUSH_FAILED
-# with `$`. Do not "simplify" these back to `$`.
-def is_sha40: (type == "string") and test("^[0-9a-f]{40}([0-9a-f]{24})?\\z");
+# `\z`, never `$`. In jq's Oniguruma `$` matches before a trailing newline, so with `$` a `<hex>\n`
+# value passes every one of these as valid and is never reported -- the same value class the
+# output boundary below sanitizes, one level earlier and with worse consequences.
+# record-challenger.sh:135 already uses `\z` for exactly this reason, because a newline-bearing sha
+# causes a spurious PUSH_FAILED with `$`. Do not "simplify" these back to `$`.
+def is_full_oid: (type == "string") and test("^[0-9a-f]{40}([0-9a-f]{24})?\\z");
 def is_sha_short: (type == "string") and test("^[0-9a-f]{4,64}\\z");
 def is_nonempty_string: (type == "string") and (length > 0);
 def is_pos_int: (type == "number") and (. == floor) and (. > 0);
@@ -318,13 +318,13 @@ def CHALLENGER_KEYS: ["commit","failure_scenario","notes","verdict"];
     # `["string","null"]` -- absent before this loop's first push. The two below them do NOT: the
     # schema types them non-nullable, so an explicit null there is a violation, and skipping it was
     # how `loop_start_head: null` read as STATE_VALID.
-    (if ($s | has("head_sha")) and ($s.head_sha != null) and (($s.head_sha | is_sha40) | not)
+    (if ($s | has("head_sha")) and ($s.head_sha != null) and (($s.head_sha | is_full_oid) | not)
       then "top-level `head_sha`, when present and non-null, must be a full-length (40- or 64-char) hex sha" else empty end),
-    (if ($s | has("loop_start_head")) and (($s.loop_start_head | is_sha40) | not)
+    (if ($s | has("loop_start_head")) and (($s.loop_start_head | is_full_oid) | not)
       then "top-level `loop_start_head`, when present, must be a full-length (40- or 64-char) hex sha" else empty end),
-    (if ($s | has("session_head")) and (($s.session_head | is_sha40) | not)
+    (if ($s | has("session_head")) and (($s.session_head | is_full_oid) | not)
       then "top-level `session_head`, when present, must be a full-length (40- or 64-char) hex sha" else empty end),
-    (if ($s | has("push_base")) and ($s.push_base != null) and (($s.push_base | is_sha40) | not)
+    (if ($s | has("push_base")) and ($s.push_base != null) and (($s.push_base | is_full_oid) | not)
       then "top-level `push_base`, when present and non-null, must be a full-length (40- or 64-char) hex sha" else empty end),
     # The four that had no type check at all, so `updated_at: 7` read as STATE_VALID while the
     # header claimed timestamps get at least an is-this-a-string check. `run_id` tolerates an
@@ -363,7 +363,7 @@ def CHALLENGER_KEYS: ["commit","failure_scenario","notes","verdict"];
       then "top-level `push_stack`, when present, must be an array (got " + ($s.push_stack | type) + ")" else empty end),
     ( $pushstack
       | to_entries[]
-      | select((.value | is_sha40) | not)
+      | select((.value | is_full_oid) | not)
       | "push_stack[" + (.key | tostring) + "] must be a full-length (40- or 64-char) hex sha, got: " + (.value | tostring) ),
 
     # -- processed_reviews entries ------------------------------------------------------------
@@ -507,7 +507,7 @@ def CHALLENGER_KEYS: ["commit","failure_scenario","notes","verdict"];
       | .key as $i | .value as $e
       | ( if ($e | is_object) then empty else "extra_commits[" + ($i|tostring) + "] must be an object (got " + ($e|type) + ")" end ),
         ( select($e | is_object)
-        | ( if ($e.sha? | is_sha40) then empty else "extra_commits[" + ($i|tostring) + "].sha must be a full-length (40- or 64-char) hex sha, got: " + ($e.sha? | tostring) end ),
+        | ( if ($e.sha? | is_full_oid) then empty else "extra_commits[" + ($i|tostring) + "].sha must be a full-length (40- or 64-char) hex sha, got: " + ($e.sha? | tostring) end ),
         ( if ($e.round? | is_pos_int) then empty else "extra_commits[" + ($i|tostring) + "].round must be a positive integer" end ),
         ( if ($e.round? | is_pos_int) and ($e.round > ($s.round // 0))
           then "extra_commits[" + ($i|tostring) + "].round (" + ($e.round|tostring) + ") is greater than the state file's current round (" + (($s.round // 0)|tostring) + ")"
@@ -547,12 +547,12 @@ def CHALLENGER_KEYS: ["commit","failure_scenario","notes","verdict"];
       | to_entries[]
       | .key as $source_i | .value as $source
       | select(($source | is_object)
-               and ($source.sha? | is_sha40)
+               and ($source.sha? | is_full_oid)
                and ($source.round? | is_pos_int)
                and ($source.supersedes? | is_sha_short))
       | [ $extra
           | to_entries[]
-          | select((.value | is_object) and (.value.sha? | is_sha40))
+          | select((.value | is_object) and (.value.sha? | is_full_oid))
           | select(same_ref(.value.sha; $source.supersedes)) ] as $targets
       | if ($targets | length) == 0 then
           "extra_commits[" + ($source_i|tostring) + "] sha " + $source.sha
