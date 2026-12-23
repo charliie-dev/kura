@@ -132,17 +132,18 @@ assert_ci_sequence() {
   [ "${output}" = "CI_GREEN head=${HEAD_SHA}" ]
 }
 
-@test "early wake-up: an in-flight check waits on the PR event, settling keeps the plain sleep" {
+@test "early wake-up: an in-flight check waits on the PR event, and the re-poll does not count toward settling" {
   setup_ci_sequence check_growth
   export POLL_INTERVAL=15 CI_GATE_PR_URL=https://github.com/o/r/pull/7
   run "${SCRIPT}" o r "${HEAD_SHA}"
-  # Same reads as without the listener: the event only replaced the one pending wait.
-  assert_ci_sequence 0 5
+  # The re-poll after the event sees the complete set but is not a cadence poll, so green waits for
+  # two cadence polls one slot apart after it.
+  assert_ci_sequence 0 6
   # The listener's stdout payload never reaches the verdict channel.
   [ "${output}" = "CI_GREEN head=${HEAD_SHA}" ]
   [ "$(wc -l < "${CI_SEQUENCE_DIR}/events")" -eq 1 ]
   [[ "$(cat "${CI_SEQUENCE_DIR}/events")" == *"--timeout 15s" ]]
-  assert_slot_sleeps 2 15
+  assert_slot_sleeps 3 15
 }
 
 @test "early wake-up: wake-ups re-poll inside the slot, at most twice, then the slot is waited out" {
@@ -182,7 +183,7 @@ assert_ci_sequence() {
   setup_ci_sequence workflow_growth
   export POLL_INTERVAL=15 CI_GATE_PR_URL=https://github.com/o/r/pull/7
   run "${SCRIPT}" o r "${HEAD_SHA}"
-  assert_ci_sequence 0 5
+  assert_ci_sequence 0 6
   [ "$(wc -l < "${CI_SEQUENCE_DIR}/events")" -eq 1 ]
 }
 
