@@ -113,6 +113,8 @@
     "final_failure": {"polls": ["one", "one", "failed_check"]},
     "final_unknown": {"polls": ["one", "one", "unknown_workflow"]},
     "check_growth": {"polls": ["one", "check_pending", "two_checks", "two_checks"]},
+    "double_pending": {"polls": ["check_pending", "check_pending", "one", "one"]},
+    "always_pending": {"polls": ["check_pending"]},
     "workflow_growth": {"polls": ["one", "workflow_pending", "two_workflows", "two_workflows"]},
     "late_pending": {"polls": ["one", "one", "workflow_pending"]},
     "check_replacement": {"polls": ["one", "replacement_check", "replacement_check"]},

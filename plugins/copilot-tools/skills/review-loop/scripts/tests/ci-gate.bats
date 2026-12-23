@@ -2,6 +2,7 @@
 # Tests for ci-gate.sh -- review-clerk's CI gate (Step 5), mechanical half.
 
 load 'test_helper'
+bats_require_minimum_version 1.5.0
 
 SCRIPT="${BATS_TEST_DIRNAME}/../ci-gate.sh"
 HEAD_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
@@ -45,6 +46,11 @@ case "$*" in
   *"/status --jq [.state, .total_count]"*) printf '%s\t%s\n' "${CI_LEGACY_STATE:-success}" "${CI_LEGACY_TOTAL:-0}"; exit 0 ;;
   *"/status"*) echo '{"context":"legacy","description":"failed","target_url":"https://example.com"}'; exit 0 ;;
   "run view 111 --log-failed --repo github.com/o/r") echo 'build failed'; exit 0 ;;
+  "event listen --resource https://github.com/o/r/pull/7 --event com.github.pull_request.check_suite.status.changed.v1 --timeout "*)
+    printf '%s\n' "$*" >> "${CI_SEQUENCE_DIR}/events"
+    echo '{"type":"com.github.pull_request.check_suite.status.changed.v1","data":{"conclusion":"success"}}'
+    echo 'Listening for events.' >&2
+    exit "${CI_EVENT_RC:-0}" ;;
   *) echo "unexpected gh call: $*" >&2; exit 9 ;;
 esac
 counter="${CI_SEQUENCE_DIR}/${key}"
@@ -68,6 +74,17 @@ EOF
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "${CI_SEQUENCE_DIR}/sleeps"
 EOF
+}
+
+# Slot waits (header: EARLY WAKE-UP) sleep what is LEFT of a POLL_INTERVAL slot, so a stubbed run
+# that crosses a second boundary records 14 instead of 15. Assert the count and that every value is
+# a whole number of seconds in 1..<interval>.
+assert_slot_sleeps() {  # <count> <interval>
+  local f="${CI_SEQUENCE_DIR}/sleeps"
+  [ "$(wc -l < "${f}")" -eq "$1" ] || { cat "${f}"; return 1; }
+  while IFS= read -r v; do
+    [[ "${v}" =~ ^[1-9][0-9]*$ ]] && [ "${v}" -le "$2" ] || { cat "${f}"; return 1; }
+  done < "${f}"
 }
 
 assert_ci_sequence() {
@@ -113,6 +130,127 @@ assert_ci_sequence() {
   [ "$(cat "${CI_SEQUENCE_DIR}/workflow_runs")" -eq 3 ]
   [ "$(cat "${CI_SEQUENCE_DIR}/sleeps")" = 15 ]
   [ "${output}" = "CI_GREEN head=${HEAD_SHA}" ]
+}
+
+@test "early wake-up: an in-flight check waits on the PR event, settling keeps the plain sleep" {
+  setup_ci_sequence check_growth
+  export POLL_INTERVAL=15 CI_GATE_PR_URL=https://github.com/o/r/pull/7
+  run "${SCRIPT}" o r "${HEAD_SHA}"
+  # Same reads as without the listener: the event only replaced the one pending wait.
+  assert_ci_sequence 0 5
+  # The listener's stdout payload never reaches the verdict channel.
+  [ "${output}" = "CI_GREEN head=${HEAD_SHA}" ]
+  [ "$(wc -l < "${CI_SEQUENCE_DIR}/events")" -eq 1 ]
+  [[ "$(cat "${CI_SEQUENCE_DIR}/events")" == *"--timeout 15s" ]]
+  assert_slot_sleeps 2 15
+}
+
+@test "early wake-up: wake-ups re-poll inside the slot, at most twice, then the slot is waited out" {
+  setup_ci_sequence always_pending
+  export POLL_MAX=2 POLL_INTERVAL=15 CI_GATE_PR_URL=https://github.com/o/r/pull/7
+  run "${SCRIPT}" o r "${HEAD_SHA}"
+  [ "${status}" -eq 1 ] || { echo "${output}"; false; }
+  [[ "${output}" == CI_PENDING* ]]
+  # Slot 1: two wake-ups (the per-slot cap), then the slot's remainder; then the last poll.
+  [ "$(wc -l < "${CI_SEQUENCE_DIR}/events")" -eq 2 ]
+  assert_slot_sleeps 1 15
+  [ "$(cat "${CI_SEQUENCE_DIR}/check_runs")" -eq 4 ]
+}
+
+@test "early wake-up: a listener timeout ends the slot without an extra sleep" {
+  setup_ci_sequence double_pending
+  export POLL_INTERVAL=15 CI_GATE_PR_URL=https://github.com/o/r/pull/7 CI_EVENT_RC=8
+  run "${SCRIPT}" o r "${HEAD_SHA}"
+  assert_ci_sequence 0 5
+  [ "${output}" = "CI_GREEN head=${HEAD_SHA}" ]
+  [ "$(wc -l < "${CI_SEQUENCE_DIR}/events")" -eq 2 ]
+  assert_slot_sleeps 1 15
+}
+
+@test "early wake-up: a failing listener says so on stderr, sleeps out the slot, and is not tried again" {
+  setup_ci_sequence double_pending
+  export POLL_INTERVAL=15 CI_GATE_PR_URL=https://github.com/o/r/pull/7 CI_EVENT_RC=1
+  run --separate-stderr "${SCRIPT}" o r "${HEAD_SHA}"
+  assert_ci_sequence 0 5
+  [ "${output}" = "CI_GREEN head=${HEAD_SHA}" ]
+  [ "${stderr}" = "ci-gate: event listener exited 1; early wake-up off for this run" ]
+  [ "$(wc -l < "${CI_SEQUENCE_DIR}/events")" -eq 1 ]
+  assert_slot_sleeps 3 15
+}
+
+@test "early wake-up: an in-flight workflow run alone also waits on the event" {
+  setup_ci_sequence workflow_growth
+  export POLL_INTERVAL=15 CI_GATE_PR_URL=https://github.com/o/r/pull/7
+  run "${SCRIPT}" o r "${HEAD_SHA}"
+  assert_ci_sequence 0 5
+  [ "$(wc -l < "${CI_SEQUENCE_DIR}/events")" -eq 1 ]
+}
+
+@test "early wake-up: registration grace and legacy-only pending never listen" {
+  setup_ci_sequence final_after_grace
+  export POLL_INTERVAL=15 GRACE_ITERATIONS=3 CI_GATE_PR_URL=https://github.com/o/r/pull/7
+  run "${SCRIPT}" o r "${HEAD_SHA}"
+  [ ! -e "${CI_SEQUENCE_DIR}/events" ] || { cat "${CI_SEQUENCE_DIR}/events"; false; }
+  rm -rf "${CI_SEQUENCE_DIR}"; mkdir -p "${CI_SEQUENCE_DIR}"
+  export POLL_MAX=3 CI_LEGACY_STATE=pending CI_LEGACY_TOTAL=1
+  setup_ci_sequence stable
+  export POLL_MAX=3 POLL_INTERVAL=15 CI_GATE_PR_URL=https://github.com/o/r/pull/7
+  run "${SCRIPT}" o r "${HEAD_SHA}"
+  [ "${status}" -eq 1 ] || { echo "${output}"; false; }
+  [ ! -e "${CI_SEQUENCE_DIR}/events" ]
+  [ "$(wc -l < "${CI_SEQUENCE_DIR}/sleeps")" -eq 2 ]
+}
+
+@test "early wake-up: off unless POLL_INTERVAL is a whole number of seconds above 0" {
+  for interval in 0 08 0.5; do
+    setup_ci_sequence double_pending
+    rm -f "${CI_SEQUENCE_DIR}"/*
+    export POLL_INTERVAL="${interval}" CI_GATE_PR_URL=https://github.com/o/r/pull/7
+    run --separate-stderr "${SCRIPT}" o r "${HEAD_SHA}"
+    [ "${output}" = "CI_GREEN head=${HEAD_SHA}" ] || { echo "${interval}: ${output} ${stderr}"; false; }
+    [ -z "${stderr}" ] || { echo "${interval}: ${stderr}"; false; }
+    [ ! -e "${CI_SEQUENCE_DIR}/events" ] || { echo "${interval}: listened"; false; }
+  done
+}
+
+@test "early wake-up: CI_GATE_EVENT_MODE=off keeps every wait a plain sleep; other values are refused" {
+  setup_ci_sequence double_pending
+  export POLL_INTERVAL=15 CI_GATE_PR_URL=https://github.com/o/r/pull/7 CI_GATE_EVENT_MODE=off
+  run "${SCRIPT}" o r "${HEAD_SHA}"
+  assert_ci_sequence 0 5
+  [ ! -e "${CI_SEQUENCE_DIR}/events" ]
+  [ "$(wc -l < "${CI_SEQUENCE_DIR}/sleeps")" -eq 3 ]
+  for mode in OFF on; do
+    CI_GATE_EVENT_MODE="${mode}" run "${SCRIPT}" o r "${HEAD_SHA}"
+    [ "${status}" -eq 2 ]
+    [ "${output}" = "CI_CHECK_ERROR detail=invalid CI_GATE_EVENT_MODE" ]
+  done
+}
+
+@test "early wake-up: both callers pass the PR URL, and terminate-gate drops an invalid PR number" {
+  code_close=$(grep -v -E '^[[:space:]]*#' "${BATS_TEST_DIRNAME}/../close-round.sh")
+  code_term=$(grep -v -E '^[[:space:]]*#' "${BATS_TEST_DIRNAME}/../terminate-gate.sh")
+  printf '%s\n' "${code_close}" | grep -qF 'ci_block=$(CI_GATE_PR_URL="https://github.com/${owner}/${repo}/pull/${pr}" \'
+  printf '%s\n' "${code_close}" | grep -qF '[[ "${pr}" =~ ^[1-9][0-9]*$ ]] || error usage'
+  printf '%s\n' "${code_term}" | grep -qF '[[ "${pr}" =~ ^[1-9][0-9]*$ ]] && ci_pr_url="https://github.com/${owner}/${repo}/pull/${pr}"'
+  printf '%s\n' "${code_term}" | grep -qF 'ci_out=$(CI_GATE_PR_URL="${ci_pr_url}" bash "${script_dir}/ci-gate.sh"'
+}
+
+@test "early wake-up: CI_GATE_PR_URL must name a PR of the same repository" {
+  stub_bin gh <<'EOF'
+#!/usr/bin/env bash
+echo "gh must not be called: $*" >&2
+exit 9
+EOF
+  export GH_BIN="${STUB_BIN}/gh"
+  for url in https://github.com/o/other/pull/7 https://github.com/x/r/pull/7 \
+             https://github.com/o/r/pull/0 https://github.com/o/r/pull/7/files \
+             https://evil.example.com/o/r/pull/7 http://github.com/o/r/pull/7 \
+             "https://github.com/o/r/pull/7 "; do
+    CI_GATE_PR_URL="${url}" run "${SCRIPT}" o r "${HEAD_SHA}"
+    [ "${status}" -eq 2 ] || { echo "${url}: ${status} ${output}"; false; }
+    [ "${output}" = "CI_CHECK_ERROR detail=invalid CI_GATE_PR_URL" ] || { echo "${url}: ${output}"; false; }
+  done
 }
 
 @test "completeness: default settling observes check growth pending then stable completion" {
@@ -1274,9 +1412,20 @@ EOF
     [ -z "${call}" ] && continue
     case "${call}" in
       *'${head_sha}'*|*'${check_run_id}'*|*'${run_id}'*) ;;
+      # The early wake-up is a wait, not a read: its payload is discarded (header: EARLY WAKE-UP).
+      # It is keyed on the PR, and the PR is pinned to this owner/repo below.
+      *'"${GH}" event listen --resource "${pr_url}" \') ;;
       *) printf 'gh call keyed on neither the head sha nor an id those reads produced: %s\n' "${call}" >&2; return 1 ;;
     esac
   done <<<"${calls}"
+  # ...and pr_url can only name a PR of the repository under test, and the listener's output never
+  # reaches stdout.
+  printf '%s\n' "${code}" | grep -qF '[[ "${pr_url}" =~ ^https://github\.com/([^/]+)/([^/]+)/pull/[1-9][0-9]*$ ]]'
+  printf '%s\n' "${code}" | grep -qF '[ "${BASH_REMATCH[1]}" = "${owner}" ] && [ "${BASH_REMATCH[2]}" = "${repo}" ]'
+  printf '%s\n' "${code}" | grep -qF -- '--timeout "$1s" >/dev/null 2>&1'
+  # ...and pr_url has exactly one source, the validated CI_GATE_PR_URL.
+  [ "$(printf '%s\n' "${code}" | grep -cE '(^|[^A-Za-z_])pr_url=')" -eq 1 ]
+  printf '%s\n' "${code}" | grep -qxF 'pr_url="${CI_GATE_PR_URL:-}"'
 
   # ...and the two ids that qualify really are products of a head-keyed read: both are read out of
   # one `failing_checks` entry, which is built from the commit-scoped check-runs response. Without
