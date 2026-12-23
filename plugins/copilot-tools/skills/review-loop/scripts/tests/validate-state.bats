@@ -686,6 +686,26 @@ PY
   done
 }
 
+@test "STATE_INVALID: a 40-character extra_commits sha that starts a 64-character ledger sha collides" {
+  # The extra_commits format check accepts 40 characters in a SHA-256 repository too, so the
+  # ledger value can be the longer one. Both values name one commit.
+  full=$(printf 'e%.0s' {1..64})
+  jq -n --arg l "${full}" --arg x "${full:0:40}" '{schema:4, owner:"o", repo:"r", pr:1, baseline:0, round:1, phase:"watching",
+    ledger:[{comment_id:1, round:1, source:"copilot", verdict:"accept", commits:[$l]}],
+    extra_commits:[{sha:$x, round:1, reason:"x"}]}' > "${BATS_TEST_TMPDIR}/s.json"
+  run bash "${SCRIPT}" "${BATS_TEST_TMPDIR}/s.json"
+  [ "${status}" -eq 1 ] || { echo "${output}"; false; }
+  [[ "${output}" == *"issue #90"* ]]
+  [[ "${output}" == *"${full}"* ]]
+
+  # Control: a 40-character extra_commits sha that does NOT start the ledger sha is disjoint.
+  jq -n --arg l "${full}" --arg x "$(printf 'f%.0s' {1..40})" '{schema:4, owner:"o", repo:"r", pr:1, baseline:0, round:1, phase:"watching",
+    ledger:[{comment_id:1, round:1, source:"copilot", verdict:"accept", commits:[$l]}],
+    extra_commits:[{sha:$x, round:1, reason:"x"}]}' > "${BATS_TEST_TMPDIR}/d.json"
+  run bash "${SCRIPT}" "${BATS_TEST_TMPDIR}/d.json"
+  [ "${status}" -eq 0 ] || { echo "${output}"; false; }
+}
+
 # --- the exit-code property, checked statically and by schema-derived enumeration ----------------
 # One property, stated once: NO CONTENT of a state file may ever produce exit 2. Exit 2 is reserved
 # for "could not attempt validation"; a schema-invalid value is exit 1 with every violation listed.

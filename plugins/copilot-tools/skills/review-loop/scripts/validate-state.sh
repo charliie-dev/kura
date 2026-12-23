@@ -583,14 +583,16 @@ def CHALLENGER_KEYS: ["commit","failure_scenario","notes","verdict"];
     ( ( [ $ledger[] | select(is_object) | ((.commits // []) | as_array | .[]) ] ) as $ledger_shas
       | ( [ $extra[] | select(is_object) | .sha ] ) as $extra_shas
       | ( $ledger_shas - ($ledger_shas - $extra_shas) ) as $exact
-      # A ledger sha may legally be an ABBREVIATION (schema: 4-64) while the extra_commits side is
-      # always full length, 40 or 64 (schema, and record-extra-commit.sh resolves before writing).
-      # So exact string equality misses `abcd` vs `abcdef...` naming one commit. A ledger value
-      # shorter than the extra_commits sha it starts is a prefix match, whatever the object
-      # format; equal lengths are already covered by $exact. Matched by prefix, textually: this
-      # script resolves nothing against a checkout (it takes no <repo-path> by design), so an
-      # abbreviation that is ambiguous in the real repo is neither resolved nor disambiguated here.
-      # Safe direction: a false positive is a loud STATE_INVALID, never a silent pass.
+      # A ledger sha may legally be an ABBREVIATION (schema: 4-64), and an extra_commits sha passes
+      # the format check at 40 or 64 characters (record-extra-commit.sh resolves before writing).
+      # In a SHA-256 repository a 40-character value is a prefix of a 64-character id, so either
+      # side can be the shorter one. Exact string equality misses `abcd` vs `abcdef...` naming one
+      # commit in either direction, so a value that starts the other one is a collision, whichever
+      # side it is on (same_ref); equal lengths are already covered by $exact. Matched by prefix,
+      # textually: this script resolves nothing against a checkout (it takes no <repo-path> by
+      # design), so an abbreviation that is ambiguous in the real repo is neither resolved nor
+      # disambiguated here. Safe direction: a false positive is a loud STATE_INVALID, never a
+      # silent pass.
       # Both sides are type-guarded before `startswith`, which throws on a non-string. An unguarded
       # call on a `commits` item aborts the whole collector, the same abort this script's item
       # guards exist to stop. A `commits` item is not known to be a string here: the clause above
@@ -600,7 +602,7 @@ def CHALLENGER_KEYS: ["commit","failure_scenario","notes","verdict"];
       | ( [ $ledger_shas[]
             | select((type == "string") and (length > 0)) as $l
             | $extra_shas[]
-            | select((type == "string") and (length > ($l | length)) and startswith($l))
+            | select(same_ref(.; $l))
             | $l ] ) as $prefixed
       | ( ($exact + $prefixed) | unique ) as $collisions
       | if ($collisions | length) > 0
