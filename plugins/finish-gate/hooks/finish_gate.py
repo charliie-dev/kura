@@ -60,13 +60,14 @@ agent 接著二選一：用現有工具與授權當場查證或收尾，或在�
      已刪除」這種受詞子句裡的「已…」也不算；
    - 「符合／證實了我的推測」；
    - 命中後面（同一子句、10 個單位內，不跨過「但／不過／可是／然而」）接「：無」（未驗證：無、
-     還留著的分支：無）；只有標題而下一行是「無」；兩格的表格列第二格是「無」，而第一格只有命中
-     的說法，後面依序最多再接：並列的標記詞（以「與／和／及／或／跟」、頓號、逗號或斜線連接）、
-     「的」、「項目／事項／部分／地方／內容」或並列的 OBJ、冒號（「| 未驗證 | 無 |」「| 未驗證、
-     未實測： | 無 |」「| 還沒刪的分支和 worktree | 無 |」；「| 測試還沒跑 | 無 |」「| 未驗證：CI
-     還沒跑 | 無 |」的第一格還有別的字，那裡的「無」答的是別欄）。「無」也可以寫成「沒有／none／
-     N/A／0」，後面可以接句讀
-     或括號說明（未驗證：無（以上皆已實測））。下一行開頭只認清單、引用、表格、括號與粗體記號，
+     還留著的分支：無）；只有標題而下一行是「無」；兩格的表格列第二格是「無」，而第一格本身就是
+     標題（見下面「標題」，標點、空白與數字不算），或是名詞片語：以「的」加「項目／事項／部分／
+     地方／內容」、OBJ 或測試類的詞收尾，收尾的名詞可以用「與／和／及／或／跟」、頓號、逗號或
+     斜線並列，最後可以有冒號，片語裡沒有逗號、分號或冒號（「| 未驗證、未實測： | 無 |」「| 還沒
+     刪的分支和 worktree | 無 |」「| 還沒跑的測試 | 無 |」；「| 測試還沒跑 | 無 |」「| 分支 feat/x
+     還在 | 無 |」是完整的說法，那裡的「無」答的是別欄）。「無」也可以寫成「沒有／none／N/A／0」，
+     後面可以接句讀或括號說明（未驗證：無（以上皆已實測））。下一行開頭只認清單、引用、表格、括號
+     與粗體記號，
      「0」後面不能接數字，所以「10. …」「1.0.55 …」「0.5 秒」不是「無」，清單編號「0. …」
      「0) …」也不是；
    - 表格的表頭列：以直線開頭，而且下一行是分隔列（至少一條直線，每一格只有連字號，前後
@@ -520,28 +521,25 @@ def _own_match(bare: str, plain: str, name: str, pattern: re.Pattern, need, cuts
 
 
 _SEP = _AND + r"、,，/／"  # 並列用的連接字與記號
-_NOUN = r"(?:項目|事項|部分|地方|內容|" + _OBJ + r")"
-_CELL_TAIL = re.compile(
-    r"(?:[" + _SEP + r"]?" + _LW + r")*的?(?:" + _NOUN + r"(?:[" + _SEP + r"]?" + _NOUN + r")*)?[:：]?", re.I
-)
+_NOUN = r"(?:項目|事項|部分|地方|內容|" + _OBJ + r"|" + TEST.pattern + r")"
+# 名詞片語：不跨過逗號、分號或冒號，以「的」加並列的名詞收尾，最後可以有冒號
+_CELL_PHRASE = re.compile(r"[^，,；;：:。]*的" + _NOUN + r"(?:[" + _SEP + r"]?" + _NOUN + r")*[:：]?", re.I)
 
 
-def _bare_cell(cell: str, pattern: re.Pattern) -> bool:
-    """The cell is the matched words alone, maybe followed by more label words, 的, nouns and a colon."""
-    m = pattern.match(cell)
-    return bool(m) and bool(_CELL_TAIL.fullmatch(re.sub(r"[\s*_`]+", "", cell[m.end() :])))
+def _names_a_column(cell: str) -> bool:
+    """The cell names what the none answers: label words alone, as a heading, or a 的 noun phrase."""
+    return bool(
+        _HEAD_TAIL.fullmatch(_LETTERS.sub("", cell.replace(MASK, "x")))
+        or _CELL_PHRASE.fullmatch(re.sub(r"[\s*_`]+", "", cell))
+    )
 
 
 def classify(sent: str, first: bool) -> dict | None:
     """{"kind", "excused", "heading"} when the sentence is an unverified label or a leftover, else None."""
     plain, bare = masked(sent)
     cells = [c.strip() for c in re.split(r"[|｜]", bare) if c.strip()]
-    # 「| 未驗證 | 無 |」答的是第一格；第一格還有別的字（| 測試還沒跑 | 無 |），「無」答的是另一欄
-    if (
-        len(cells) == 2
-        and _NONE_CELL.fullmatch(cells[1])
-        and any(_bare_cell(cells[0], p) for _, p, _ in LABELS + LEFTS)
-    ):
+    # 「| 未驗證 | 無 |」答的是第一格；第一格是完整的說法時（| 測試還沒跑 | 無 |），「無」答的是另一欄
+    if len(cells) == 2 and _NONE_CELL.fullmatch(cells[1]) and _names_a_column(cells[0]):
         return None
     # a clause ends at any of these; looking back, the enumeration comma does not end it
     starts, hard_ends = [], []
