@@ -1,7 +1,7 @@
 ---
 name: review-rounds
 description: "Run independent review rounds on a diff before opening or merging a pull request: a fresh reviewer subagent each round, given the diff and context but not your conclusions; fix what it finds and repeat until a round finds nothing or five rounds are used. Use when the user asks for review rounds, a Fable review, 審查輪, 送審到全過, or when a standing rule requires review rounds before a PR. Do not use for GitHub Copilot's review of a PR (copilot-tools:review-loop), a multi-seat review report (pr-review), or reviewing an imp Contract (contract-review)."
-argument-hint: "What to review, e.g. \"main..HEAD\" or \"PR 12\"; optionally the reviewer model"
+argument-hint: "What to review, e.g. \"this branch against main\" or \"PR 12\"; optionally the reviewer model"
 ---
 
 # Review rounds
@@ -10,7 +10,7 @@ argument-hint: "What to review, e.g. \"main..HEAD\" or \"PR 12\"; optionally the
 
 ## 開始前
 
-1. **定範圍。** 把要審的內容寫成一個 git 範圍（`<base>..HEAD`、單一 commit，或 PR 的 base 與 head）。工作樹要乾淨：沒 commit 的改動審查者看不到。
+1. **定範圍。** 寫下 base 與 head（分支對它的 base、PR 的 base 與 head，或單一 commit）。diff 從 merge-base 取：`git diff <base>...HEAD`（三個點）；commit 清單用 `git log <base>..HEAD`（兩個點）；單一 commit 用 `git show <sha>`。不要給審查者 `git diff <base>..HEAD`：base 在分支建立後有新 commit 時，它會把那些 commit 反向列成這個分支刪掉的內容。工作樹要乾淨：沒 commit 的改動審查者看不到。
 2. **定審查模型。** 照使用者或專案規則指定的模型；規則寫 Fable 就用 Fable，不自行換成別的。Fable 要在 Agent 的 description 加 `<fable-ok: 理由>`。使用者沒指定、規則也沒寫時用 opus。
 3. **確認本地檢查是綠的。** 先跑專案自己的測試與 lint。審查輪用來找你沒想到的問題，不是代替測試。
 
@@ -19,8 +19,10 @@ argument-hint: "What to review, e.g. \"main..HEAD\" or \"PR 12\"; optionally the
 1. **派審查者。** 用 Agent 工具開一個新的 `general-purpose` subagent（不要用上一輪的，也不要 fork），照下面的範本寫 brief。只給範圍、背景與規範來源，不給你的結論、不給前幾輪的發現。會跑測試的審查者一次只派一位。
 
    ```text
-   You are an independent reviewer. Review <range> in <absolute repo path> before it becomes a pull
-   request. Do not modify anything in the repository; write only your report file.
+   You are an independent reviewer. Review a change in <absolute repo path> before it becomes a
+   pull request. The diff is `git diff <base>...HEAD` (three dots: from the merge base) and its
+   commits are `git log <base>..HEAD`. Do not modify anything in the repository; write only your
+   report file.
 
    What the change is: <two or three sentences: what it adds or fixes, where its stated behaviour
    is written (docs, docstring, tests)>.
@@ -41,7 +43,7 @@ argument-hint: "What to review, e.g. \"main..HEAD\" or \"PR 12\"; optionally the
 2. **讀報告，逐條查證。** 每條發現先自己重現，再決定：
    - 屬實 → 修。修 bug 時補一個沒修就會失敗的測試。
    - 不屬實 → 記下你重現的指令與結果，當作駁回的證據。不因為審查者說了就改。程式碼看起來像有問題其實沒有時，補一行說明原因的註解或一個測試，讓下一位審查者在 diff 裡看得到原因。
-   - 屬實但超出這次範圍 → 記到專案的 issue，並在最後回報。下一輪的 brief 在「What the change is」加一句範圍說明（`<X> is out of scope here, tracked in <issue>`）；這是範圍，不算把前一輪的發現交給審查者。
+   - 屬實但超出這次範圍 → 專案是使用者自己的 repo 時記成那個 repo 的 issue；不是使用者自己的 repo 時不開 issue，列在最後的回報裡給使用者決定。下一輪的 brief 在「What the change is」加一句範圍說明（`<X> is out of scope here`，有 issue 時接 `, tracked in <issue>`）；這是範圍，不算把前一輪的發現交給審查者。
 3. **重跑本地檢查，commit。** 一輪的修正一個 commit（或依邏輯拆開），不 amend 前面已審過的 commit。這一輪沒有任何修改就不 commit。
 4. **判斷要不要再一輪。** 這一輪 `FINDING_COUNT=0` 才算過；有 NIT 也不算過。沒過就回到第 1 步，派新的審查者看更新後的範圍。
 
@@ -56,4 +58,4 @@ argument-hint: "What to review, e.g. \"main..HEAD\" or \"PR 12\"; optionally the
 
 ## 回報
 
-結束時告訴使用者：用了幾輪；每輪幾條發現、修了哪些、駁回哪些（附證據）；記成 issue 的項目；最後一輪的結果。專案另有收尾規則（例如通過後還要做一輪註解或文件檢查）時照專案的做。
+結束時告訴使用者：用了幾輪；每輪幾條發現、修了哪些、駁回哪些（附證據）；範圍外的項目（記成 issue 的，與留給使用者決定的）；最後一輪的結果。專案另有收尾規則（例如通過後還要做一輪註解或文件檢查）時照專案的做。

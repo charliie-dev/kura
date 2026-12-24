@@ -15,7 +15,7 @@ argument-hint: "The tool to retire, and what replaces it if anything"
 | 類別 | 去哪裡找 |
 |---|---|
 | 執行檔與套件 | `command -v <tool>`；mise、Homebrew、nix／home-manager、npm 或 uv 的全域安裝 |
-| MCP server | 每個 agent 的 MCP 清單與範圍，例如 `claude mcp list`、`claude mcp get <name>`；其他 agent 的設定檔 |
+| MCP server | 每個 agent 的 MCP 清單與範圍，例如 `claude mcp list`、`claude mcp get <name>`；其他 agent 的設定檔。清單只列目前目錄看得到的範圍，在別的專案目錄用 local 範圍註冊的 server 不會出現，所以也直接搜設定檔：Claude Code 的 user 與 local 註冊在 `~/.claude.json`（設了 `CLAUDE_CONFIG_DIR` 時在該目錄內），project 範圍在各專案的 `.mcp.json` |
 | skill、plugin、agent 定義 | 各 agent 的 skills 目錄、plugin 清單、由套件管理器安裝的 skill |
 | agent 設定 | settings 檔裡提到它的 permissions、hooks、sandbox 允許清單、環境變數 |
 | 宣告式設定 | home-manager 或 dotfiles repo 裡的模組、套件清單、shell alias 與 function |
@@ -53,10 +53,12 @@ argument-hint: "The tool to retire, and what replaces it if anything"
 ## 4. 掃一遍殘留
 
 ```sh
-rg -i --hidden --no-ignore -L -l -g '!.git' '<tool>' <宣告式設定 repo> <各 agent 的設定目錄>
+rg -i --hidden --no-ignore -L -l -g '!.git' '<tool>' <宣告式設定 repo> <各 agent 的設定目錄> <設定目錄外的設定檔>
 ```
 
-`-L` 讓它跟著 symlink 走，用 symlink 掛進設定目錄的 skill 與設定檔才掃得到；`--no-ignore` 讓被 ignore 規則排除的本機設定檔（例如 `settings.local.json`）也掃得到；`-g '!.git'` 跳過版本庫內部，那裡的命中是 commit 歷史。對話紀錄與備份裡的命中是歷史，不用處理；設定、文件、記憶裡的命中要處理或說明為什麼留著。再跑一次第 1 步的 `command -v` 與 MCP 清單，確認它們回報找不到。
+設定目錄外的設定檔指放在家目錄的那些，例如 `~/.claude.json`。`-L` 讓它跟著 symlink 走，用 symlink 掛進設定目錄的 skill 與設定檔才掃得到；`--no-ignore` 讓被 ignore 規則排除的本機設定檔（例如 `settings.local.json`）也掃得到；`-g '!.git'` 跳過版本庫內部，那裡的命中是 commit 歷史。樣式是不分大小寫的子字串：工具名稱很短或是常見字串時加 `-w` 只比對整個字，還是太多就改搜它的設定鍵或路徑。
+
+對話紀錄與備份裡的命中是歷史，不用處理；設定、文件、記憶裡的命中要處理或說明為什麼留著。再跑一次第 1 步的 `command -v` 與 MCP 清單，確認它們回報找不到；MCP 清單看不到別的專案的 local 範圍，那一部分以這次掃描為準。
 
 ## 5. 回報
 
