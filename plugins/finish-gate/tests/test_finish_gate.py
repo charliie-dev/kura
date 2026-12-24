@@ -768,7 +768,6 @@ class Detection(unittest.TestCase):
             ("negations before a label", "無或" * (size // 2 - 8) + "未驗證。"),
         ]
         replies = [(name, "\n".join(f"{i:05d}{line}"[:size] for i in range(finish_gate.MAX_TEXT // size))) for name, line in lines]
-        keys = ["token", "password", "authorization"] * 4
         replies += [
             ("rule lines of spaces", ("| 未驗證 |\n" + " " * 1990 + "---" + " " * 1990 + "x\n") * 2),
             ("numbered headings", "\n".join(f"{i}. 推論" for i in range(1, 22000))),
@@ -777,21 +776,12 @@ class Detection(unittest.TestCase):
             ("headings that are also excused items", "\n".join(f"- 甲：等你。{i} 未驗證" for i in range(13000))),
             # the line after a bare heading is checked for a "none": here it is a long run of spaces
             ("headings over lines of spaces", "\n".join(f"{i} 未驗證\n- " + " " * 3990 + "x" for i in range(48))),
-            # spaces after a key and no value: 0.36 s a logged sentence before the fix in _KEY_END
-            ("spaces after a key", "\n".join(f"{i}這點我還沒驗證，{k}:{' ' * 3900}甲。" for i, k in enumerate(keys))),
         ]
         for name, reply in replies:
             with self.subTest(name=name):
                 started = time.monotonic()
-                found = finish_gate.scan(reply)
+                finish_gate.scan(reply)
                 self.assertLess(time.monotonic() - started, 5.0)
-                # main() writes up to MAX_ITEMS listed and MAX_ITEMS excused sentences to the log
-                logged = [f for f in found if not f["excused"]][: finish_gate.MAX_ITEMS]
-                logged += [f for f in found if f["excused"]][: finish_gate.MAX_ITEMS]
-                started = time.monotonic()
-                for f in logged:
-                    finish_gate._logged(f["line"], f["span"], f["at"])
-                self.assertLess(time.monotonic() - started, 1.0)
         # a line stripped of its quote characters is still read
         self.assertEqual(kinds("「" * 300 + BAD), [("label", False)])
         # only the first MAX_MATCHES matches of a pattern are examined
@@ -1118,72 +1108,21 @@ class Blocks(Base):
         self.assertEqual(self.listed(out), ["這點我還沒驗證。"])
         self.assertEqual(self.last()["items"], ["這點我還沒驗證。"])
 
-    def test_credentials_reach_the_agent_but_not_the_log(self):
+    def test_log_keeps_only_the_non_ascii_text_of_a_sentence(self):
         secret = "ghp_" + "a1B2" * 9
         bad = f"新的 token={secret} 我還沒驗證。"
-        flags = "用 `mysql --password hunter2 -u bob:pw9` 連線，**api_key**: abc123，我還沒驗證。"
-        # a key and its separator inside inline code: the closing backtick does not start a value
-        field = "密碼放在 `password:` 欄位，我還沒驗證。"
-        # a *** written in the reply is bold, not a hidden value: the value after it is hidden
-        literal = "secret: *** omega9，我還沒驗證。"
-        excused = f"用 https://bot:{secret}@github.com 推送這點還沒驗證，等你確認。"
-        out = self.stop(bad + flags + field + literal + excused)
-        self.assertIn(f"- {bad}\n", out["reason"])
-        self.assertEqual(
-            self.last()["items"],
-            [
-                "新的 token=*** 我還沒驗證。",
-                "用 `mysql --password *** -u bob:***` 連線，**api_key**: ***，我還沒驗證。",
-                field,
-                "secret: *** ***，我還沒驗證。",
-            ],
-        )
-        self.assertEqual(self.last()["excused"], ["用 https://***@github.com 推送這點還沒驗證，等你確認。"])
-        log = self.log.read_text(encoding="utf-8")
-        for value in ("a1B2", "hunter2", "pw9", "abc123", "omega9"):
-            self.assertNotIn(value, log)
-
-    def test_log_hides_a_header_value_up_to_the_next_non_ascii_character(self):
-        quoted = 'authorization="alpha beta gamma"，甲案我還沒驗證。'
-        digest = 'Authorization: Digest username="alice", nonce="demo", response="0011aabb"，乙案我還沒驗證。'
-        spaced = "Cookie: theme=light ; sid=SESSION_VALUE，丙案我還沒驗證。"
-        # the words after a header in the same run of ASCII characters are hidden with it
-        curl = '用 `curl -H "Cookie: PREF=f1=5&tz=(8); sid=OTHER_VALUE" https://x` 測過，我還沒驗證。'
-        # the URL rule hides a:b too: the header rule reads the line as written, so it does not stop there
-        nested = "Cookie: redirect=https://a:b@x; sid=NESTED_VALUE，丁案我還沒驗證。"
-        # token ends the value of password, and its own separator comes after that value
-        swallowed = "password: token：SWALLOWED，戊案我還沒驗證。"
-        reply = quoted + digest + spaced + curl + nested + swallowed
-        self.assertIsNone(self.stop(reply, env={"FINISH_GATE_MODE": "log"}))
-        self.assertEqual(
-            self.last()["items"],
-            [
-                "authorization=***，甲案我還沒驗證。",
-                "Authorization: ***，乙案我還沒驗證。",
-                "Cookie: ***，丙案我還沒驗證。",
-                '用 `curl -H "Cookie: *** 測過，我還沒驗證。',
-                "Cookie: ***，丁案我還沒驗證。",
-                "password: ***：***，戊案我還沒驗證。",
-            ],
-        )
-
-    def test_log_hides_a_credential_that_the_split_or_the_cut_divides(self):
-        secret = "ghp_" + "a1B2" * 9
-        # the "! " and "? " in these values end a sentence: the flagged half has no key before it
-        double = 'password="alpha\\"! swordfish delta"，甲案我還沒驗證。'
-        single = "token='beta? gamma'，乙案我還沒驗證。"
-        # the 240-character cut starts inside the token: a mask applied after the cut misses its tail
+        left = "本機 ~/.config/nvim 還停在 `ci/cron-app-token` 分支，還沒切回 main。"
+        # the 240-character cut starts inside the token: its tail has no prefix that a pattern could know
         cut = "甲" * 300 + "，" + secret + "乙" * 45 + "，我還沒驗證，" + "丙" * 200 + "。"
-        # a line with more than MAX_QUOTES quote characters is matched without them; the log keeps them
-        crowded = "{" + ",".join(f'"k{i}":"v"' for i in range(101)) + ',"password":"alpha swordfish delta"}，我還沒驗證。'
-        self.assertIsNone(self.stop(double + single + cut + "\n" + crowded, env={"FINISH_GATE_MODE": "log"}))
+        excused = f"用 https://bot:{secret}@github.com 推送這點還沒驗證，等你確認。"
+        out = self.stop(bad + left + cut + excused)
+        self.assertIn(f"- {bad}\n", out["reason"])  # the agent is shown its own words
         items = self.last()["items"]
-        self.assertEqual(items[:2], ["***，甲案我還沒驗證。", "***，乙案我還沒驗證。"])
-        self.assertEqual(len(items), 4)
-        self.assertTrue(items[3].endswith('"password":***}，我還沒驗證。'), items[3])
-        log = self.log.read_text(encoding="utf-8")
-        for value in ("swordfish", "gamma", "a1B2"):
-            self.assertNotIn(value, log)
+        self.assertEqual(items[:2], ["新的 *** 我還沒驗證。", "本機 *** 還停在 *** 分支，還沒切回 ***。"])
+        self.assertEqual(self.last()["excused"], ["用 *** 推送這點還沒驗證，等你確認。"])
+        for text in items + self.last()["excused"]:
+            self.assertRegex(text, r"\A(?:[^\x21-\x7e]|\*\*\*)*\Z")
+        self.assertEqual(len(items), 3)
 
     def test_output_survives_a_lone_surrogate_and_a_c_locale(self):
         raw = json.dumps({"session_id": "s1", "hook_event_name": "Stop", "last_assistant_message": "X" + BAD})
@@ -1424,7 +1363,7 @@ class Passes(Base):
         msg = "帶憑證的實際呼叫還沒驗證，我拿不到 API key。"
         self.assertIsNone(self.stop(msg))
         self.assertEqual(self.last()["action"], "pass")
-        self.assertEqual(self.last()["excused"], [msg])
+        self.assertEqual(self.last()["excused"], ["帶憑證的實際呼叫還沒驗證，我拿不到 ***。"])
 
     def test_skips(self):
         self.assertIsNone(self.stop(BAD, background_tasks=[{"id": "t", "type": "shell", "status": "running"}]))

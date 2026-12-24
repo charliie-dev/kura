@@ -105,8 +105,7 @@ agent 接著二選一：用現有工具與授權當場查證或收尾，或在�
    - 也會攔到「談論」這些說法的文字（轉述別人的話、給 subagent 的交辦、草稿）。同一行內成對的
      引號（「」『』“”‘’""）與行內程式碼（單或雙反引號）、以及程式碼區塊裡的文字不拿來比對；
      程式碼區塊所在的引用或清單項目一結束，後面的文字就照樣比對；區塊仍等自己的收尾圍欄，
-     在那之前的圍欄行不開新的區塊。一行的引號字元超過 MAX_QUOTES 時不配對，引號裡的字照比；
-     這只影響比對，寫 log 的遮罩看的仍是帶引號的原文。
+     在那之前的圍欄行不開新的區塊。一行的引號字元超過 MAX_QUOTES 時不配對，引號裡的字照比。
    - 不判斷 agent 做不做得到，那由 agent 自己回答；本 gate 只保證列出的句子被它看過一次。
    - 卡點只看說法，不看它是不是推論的內容：「我推論是 token 過期後…，這點未驗證」的「token
      過期」也算卡點，這種句子不擋。
@@ -119,8 +118,8 @@ agent 接著二選一：用現有工具與授權當場查證或收尾，或在�
    對寫入該目錄一律 ask）：
    | Locked | 本檔與 tests（kura plugins/finish-gate，裝在 agent 的 plugin cache） |
    | Editable | agent 的回覆 |
-   | Append-only | <state>/finish-gate/log.jsonl：Stop 事件的判定各一行，含列出與被放過的句子（認得出的
-   |             | 憑證已遮掉） |
+   | Append-only | <state>/finish-gate/log.jsonl：Stop 事件的判定各一行，含列出與被放過的句子（只留
+   |             | 非 ASCII 的字） |
    | Human-controlled | plugin 啟用設定、<state>/finish-gate.disabled、env FINISH_GATE_MODE、
    |                  | env FINISH_GATE_TOTAL_CAP（0 等於不擋） |
    狀態：<state>/finish-gate/<session>.json（本輪列過的句子鍵與擋的次數）。新一輪沒被擋就刪除，
@@ -135,15 +134,11 @@ agent 接著二選一：用現有工具與授權當場查證或收尾，或在�
    LOG_LIMIT 才寫，所以每個檔最多是 LOG_LIMIT 加上最後寫進去的幾行（同時結束的 session 各
    一行），兩個檔合計約 LOG_LIMIT 的兩倍。回覆與 session id 裡的控制字元、雙向文字、行分隔
    符號在比對與記錄之前就去掉，所以不會進到列回給 agent 的句子與 log。
-   寫進 log 的句子先遮掉認得出的憑證。遮罩對原文的整行做，在斷句與截成 240 字之前，所以一個
-   值被斷句或截斷切開時，log 不會留下其中一段（那一句只剩 ***，前面的名稱在另一句）。認得的寫法
-   涵蓋 agent-guard 的 mask_secrets：網址裡的帳密、Bearer／Basic／Digest 後面的值、名稱含
-   token、password、secret、api_key 等字的 key=value 或 key: value（名稱可加粗或加引號）、
-   --password x、["--token", "x"]、-u user:pass，以及 ghp_、github_pat_、sk-、xoxb-、AKIA
-   這類前綴的金鑰。值只認 ASCII，加了引號可含空白，但引號要在 200 字內收尾。Authorization 與
-   Cookie（含 Set-Cookie）這類標頭的值不解析格式，從分隔符號遮到下一個非 ASCII 字元或行尾，同
-   一段裡標頭後面的英文（例如 curl 指令的網址）也一起遮掉。別的寫法照原文寫入。列回給 agent
-   的句子不遮，那是它剛寫在回覆裡的字。
+   寫進 log 的句子只留非 ASCII 的字：看得見的 ASCII 字元連同夾在中間的空白，每一段換成 ***。
+   gate 不辨認憑證的格式，所以用 ASCII 寫的憑證和網址、路徑、指令一樣進不了 log。句型本身是
+   中文，命中的說法還看得到；它講的對象（路徑、分支名、指令）要用那一行的 session 與 ts 到
+   Claude Code 的 transcript 看原句。非 ASCII 的字不遮，用中文寫的密碼會照原文寫入。列回給
+   agent 的句子不遮，那是它剛寫在回覆裡的字。
    沒有 log 的情況：sentinel 停用、非 Stop 事件、內部錯誤、<state>/finish-gate 不是可用的目錄、
    log.jsonl 不是自己的一般檔、log 滿了而 log.jsonl.1 是目錄（無法改名）或鎖等不到。skip-* 不掃
    回覆，所以那幾行沒有句子。
@@ -208,7 +203,7 @@ MAX_SEEN = 200  # 狀態檔最多記幾個句子鍵
 MAX_STATE = 16_384  # 狀態檔讀回的位元組上限
 MAX_TEXT = 200_000  # 只看回覆最後這麼多字元
 MAX_LINE = 4_000  # 一行只看前這麼多字元
-MAX_QUOTES = 200  # 一行的引號字元超過這個數就不做引號配對（避免平方時間）；寫 log 的遮罩不受影響
+MAX_QUOTES = 200  # 一行的引號字元超過這個數就不做引號配對（避免平方時間）
 MAX_MATCHES = 20  # 一句裡每種句型只看前幾個命中
 SPAN = 200  # 命中前後各看這麼多字元找否定、回指與完成的說法
 LOG_LIMIT = 512 * 1024  # log 超過這個大小就改名成 log.jsonl.1，從新檔寫起
@@ -413,8 +408,7 @@ _QUOTE_CHARS = "「『“‘\"`"
 _NO_QUOTES = {ord(c): " " for c in _QUOTE_CHARS}
 QUOTED = re.compile(r"「[^」\n]*」|『[^』\n]*』|“[^”\n]*”|‘[^’\n]*’|\"[^\"\n]*\"|``(?:[^`\n]|`(?!`))*``|`[^`\n]*`")
 # 一句＝到「。！？」或後面接空白、行尾的半形 ! ? 為止；分號不斷句。成對的引號與行內程式碼
-# 整段算在句子裡，裡面的標點不斷句。斷句只決定比對的範圍：寫 log 的遮罩在斷句之前、對整行做
-# （見 _logged），一個值被斷成兩句也不會漏出來。
+# 整段算在句子裡，裡面的標點不斷句。
 _SENT = re.compile(
     r"(?:「[^」\n]*」|『[^』\n]*』|“[^”\n]*”|‘[^’\n]*’|\"[^\"\n]*\"|``(?:[^`\n]|`(?!`))*``|`[^`\n]*`"
     r"|[^。！？!?]|[!?](?!\s|$))+(?:[。！？]|[!?](?=\s|$))?"
@@ -488,13 +482,9 @@ def _fence_step(fence: Fence | None, line: str) -> tuple[Fence | None, bool]:
     return None, False
 
 
-def prose_lines(text: str) -> tuple[list[str], list[str]]:
-    """Non-empty lines outside fenced code among the whole lines of the last MAX_TEXT characters, cut to MAX_LINE.
-
-    (lines, written): the patterns read lines; written[i] is lines[i] as the reply has it, of the same
-    length. They differ only for a line that lost its quote characters, and the log is cut from written."""
+def prose_lines(text: str) -> list[str]:
+    """Non-empty lines outside fenced code among the whole lines of the last MAX_TEXT characters, cut to MAX_LINE."""
     out: list[str] = []
-    written: list[str] = []
     fence: Fence | None = None
     tail = text
     if len(text) > MAX_TEXT:
@@ -513,22 +503,15 @@ def prose_lines(text: str) -> tuple[list[str], list[str]]:
         fence, fenced = _fence_step(fence, line)
         if fenced or (fence is not None and fence[4]) or not line.strip():
             continue
-        written.append(line)
         if sum(line.count(c) for c in _QUOTE_CHARS) > MAX_QUOTES:
             line = line.translate(_NO_QUOTES)  # too many to pair in linear time: read as plain words
         out.append(line)
-    return out, written
-
-
-def sentence_spans(line: str) -> list[tuple[int, int]]:
-    """(start, end) of each sentence of line; a quoted span stays whole even with sentence punctuation inside."""
-    out = []
-    for m in _SENT.finditer(line):
-        text = m.group(0)
-        start, end = m.end() - len(text.lstrip()), m.start() + len(text.rstrip())
-        if start < end:
-            out.append((start, end))
     return out
+
+
+def sentences(line: str) -> list[str]:
+    """Sentences of one line; a quoted span stays whole even with sentence punctuation inside."""
+    return [m.group(0).strip() for m in _SENT.finditer(line) if m.group(0).strip()]
 
 
 def masked(sent: str) -> tuple[str, str]:
@@ -648,108 +631,26 @@ def classify(sent: str, first: bool) -> dict | None:
     return {"kind": kind, "excused": bool(EXCUSE.search("".join(rest))), "heading": heading, "at": hit.start()}
 
 
-# 改寫自 agent-guard 的 mask_secrets：plugin 各自安裝，不能跨 plugin import。中文句子裡值後面
-# 常直接接中文字或全形標點，所以值只取 ASCII。\b 與 {0,40} 讓一長串英數不在每個字元重試，
-# 比對維持線性。
-_SECRET_KEY = (
-    r"(?:pass(?:word|wd|phrase)?|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key"
-    r"|credential|authorization|auth(?!or)|cookie|session[_-]?id)"
-)
-_NOT_ASCII = r"\x00-\x20\x7f-\U0010ffff"  # 放進 [^…]：空白、控制字元與非 ASCII 字元
-_NOT_TEXT = r"\x00-\x1f\x7f-\U0010ffff"  # 同上但留下空白：引號裡的值可含空白
-_ASCII_RUN = r"[^" + _NOT_ASCII + r"'\"`,;&|)}]+"
-# 引號裡的值要在 200 字內收尾而且只有 ASCII；沒收尾的引號只遮後面那串 ASCII。所以寫成行內程式碼
-# 的 `password:` 之後，收尾的反引號不會被當成值的開頭，把句子遮到句末。
-_VALUE = (
-    r"(?:\"(?:\\.|[^\"\\" + _NOT_TEXT + r"]){0,200}\"|'(?:\\.|[^'\\" + _NOT_TEXT + r"]){0,200}'"
-    r"|`[^`" + _NOT_TEXT + r"]{0,200}`|[\"'`]?" + _ASCII_RUN + ")"
-)
-# 名稱與等號、冒號之間可有粗體、行內程式碼或引號的標記（**password**: x、"token": x）。冒號後面
-# 的標記組至少要有一個記號：兩段可空的空白緊鄰時，一長串空白會讓比對回溯成平方時間。
-_KEY_END = r"[*_`'\"]{0,3}\s*[=:：]\s*(?:[*_]{1,3}\s*)?"
-# 遮掉的字元先各換成一個它，寫 log 時才把連續的一段換成 ***。一個字元換一個，遮完的行和原來
-# 一樣長，句子的位置照舊。每條規則讀的都是原文，不是別條規則遮過的結果，所以沒有哪一條會停在
-# 別條遮掉的地方（Cookie: r=https://a:b@x; sid=… 的網址帳密不會截斷標頭規則），規則的順序也不影響結果。
-_HIDDEN = "\ue000"
-_HIDDEN_RUN = re.compile(_HIDDEN + "+")
-# 一個值的尾端可以是同一條規則的另一個名稱，它的分隔符號在這個值後面（password: token：y 的
-# token、secret=xauth：y 的 auth）。所以命中之後，從值的尾端往回這麼多字元再找一次。更前面的名稱
-# 不必重找：它的分隔符號落在這個值裡，值不會超出已經遮掉的範圍。202 是加了引號的值連同兩個引號的
-# 長度上限；沒加引號時，名稱到值的尾端不超過 100 字。
-_RESCAN = 202
-# 每條規則的第 1 組是留下的開頭（名稱與分隔符號），其餘比對到的字都遮掉
-_SECRETS = (
-    re.compile(r"\b(\w+://)[^" + _NOT_ASCII + r"/:@'\"]+(?::[^" + _NOT_ASCII + r"/@'\"]*)?(?=@)", re.ASCII),
-    # 標頭（Authorization、Cookie、Set-Cookie）的值不解析格式：Digest 的參數、多組 cookie 與加了引號的值
-    # 都有空白、逗號、分號或引號。從分隔符號遮到下一個非 ASCII 字元或行尾前最後一個看得見的字，同一段裡
-    # 標頭後面的字（例如 curl 的網址）也一起遮掉。
-    re.compile(
-        r"((?:authorization|cookie)[\w-]{0,40}[*_`'\"]{0,3}\s*[=:：][\t ]*)[\x21-\x7e](?:[\t\x20-\x7e]*[\x21-\x7e])?",
-        re.ASCII | re.I,
-    ),
-    re.compile(r"\b((?:Bearer|Basic|Digest)\s+)[\w.~+/-]+=*", re.ASCII),
-    re.compile(r"(" + _SECRET_KEY + r"[\w-]{0,40}" + _KEY_END + ")" + _VALUE, re.ASCII | re.I),
-    # --password x
-    re.compile(r"((?<![\w-])--[\w-]{0,40}?" + _SECRET_KEY + r"[\w-]{0,40}\s+)(?!-)" + _VALUE, re.ASCII | re.I),
-    # ["--token", "x"]
-    re.compile(r"(([\"'])--?[\w-]{0,40}?" + _SECRET_KEY + r"[\w-]{0,40}\2\s*,\s*)" + _VALUE, re.ASCII | re.I),
-    # curl -u user:pass、--user 'user:pass'
-    re.compile(
-        r"((?<![\w-])(?:-u\s*|--user[=\s]+)(?:([\"'])[^:\"']+|[^" + _NOT_ASCII + r":\"']+):)"
-        r"(?(2)[^\"']*|[^" + _NOT_ASCII + r"\"'`]+)",
-        re.ASCII,
-    ),
-    re.compile(
-        r"\b()(?:(?:sk|pk|gh[pousr]|xox[abprs])[-_][\w-]{16,}|github_pat_\w{16,}|AKIA[0-9A-Z]{16}\b)", re.ASCII
-    ),
-)
-
-
-def _hide_secrets(text: str) -> str:
-    """text with each character of a recognised credential replaced by _HIDDEN: the length does not change.
-
-    Every rule reads text as written, and the result hides what any rule matched."""
-    out = list(text)
-    for pattern in _SECRETS:
-        pos = 0
-        while (m := pattern.search(text, pos)) is not None:
-            out[m.end(1) : m.end()] = _HIDDEN * (m.end() - m.end(1))
-            pos = max(m.end(1), m.end() - _RESCAN, m.start() + 1)  # a key at the end of this value
-    return "".join(out)
-
-
-def _index(sent: str, at: int) -> int:
-    """The index in sent of index at of its masked text, which has no emphasis marks."""
+def _excerpt(sent: str, at: int) -> str:
+    """At most 240 characters of sent that hold the match starting at index at of the masked text."""
+    if len(sent) <= 240:
+        return sent
     i, kept = 0, 0
-    for i, ch in enumerate(sent):
+    for i, ch in enumerate(sent):  # the masked text has no emphasis marks: map its index back to sent
         if ch != "*":
             if kept == at:
                 break
             kept += 1
-    return i
-
-
-def _cut(sent: str, i: int) -> str:
-    """At most 240 characters of sent that hold index i."""
-    if len(sent) <= 240:
-        return sent
     start = max(0, min(i - 80, len(sent) - 240))
     return sent[:240] if start == 0 else "…" + sent[start + 1 : start + 240]
 
 
-def _excerpt(sent: str, at: int) -> str:
-    """At most 240 characters of sent that hold the match starting at index at of the masked text."""
-    return sent if len(sent) <= 240 else _cut(sent, _index(sent, at))
+_ASCII_RUN = re.compile(r"[\x21-\x7e]+(?:[\t ]+[\x21-\x7e]+)*")
 
 
-def _logged(line: str, span: tuple[int, int], at: int) -> str:
-    """The sentence at span of line as the log keeps it, cut like _excerpt.
-
-    Credentials are hidden in the whole line first. So a value that the sentence split or the
-    240-character cut divides does not leave a part in the log."""
-    i = _index(line[span[0] : span[1]], at)
-    hidden = _hide_secrets(line)[span[0] : span[1]]
-    return _cut(_HIDDEN_RUN.sub("***", hidden), len(_HIDDEN_RUN.sub("***", hidden[:i])))
+def _for_log(text: str) -> str:
+    """text as the log keeps it: each run of ASCII characters is ***, so no credential in ASCII gets in."""
+    return _ASCII_RUN.sub("***", text)
 
 
 def _excused_runs(lines: list[str]) -> list[bool]:
@@ -768,20 +669,17 @@ def _excused_runs(lines: list[str]) -> list[bool]:
 
 
 def scan(text: str) -> list[dict]:
-    """Flagged sentences: [{"kind": label|leftover, "text", "key", "excused", "line", "span", "at"}].
-
-    text is the sentence for the agent; line[span[0]:span[1]] is the same sentence as the reply has it."""
+    """Flagged sentences: [{"kind": label|leftover, "text", "key", "excused"}]."""
     out: list[dict] = []
     index: dict[str, int] = {}  # a sentence's entry in out; a repeat is judged again where it stands
-    lines, written = prose_lines(text or "")
+    lines = prose_lines(text or "")
     runs: list[bool] | None = None  # built on the first bare heading, then reused
     for n, line in enumerate(lines):
         nxt = lines[n + 1] if n + 1 < len(lines) else ""
         if _TABLE_ROW.match(line) and _table_rule(nxt):
             continue  # a table's header row names columns, it claims nothing
-        parts = sentence_spans(line)
-        for k, span in enumerate(parts):
-            sent = line[span[0] : span[1]]
+        parts = sentences(line)
+        for k, sent in enumerate(parts):
             found = classify(sent, k == 0)
             if not found:
                 continue
@@ -801,7 +699,7 @@ def scan(text: str) -> list[dict]:
             # digits, spaces and punctuation do not make a sentence new to an agent that saw it
             key = hashlib.sha256(re.sub(r"[\s\d\W_]+", "", sent).encode("utf-8", "replace")).hexdigest()[:12]
             at = found.pop("at")
-            out.append({**found, "text": _excerpt(sent, at), "key": key, "line": written[n], "span": span, "at": at})
+            out.append({**found, "text": _excerpt(sent, at), "key": key})
     return out
 
 
@@ -993,9 +891,9 @@ def main() -> int:
                 "action": action,
                 "mode": mode,
                 "session": session,
-                "items": [_logged(f["line"], f["span"], f["at"]) for f in res["items"]],
+                "items": [_for_log(f["text"]) for f in res["items"]],
                 "more": res["more"],
-                "excused": [_logged(f["line"], f["span"], f["at"]) for f in res["excused"][:MAX_ITEMS]],
+                "excused": [_for_log(f["text"]) for f in res["excused"][:MAX_ITEMS]],
                 "ts": int(time.time()),
             }
         )
