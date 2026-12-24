@@ -986,7 +986,7 @@ class Base(unittest.TestCase):
         self.assertEqual(r.returncode, 0)
         return json.loads(r.stdout) if r.stdout.strip() else None
 
-    def stop(self, msg, active=False, session="s1", env=None, **extra):
+    def stop(self, msg, active=False, session="s1", env=None, timeout=20, **extra):
         payload = {
             "session_id": session,
             "hook_event_name": "Stop",
@@ -995,7 +995,7 @@ class Base(unittest.TestCase):
             "last_assistant_message": msg,
             **extra,
         }
-        return self.run_raw(json.dumps(payload), env)
+        return self.run_raw(json.dumps(payload), env, timeout)
 
     @property
     def gate(self) -> Path:
