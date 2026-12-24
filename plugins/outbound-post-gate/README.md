@@ -1,8 +1,8 @@
 # outbound-post-gate
 
 Asks before a `gh` command posts text that names one of your private terms to a repository outside
-your own owners. It covers `gh issue`, `gh pr`, `gh release`, `gh gist` and write calls of
-`gh api`. A private term opens a dialog that shows what matched and where the post would go, and
+your own owners. It covers `gh issue`, `gh pr`, `gh discussion`, `gh release`, `gh gist` and write
+calls of `gh api`. A private term opens a dialog that shows what matched and where the post would go, and
 you decide. Text the gate cannot read before the command runs is sent back to the agent to rewrite,
 without a dialog.
 
@@ -46,15 +46,17 @@ keep: nothing in this plugin carries private names.
 
 A command with several posts is judged as a whole: one unreadable post to an outside target
 denies it, and otherwise a single dialog lists every target with the terms found there.
-`--web`, `gh pr create --dry-run` and `--help` post nothing and pass.
+`--web` on `create` and `comment` of an issue or pull request, `gh pr create --dry-run` and `--help`
+post nothing and pass.
 
 The target is the first of these that the command gives: the owner in the path of a `gh api` call
-(`repos/<owner>/…`, `orgs/<owner>/…`; `gists` is a gist); an issue or pull request URL given as
-the argument of a subcommand other than `create`; `-R/--repo`; `GH_REPO` (set in front of the command, exported earlier in it, or in
+(`repos/<owner>/…`, `orgs/<owner>/…`; `gists` is a gist); an issue, pull request or discussion URL
+given as the argument of a subcommand other than `create`; `-R/--repo`; `GH_REPO` (set in front of the command, exported earlier in it, or in
 the environment); the git remotes of the directory gh runs in, which is the session's working
 directory moved by any literal `cd` in the command. A remote owned by someone else makes it an
 outside target; a `cd` to a path that is not literal, or a `gh api` path outside `repos/` and
-`orgs/`, makes it unknown.
+`orgs/`, makes it unknown. So does an argument that is only a variable (`gh pr comment "$PR"`) in a
+repository of your own when no `-R` or `GH_REPO` is given, since it may hold a URL.
 
 The text is the gh command's own words, except the path of a body file, and whatever it is fed:
 
@@ -66,6 +68,9 @@ The text is the gh command's own words, except the path of a body file, and what
   `$TMPDIR` and `$PWD`, which are taken from the hook's own environment and directory;
 - a file the same command writes with `cat`/`tee` from a heredoc or from a readable file, also
   when its path is held in a variable such as `B=$(mktemp)`.
+
+Every field of a `gh api` write counts as text, `-f commit_id="$(git rev-parse HEAD)"` included, and
+a method that is a variable counts as a write when there are fields.
 
 Text cannot be read when it comes from another program's output (a pipe, `$(…)`, backticks), from
 any other variable, from `"$@"` or an array, from `--fill` (unless `--title` and a body are
@@ -80,12 +85,15 @@ for an outside target: write the file in one command and post it in the next.
   API, GitHub MCP tools, and `gh` behind an alias of your own, `eval`, `bash -c`, `xargs` or a
   script are not. The body of a function defined in the command is read, but not with the
   arguments it is called with. Release assets are not read.
+- Other gh subcommands that send text (`gh repo edit --description`, `gh label create`,
+  `gh project item-create`, `gh workflow run -f`) are not checked.
 - Short flags written together (`-ab`, `-df`) are not taken apart.
 - If the command runs in a sandbox whose `$TMPDIR` differs from the hook's, a body file named
   through `$TMPDIR` is not found (or a file of the same name elsewhere is read); name it by its
   absolute path.
-- A command the parser cannot read is searched as a whole instead: a private term asks, nothing is
-  denied, and a line of documentation that looks like a gh post counts as one.
+- A command the parser cannot read, or whose heredoc holds a line that only resembles its delimiter
+  (an indented `EOF`), is searched as a whole instead: a private term asks, nothing is denied, and a
+  line of documentation that looks like a gh post counts as one.
 - `gh api graphql` is not checked: a mutation names its target by node id.
 - A fork cloned without an `upstream` remote looks like your own repository, although
   `gh pr create` resolves the parent over the network.

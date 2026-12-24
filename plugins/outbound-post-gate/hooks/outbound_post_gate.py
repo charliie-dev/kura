@@ -1,6 +1,6 @@
 """對外貼文把關（PreToolUse: Bash）。
 
-`gh` 指令要在「使用者自己的 owner 以外」的 repository 貼出文字（issue、PR、review、release notes、
+`gh` 指令要在「使用者自己的 owner 以外」的 repository 貼出文字（issue、PR、review、discussion、release notes、
 gist、`gh api` 寫入），而那段文字含使用者設定檔列出的私有字樣，就回 ask；目標確定是外部而文字在
 執行前讀不到，就 deny 並要求改成讀得到的寫法。
 私有字樣與自己的 owner 只來自使用者的設定檔（見 plugin 目錄的 terms.example.toml）；沒有設定檔時
@@ -20,7 +20,8 @@ gist、`gh api` 寫入），而那段文字含使用者設定檔列出的私有�
   當成指令；遇到這種情況，內容改走 Write／Edit 落檔。
 - 明文不承諾：
   1. 不看 `gh` 以外的出口：`git push` 的 commit message、`curl` 打 GitHub API、GitHub MCP 工具。
-     `gh release` 上傳的 asset 檔案也不讀。
+     `gh release` 上傳的 asset 檔案也不讀。其他會送出文字的 gh 子指令（`gh repo edit --description`、
+     `gh label create`、`gh project item-create`、`gh workflow run -f` 等）也不看。
   2. 只用本機資訊判斷目標：當引數給的 issue／PR URL、`-R/--repo`、`GH_REPO`（同一個指令裡的前置指派或
      `export`，或 hook 自己的環境變數）、`gh api` 的路徑、執行時工作目錄（payload 的 cwd 加上指令裡
      的字面 `cd`）的 git remote。先前的 Bash 呼叫 export 的 `GH_REPO` 看不到。fork 的 clone 若沒有
@@ -42,7 +43,11 @@ gist、`gh api` 寫入），而那段文字含使用者設定檔列出的私有�
     `--notes-from-tag`、標題或內文裡查不出值的變數或命令替換、讀不到或同一個指令才產生的檔案）
     → deny，訊息要 agent 改成讀得到的寫法重送；不問使用者。回放 2026-11-24 起一個月的真實 gh 指令
     時，這一格若用 ask 會問 59 次而字樣命中 0 次，所以改成由 agent 自己重寫。
-  - 目標判不出來（變數、判不出的工作目錄）：有字樣 → ask；讀不到或沒有字樣 → 放行。
+  - 目標判不出來（變數、判不出的工作目錄；沒寫 `-R` 而 issue／PR 引數整個是變數，它可能是別處的
+    URL）：有字樣 → ask；讀不到或沒有字樣 → 放行。
+  - `gh api` 的方法判不出來（`-X "$M"`）而帶有欄位或 `--input` → 當成寫入。`gh api` 的每個欄位都算
+    內文，所以 `-f commit_id="$(git rev-parse HEAD)"` 這種值也算讀不到。
+  - 語法樹的 heredoc 結尾和 shell 認定的不同（內文有縮排的結束符之類）→ 當成解析失敗，整段比對。
   - 一個指令有多則貼文時整體判決：任何一則是外部且讀不到 → deny（先改成讀得到，字樣之後才問）；
     否則把每一則命中的目標與字樣列在同一個 ask。
 - Codex 沒有 ask：runner 在提示型 gate 下會讓 ask 通過，所以字樣命中在 Codex 不會攔；deny 照常生效。
@@ -114,6 +119,7 @@ REPO_FLAGS = frozenset({"-R", "--repo"})
 POSTS = {
     "issue": frozenset({"create", "comment", "edit", "close", "reopen"}),
     "pr": frozenset({"create", "comment", "edit", "review", "close", "reopen", "merge", "revert"}),
+    "discussion": frozenset({"create", "comment", "edit"}),
     "release": frozenset({"create", "edit"}),
     "gist": frozenset({"create", "edit"}),
 }
@@ -136,6 +142,9 @@ TEXT_FLAGS = {
     ("pr", "reopen"): COMMENT,
     ("pr", "merge"): frozenset({"-b", "--body", "-t", "--subject"}),
     ("pr", "revert"): TITLE_BODY,
+    ("discussion", "create"): TITLE_BODY,
+    ("discussion", "comment"): BODY,
+    ("discussion", "edit"): TITLE_BODY,
     ("release", "create"): NOTES,
     ("release", "edit"): NOTES,
     ("gist", "create"): frozenset({"-d", "--desc"}),
@@ -153,6 +162,9 @@ FILE_FLAGS = {
     ("pr", "review"): BODY_FILE,
     ("pr", "merge"): BODY_FILE,
     ("pr", "revert"): BODY_FILE,
+    ("discussion", "create"): BODY_FILE,
+    ("discussion", "comment"): BODY_FILE,
+    ("discussion", "edit"): BODY_FILE,
     ("release", "create"): NOTES_FILE,
     ("release", "edit"): NOTES_FILE,
     ("gist", "edit"): frozenset({"-a", "--add"}),
@@ -189,11 +201,23 @@ API_VALUE_FLAGS = (
 )
 WRITE_METHODS = frozenset({"POST", "PATCH", "PUT"})
 GITHUB_REPO = re.compile(r"github\.com(?::\d+)?[:/]+([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9._-]+)", re.I)
-THREAD_URL = re.compile(r"https?://[^/\s]+/([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9._-]+)/(?:issues|pull)/\d+", re.I)
-FALLBACK_GH = re.compile(r"(?:^|[\s;&|(])gh\s+(issue|pr|release|gist|api)\b")
+# The repository name and the number may be variables; the owner is what matters.
+THREAD_URL = re.compile(r"https?://[^/\s]+/([A-Za-z0-9][A-Za-z0-9-]*)/([^/\s]+)/(?:issues|pull|discussions)/[\d\x00]", re.I)
+GAP = r"(?:\s|\\\n)+"
+FALLBACK_GH = re.compile(
+    rf"(?:^|[\s;&|(])gh{GAP}(?:(?:-R|--repo)[\s=]+\S+{GAP})?(?:"
+    + "|".join(
+        rf"({group}){GAP}(?:(?:-R|--repo)[\s=]+\S+{GAP})?(?:new|{'|'.join(sorted(subs))})\b" for group, subs in POSTS.items()
+    )
+    + r"|(api)\b(?=.*\s(?:-[fFX]|--(?:raw-)?field\b|--input\b|--method\b)))",
+    re.S,
+)
 FALLBACK_REPO = re.compile(r"(?:\s-R|\s--repo)[\s=]+(?:[A-Za-z0-9.-]+/)?([A-Za-z0-9][A-Za-z0-9-]*)/[A-Za-z0-9._-]+(?=\s|$)")
 PLACEHOLDER = re.compile(r"^[{:]")
 ANSI_C = {"n": "\n", "t": "\t", "r": "\r", "a": "", "b": "", "e": "", "E": "", "f": "", "v": ""}
+VARIABLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z|[0-9]\Z")
+# What the shell acts on in an unquoted heredoc.
+HEREDOC_LIVE = re.compile(r"\\([$`\\\n])|`|\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\}|[({@*0-9?#!$-])")
 SUBSTITUTIONS = frozenset({"command_substitution", "process_substitution"})
 EXPANSIONS = SUBSTITUTIONS | frozenset({"simple_expansion", "expansion", "arithmetic_expansion"})
 OUTPUT_OPERATORS = frozenset({">", ">>", ">|", "&>", "&>>", ">&"})
@@ -370,6 +394,7 @@ class Post:
         self.owners: set[str] = set()
         self.where = ""
         self.gist = False
+        self.unsure = False  # the argument may name a thread in another repository
         self.text: list[str] = []
         self.unreadable: list[str] = []
 
@@ -404,6 +429,24 @@ class Scan:
             else:
                 yield from self.top(child, types)
 
+    def heredocs_match_the_shell(self, root) -> bool:
+        """The grammar also ends a heredoc at an indented delimiter or one with text after it, and
+        reads the rest of the text as commands; the shell wants the delimiter alone on its line. A
+        text that opens with a backslash it reads as arguments."""
+        for end in self.top(root, {"heredoc_end"}):
+            stop = self.source.find(b"\n", end.end_byte)
+            line = self.source[self.source.rfind(b"\n", 0, end.start_byte) + 1 : stop if stop >= 0 else None]
+            if any(c.type == "<<-" for c in end.parent.children):
+                line = line.lstrip(b"\t")
+            if line != self.source[end.start_byte : end.end_byte]:
+                return False
+            start = next((c for c in end.parent.children if c.type == "heredoc_start"), end)
+            for child in end.parent.children:
+                if start.end_byte <= child.start_byte and not child.type.startswith("heredoc_"):
+                    if "\n" in self.between(start.end_byte, child.start_byte + 1):
+                        return False
+        return True
+
     def variable(self, name: str) -> str:
         if name in self.assigned:
             return self.assigned[name]
@@ -422,16 +465,34 @@ class Scan:
         self.opaque[name] = f"\x00{name}#{self.serial}\x01"
 
     def heredoc(self, redirect) -> str:
-        """Text of a heredoc. The grammar marks expansions only under an unquoted delimiter; each
-        is filled in or left unknown."""
+        """Text of a heredoc, each expansion filled in or left unknown."""
         body = next((c for c in redirect.children if c.type == "heredoc_body"), None)
         if body is None:
             return ""
+        start = next((self.raw(c) for c in redirect.children if c.type == "heredoc_start"), "")
+        if any(quote in start for quote in "'\"\\"):
+            return self.raw(body)
         out, at = [], body.start_byte
         for sub in self.top(body, EXPANSIONS):
-            out += [self.between(at, sub.start_byte), self.value(sub)]
+            out += [self.live(self.between(at, sub.start_byte)), self.spaced(sub)]
             at = sub.end_byte
-        return "".join(out) + self.between(at, body.end_byte)
+        return "".join(out) + self.live(self.between(at, body.end_byte))
+
+    def live(self, text: str) -> str:
+        """Heredoc text the grammar gives no node to; it misses backticks and a leading `$VAR`."""
+
+        def expand(match) -> str:
+            escaped, name = match.group(1), match.group(2) or match.group(3)
+            if escaped:
+                return "" if escaped == "\n" else escaped
+            return self.variable(name) if name else UNKNOWN
+
+        return HEREDOC_LIVE.sub(expand, text)
+
+    def spaced(self, node) -> str:
+        """Value of an expansion inside quotes or a heredoc, where its node starts at the blanks before it."""
+        raw = self.raw(node)
+        return raw[: len(raw) - len(raw.lstrip())] + self.value(node)
 
     def value(self, node) -> str:
         """What a word expands to; UNKNOWN stands for each piece that only the shell can tell."""
@@ -442,17 +503,30 @@ class Scan:
             return self.raw(node)[1:-1]
         if kind == "ansi_c_string":
             return re.sub(r"\\(.)", lambda m: ANSI_C.get(m.group(1), m.group(1)), self.raw(node)[2:-1], flags=re.S)
-        if kind in ("string", "concatenation", "command_name", "translated_string"):
+        if kind == "string":
+            out, at = [], node.start_byte
+            for child in node.children:
+                out.append(self.between(at, child.start_byte))  # blanks and newlines have no node
+                at = child.end_byte
+                if child.type != '"':
+                    out.append(self.value(child) if child.type == "string_content" else self.spaced(child))
+            return "".join(out)
+        if kind == "$":
+            return "$"
+        if kind in ("concatenation", "command_name", "translated_string"):
             return "".join(self.value(c) for c in node.children if c.type not in ('"', "$"))
         if kind == "string_content":
             return re.sub(r'\\([$`"\\\n])', lambda m: "" if m.group(1) == "\n" else m.group(1), self.raw(node))
         if kind == "simple_expansion":
-            if self.raw(node) in ("$@", "$*"):
+            if self.raw(node).strip() in ("$@", "$*"):
                 return SPLAT
             name = next((c for c in node.children if c.type == "variable_name"), None)
-            return self.variable(self.raw(name)) if name is not None else UNKNOWN
+            if name is None:
+                return UNKNOWN
+            # The grammar takes the `$ f` of "^foo$ fails" for a variable; to the shell it is text.
+            return self.variable(self.raw(name)) if VARIABLE_NAME.match(self.raw(name)) else self.raw(node).lstrip()
         if kind == "expansion":
-            if SPLAT_EXPANSION.match(self.raw(node)):
+            if SPLAT_EXPANSION.match(self.raw(node).strip()):
                 return SPLAT
             parts = [c for c in node.children if c.type not in ("${", "}")]
             if len(parts) == 1 and parts[0].type == "variable_name":
@@ -509,7 +583,9 @@ class Scan:
         for part in parts:
             out = self.walk(part)
         self.cwd, self.assigned, self.opaque, self.exported = saved
-        return out if len(parts) == 1 else UNKNOWN
+        # `a && cat f 2>/dev/null` hangs the list under the redirect; `a` may print as well.
+        body = parts[0].child_by_field_name("body") if len(parts) == 1 else None
+        return out if len(parts) == 1 and (body is None or body.type != "list") else UNKNOWN
 
     def snapshot(self) -> tuple:
         return self.cwd, dict(self.assigned), dict(self.opaque), dict(self.written)
@@ -602,7 +678,8 @@ class Scan:
                 last = i == len(children) - 1
                 if alternative and last:
                     before = self.snapshot()
-                self.walk(child, stdin if last else None, extra if last else ())
+                # `cat f | a && b`: the grammar pipes into the whole list.
+                self.walk(child, stdin if last or kind == "list" else None, extra if last else ())
             if before is not None:
                 self.settle(before)
         return UNKNOWN
@@ -610,11 +687,15 @@ class Scan:
     def redirected(self, node, stdin: str | None, extra: tuple[str, ...]) -> str:
         body = node.child_by_field_name("body")
         # The grammar hangs `a && b > file` under one redirect; the shell redirects only `b`, after
-        # `a` has run.
+        # `a` has run, or for `a || b > file` only if it failed.
+        before = None
         while body is not None and body.type == "list":
             parts = [c for c in body.named_children if c.type != "comment"]
+            alternative = any(c.type == "||" for c in body.children)
             for part in parts[:-1]:
-                self.walk(part)
+                self.walk(part, stdin)
+            if alternative and before is None:
+                before = self.snapshot()
             body = parts[-1] if parts else None
         queue = [c for c in node.children if c.type.endswith("_redirect")]
         words = list(extra)
@@ -623,7 +704,7 @@ class Scan:
             if self.between(body.end_byte, queue[0].start_byte).strip() == "-":
                 words.append("-")
         text = stdin
-        outputs: list[tuple[str, str | None]] = []
+        outputs: list[tuple[str, str | None, bool]] = []
         piped, then = [], []
         while queue:
             redirect = queue.pop(0)
@@ -631,13 +712,14 @@ class Scan:
                 text = self.heredoc(redirect)
                 # `cmd <<EOF | next`, `cmd <<EOF && next`, `cmd <<EOF > file` and `cmd <<EOF arg`
                 # all hang what follows the delimiter under the heredoc node.
+                alternative = any(c.type == "||" for c in redirect.children)
                 for i, child in enumerate(redirect.children):
                     if child.type.endswith("_redirect"):
                         queue.append(child)
                     elif child.type == "pipeline":
                         piped.append(child)
                     elif redirect.field_name_for_child(i) == "right":
-                        then.append(child)
+                        then.append((child, alternative))
                     elif child.is_named and not child.type.startswith("heredoc_"):
                         words.append(self.value(child))
             elif redirect.type == "herestring_redirect":
@@ -649,21 +731,27 @@ class Scan:
                     continue
                 # Words after the target are further arguments of the command.
                 words += targets[1:]
-                if operator == "<":
+                descriptor = next((self.raw(c) for c in redirect.children if c.type == "file_descriptor"), "")
+                if operator == "<" and descriptor in ("", "0"):
                     content, _ = self.file_text(targets[0])
                     text = UNKNOWN if content is None else content
                 elif operator in OUTPUT_OPERATORS and not (operator == ">&" and (targets[0].isdigit() or targets[0] == "-")):
-                    outputs.append((operator, self.file_key(targets[0])))
+                    outputs.append((operator, self.file_key(targets[0]), descriptor in ("", "1")))
         out = self.walk(body, text, tuple(words)) if body is not None else UNKNOWN
-        for operator, key in outputs:
+        for operator, key, stdout in outputs:
             if key is not None:
-                self.written[key] = out if operator in (">", ">|") and known(out) else UNKNOWN
-        if outputs:
+                self.written[key] = out if stdout and operator in (">", ">|") and known(out) else UNKNOWN
+        if any(stdout for _, _, stdout in outputs):
             out = UNKNOWN
         for tail in piped:
             out = self.pipeline(self.stages(tail), out, None, ())
-        for statement in then:
+        if before is not None:
+            self.settle(before)
+        for statement, alternative in then:
+            before = self.snapshot()
             self.walk(statement)
+            if alternative:
+                self.settle(before)
         return out
 
     def command(self, node, stdin: str | None, extra: tuple[str, ...]) -> str:
@@ -797,7 +885,9 @@ class Scan:
             method = (methods[-1] if methods else ("POST" if typed or raws or inputs else "GET")).upper()
             endpoint = (positionals(args, value_flags) or [""])[0]
             route = endpoint.split("github.com/", 1)[-1].strip("/")
-            if route == "graphql" or method not in WRITE_METHODS:
+            # A method that cannot be told counts as a write once there is something to send.
+            writes = method in WRITE_METHODS or (not known(method) and bool(typed or raws or inputs))
+            if route == "graphql" or not writes:
                 return None
             parts = route.split("/")
             if parts[0] == "gists":
@@ -837,13 +927,16 @@ class Scan:
                 # `gh gist create` with no file reads stdin; `gh gist edit <id> <file>` replaces a file.
                 published = files + ((names or ["-"]) if sub == "create" else names[1:])
                 files = []
-            elif group in ("issue", "pr") and sub != "create":
+            elif group in ("issue", "pr", "discussion") and sub != "create":
                 # The issue or pull request may be given as a URL, which then names the repository.
-                for word in positionals(args, value_flags):
+                threads = positionals(args, value_flags)
+                # "$PR" may hold a URL; a discussion comment's node id says nothing of its repository.
+                post.unsure = bool(threads) and threads[0].startswith(("\x00", "DC_") if group == "discussion" else "\x00")
+                for word in threads:
                     found = THREAD_URL.match(word)
                     if found:
                         post.owners, settled = {found.group(1).lower()}, True
-                        post.where = f"{found.group(1)}/{found.group(2)}"
+                        post.where = shown(f"{found.group(1)}/{found.group(2)}")
                         break
 
         if not settled:
@@ -852,6 +945,7 @@ class Scan:
                 named = self.assigned.get("GH_REPO") or self.opaque.get("GH_REPO")
             named = named or os.environ.get("GH_REPO")
             if named:
+                post.unsure = False
                 owner = owner_of(named)
                 post.owners, post.where = ({owner} if owner else set()), shown(named)
             elif self.cwd is None:
@@ -859,6 +953,8 @@ class Scan:
             else:
                 post.owners = self.remote_owners(self.cwd)
                 post.where = "工作目錄的 repository（" + ("、".join(sorted(post.owners)) or "讀不到 remote") + "）"
+                if post.unsure:
+                    post.where += "或引數指到的別處"
 
         post.text.append(readable(" ".join(without_paths(words, set(files)))))
         if any(SPLAT in word for word in words):
@@ -888,13 +984,13 @@ def fallback_posts(command: str, cwd: str | None) -> list[Post]:
     found = FALLBACK_GH.search(command)
     if not found:
         return []
-    post = Post(found.group(1))
+    post = Post(found.group(found.lastindex))
     named = FALLBACK_REPO.search(command)
     if named:
         post.owners = {named.group(1).lower()}
-    elif found.group(1) != "api":
+    elif post.kind != "api":
         post.owners = Scan(b"", cwd).remote_owners(cwd)
-    post.gist = found.group(1) == "gist"
+    post.gist = post.kind == "gist"
     post.where = "解析不了的指令（" + found.group(0).strip() + "）"
     post.text.append(command)
     return [post]
@@ -906,9 +1002,9 @@ def find_posts(command: str, cwd: str | None) -> list[Post]:
         return fallback_posts(command, cwd)
     source = command.encode("utf-8", "replace")
     tree = parser.parse(source)
-    if tree.root_node.has_error:
-        return fallback_posts(command, cwd)
     scan = Scan(source, cwd)
+    if tree.root_node.has_error or not scan.heredocs_match_the_shell(tree.root_node):
+        return fallback_posts(command, cwd)
     scan.walk(tree.root_node)
     return scan.posts
 
@@ -980,7 +1076,7 @@ def decide(payload: dict) -> dict | None:
     asked: list[tuple[Post, list[str], str]] = []
     for post in posts:
         outside = sorted(o for o in post.owners if o not in own)
-        if post.owners and not outside and not post.gist:
+        if post.owners and not outside and not post.gist and not post.unsure:
             continue
         is_outside = bool(outside) or post.gist
         haystack = "\n".join(post.text).lower()

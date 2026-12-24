@@ -35,7 +35,7 @@ pi install git:github.com/charliie-dev/kura
 ### Python packages for hooks
 
 Hooks start with the `python3` on PATH and use the standard library. A plugin whose hooks import
-third-party packages (bashka and agent-guard need tree-sitter) ships a hash-locked
+third-party packages (bashka, agent-guard and outbound-post-gate need tree-sitter) ships a hash-locked
 `hooks/pydeps.txt`; install it once per machine and Python version (needs `uv`):
 
 ```sh

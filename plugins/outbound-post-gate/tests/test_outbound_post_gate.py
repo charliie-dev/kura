@@ -136,6 +136,8 @@ class Gate(unittest.TestCase):
     def test_commands_that_post_nothing_pass(self):
         for command in (
             "gh pr view 5 -R upstream/proj --json body",
+            "gh discussion view 5 -R upstream/proj | rg acme-internal",
+            'gh api -X "$METHOD" repos/upstream/acme-internal',
             "gh issue list -R upstream/proj --search acme-internal",
             "gh api repos/upstream/proj/issues -f state=open -X GET",
             "gh issue create -R upstream/proj --title acme-internal --web",
@@ -181,12 +183,20 @@ class Gate(unittest.TestCase):
             "gh pr revert 5 -R upstream/proj --title revert --body 'broke acme-internal'",
             "gh pr merge 3 -R upstream/proj --squash --subject acme-internal",
             "gh release edit v1 -R upstream/proj --notes acme-internal",
+            "gh discussion create -R upstream/proj --title t --body acme-internal --category General",
+            "gh discussion create -R upstream/proj --title t -F body.md -c General",
+            "gh discussion comment 12 -R upstream/proj -F body.md",
+            "gh discussion edit 12 -R upstream/proj -F body.md",
+            'gh api -X "$METHOD" repos/upstream/proj/issues -f title=acme-internal',
         ):
             self.assertAsks(command, OUTSIDE, "acme-internal")
         for command in (
             'gh issue close 3 -R upstream/proj -c "$WHY"',
             'gh pr merge 3 -R upstream/proj --squash --subject "$S"',
             'gh pr revert 5 -R upstream/proj --body "$BODY"',
+            'gh discussion create -R upstream/proj --title "$T" --body text -c General',
+            'gh discussion comment 12 -R upstream/proj --body "$BODY"',
+            'gh discussion edit 12 -R upstream/proj --title "$T"',
         ):
             self.assertDenied(command, "--body-file")
         self.assertDenied('gh release create v1 -R upstream/proj -n "$NOTES"', "--notes-file")
@@ -233,7 +243,19 @@ class Gate(unittest.TestCase):
         self.assertAsks("cat body.md | gh issue comment 9 -R upstream/proj --body-file - 2>&1 | tail -n 3")
         self.assertAsks("cat <<'EOF' | gh issue comment 9 -R upstream/proj --body-file -\nacme-internal\nEOF")
         self.assertAsks(f'{POST} --body "$(cat body.md)"', "acme-internal")
+        self.assertAsks("cat body.md 2>/dev/null | gh issue comment 9 -R upstream/proj --body-file -", "acme-internal")
+        self.assertAsks("cat <<'EOF' | gh issue comment 9 -R upstream/proj -F - && echo ok\nacme-internal\nEOF")
+        self.assertAsks("cat <<'EOF' | gh issue comment 9 -R upstream/proj -F - && echo ok > log\nacme-internal\nEOF")
+        self.assertAsks("gh issue comment 9 -R upstream/proj -F - 3< clean.md < body.md 4< clean.md", "acme-internal")
+        self.assertDenied(f'{POST} --body "$(some-tool && cat clean.md 2>/dev/null)"')
+        self.assertDenied(f"cat clean.md 2> errors.md; {POST} --body-file errors.md", "同一個指令才寫入")
+        self.assertAsks(f'{POST} --body-file "$PWD/body.md"', "acme-internal")
+        self.assertPasses(f'{POST} --body-file "$PWD/clean.md"')
+        (self.tmp / "home").mkdir()
+        (self.tmp / "home" / "note.md").write_text("acme-internal\n")
+        self.assertAsks(f'{POST} --body-file "$HOME/note.md"', "acme-internal")
         for command in (
+            "cat <<'EOF' | gh issue comment 9 -R upstream/proj -F - && echo ok\nplain\nEOF",
             f"{POST} --body-file clean.md",
             "gh api repos/upstream/proj/issues --input clean.md",
             "gh release create v1 -R upstream/proj --notes-file clean.md",
@@ -339,6 +361,19 @@ class Gate(unittest.TestCase):
         self.assertAsks("gh issue comment https://github.com/upstream/proj/issues/3 --body acme-internal", OUTSIDE, cwd=own)
         self.assertPasses("gh pr comment https://github.com/me/tool/pull/3 --body acme-internal", cwd=outside)
         self.assertAsks("gh issue comment https://ghe.example.com/corp/x/issues/1 --body acme-internal", "corp/x" + OUTSIDE, cwd=own)
+        # A URL names its owner although the repository or the number is a variable.
+        self.assertAsks('gh pr comment "https://github.com/upstream/proj/pull/$N" --body acme-internal', "upstream/proj" + OUTSIDE, cwd=own)
+        self.assertAsks('gh pr comment "https://github.com/upstream/$R/pull/$N" --body acme-internal', "upstream/$…" + OUTSIDE, cwd=own)
+        # A variable may hold a URL, so an own working directory does not settle it; -R and GH_REPO do.
+        self.assertAsks('gh pr comment "$PR_URL" --body acme-internal', UNKNOWN_TARGET, cwd=own)
+        self.assertPasses('gh pr comment "$PR_URL" --body "$BODY"', cwd=own)
+        self.assertPasses('gh pr comment "$N" -R me/tool --body acme-internal', cwd=outside)
+        self.assertPasses('GH_REPO=me/tool gh pr comment "$N" --body acme-internal', cwd=outside)
+        self.assertPasses('gh issue edit 5 --add-label "$L" --body acme-internal', cwd=own)
+        self.assertDenied('gh pr comment "$N" --body "$BODY"', cwd=outside)
+        self.assertAsks("gh discussion comment DC_kwabc --body acme-internal", UNKNOWN_TARGET, cwd=own)
+        self.assertAsks("gh discussion comment https://github.com/upstream/proj/discussions/1 --body acme-internal", OUTSIDE, cwd=own)
+        self.assertPasses("gh discussion comment 12 --body acme-internal", cwd=own)
         # A value that cannot be told leaves the target unknown, not the working directory's.
         self.assertAsks('export GH_REPO="$UPSTREAM"; ' + post, UNKNOWN_TARGET, cwd=own)
         # A link to another issue is not where the post goes.
@@ -389,6 +424,7 @@ class Gate(unittest.TestCase):
             f"/opt/homebrew/bin/{post}",
             "gh issue create 2>&1 -R upstream/proj --title bug --body 'acme-internal'",
             f"{post} 2>&1 | tail -n 1",
+            'post() { gh issue comment "$1" -R upstream/proj --body "seen in acme-internal"; }; post 5',
         ):
             self.assertAsks(command, "upstream/proj" + OUTSIDE)
 
@@ -476,6 +512,40 @@ class Gate(unittest.TestCase):
         self.assertPasses(f"X=everyone; {expanding}")
         self.assertAsks(f"X=acme-internal; {expanding}", "acme-internal")
 
+    def test_what_an_unquoted_heredoc_runs_is_not_text(self):
+        comment = "gh issue comment 9 -R upstream/proj --body-file - <<{}\n{}\nEOF"
+        for body in ("Notes: `cat body.md`", "$BODY", "  ${BODY}", "$(some-tool)", "ok\n$BODY", "arg $1", "a \\\\`some-tool`"):
+            self.assertDenied(comment.format("EOF", body), "查不出內容")
+            self.assertPasses(comment.format("'EOF'", body))
+            self.assertPasses(comment.format("\\EOF", body))
+        self.assertPasses(comment.format("EOF", "\\`code\\` costs \\$5, 100%"))
+        self.assertAsks(comment.format("EOF", "$(cat body.md)"), "acme-internal")
+        self.assertAsks("B=internal; " + comment.format("EOF", "acme-$B"), "acme-internal")
+        self.assertAsks("B=acme-internal; " + comment.format("EOF", "$B"), "acme-internal")
+        self.assertPasses("B=plain; " + comment.format("EOF", "$B"))
+        self.assertDenied("B=plain; " + comment.format("EOF", "$BODY then ${B}"), "查不出內容")
+        self.assertAsks("B=internal; " + comment.format("EOF", "$B at acme-${B}"), "acme-internal")
+        self.assertAsks(comment.format("EOF", "acme-\\\ninternal"), "acme-internal")
+
+    def test_a_line_that_only_resembles_the_delimiter_does_not_end_the_heredoc(self):
+        comment = "gh issue comment 5 -R upstream/proj --body-file - <<{}\nrepro:\n{}\nseen in acme-internal\nEOF"
+        for line in ("    EOF", "\tEOF", "EOF ", "EOF;", "EOF # c"):
+            self.assertAsks(comment.format("'EOF'", line), "acme-internal", OUTSIDE)
+        self.assertAsks(comment.format("-'EOF'", "  EOF"), "acme-internal", OUTSIDE)
+        # The grammar takes a text that opens with a backslash for arguments.
+        for quoted in ("'EOF'", "EOF"):
+            self.assertAsks(f"gh issue comment 5 -R upstream/proj --body-file - <<{quoted}\n\\\nplain # acme-internal\nEOF", OUTSIDE)
+        # <<- does end at a delimiter behind tabs, and what follows is a command.
+        self.assertPasses("gh issue comment 5 -R upstream/proj --body-file - <<-'EOF'\n\tplain\n\tEOF\necho acme-internal")
+
+    def test_blanks_and_lone_dollars_in_double_quotes_are_kept(self):
+        self.assertPasses(f'{POST} --body "the pattern ^foo$ fails on input"')
+        self.assertPasses(f'{POST} --body "Affected: secretproj\n- step one\n- step two"')
+        self.assertPasses(f'A=acme-; B=internal; {POST} --body "$A $B"')
+        self.assertPasses(f'A=acme-; B=internal; {POST} --body "$A\n${{B}}"')
+        self.assertAsks(f'A=acme-; B=internal; {POST} --body "see $A$B"', "acme-internal")
+        self.assertDenied(f'A=see; {POST} --body "$A $@"', "陣列")
+
     def test_quotes_inside_a_heredoc_do_not_break_the_parse(self):
         own = self.repo("own", origin="me/tool")
         outside = self.repo("outside", origin="upstream/proj")
@@ -526,6 +596,19 @@ class Gate(unittest.TestCase):
         ):
             self.assertDenied(command)
         self.assertDenied(f"if true; then cat > new.md <<'EOF'\nplain\nEOF\nfi; {POST} --body-file new.md", "同一個指令才寫入")
+        # The right side of `||` stays uncertain when a redirect or a heredoc hangs on the list.
+        kept = f"cat > body.md <<'EOF'\nplain\nEOF\n{POST} --body-file body.md"
+        self.assertPasses(kept)
+        self.assertDenied(f"[ -f body.md ] || {kept}", "同一個指令才寫入")
+        self.assertDenied(f"test -s body.md || cat clean.md > body.md; {POST} --body-file body.md", "同一個指令才寫入")
+        self.assertDenied(f"B=$(some-tool); true || {{ B='plain'; }} >/dev/null; {post}")
+        self.assertDenied(f"B=$(some-tool); cat > /dev/null <<'EOF' || B='plain'\nx\nEOF\n{post}")
+        self.assertPasses(f"B=$(some-tool); cat > /dev/null <<'EOF' && B='plain'\nx\nEOF\n{post}")
+        own, outside = self.repo("own", origin="me/tool"), self.repo("outside", origin="upstream/proj")
+        self.assertAsks(
+            f"cd {outside} 2>/dev/null || cd {own} 2>/dev/null; gh pr create --title t --body acme-internal", "判不出的工作目錄", cwd=own
+        )
+        self.assertPasses(f"cd {own} 2>/dev/null || exit 1; gh pr create --title t --body acme-internal", cwd=outside)
         # Inside the branch the value holds, and `a && b` is the sequence it is meant to be.
         self.assertPasses(f"if true; then B='plain'; {post}; fi")
         self.assertAsks(f"if true; then B='acme-internal'; {post}; fi", "acme-internal")
@@ -639,6 +722,11 @@ class Gate(unittest.TestCase):
         self.assertAsks("gh issue create -R upstream/proj --body 'acme-internal", "解析不了", OUTSIDE)
         self.assertPasses("gh issue create -R upstream/proj --body 'plain")
         self.assertPasses("gh issue create -R me/tool --body 'acme-internal")
+        self.assertAsks("gh -R upstream/proj pr \\\n  comment 5 --body 'acme-internal", "解析不了", OUTSIDE)
+        self.assertAsks("gh api repos/upstream/proj/issues -f title='acme-internal", "解析不了")
+        # Subcommands that post nothing are not posts here either.
+        self.assertPasses("gh pr view 5 -R upstream/proj --json body | grep 'acme-internal")
+        self.assertPasses("gh api repos/upstream/proj/issues | grep 'acme-internal")
         # Without -R the working directory still decides.
         self.assertPasses("gh issue create --body 'acme-internal", cwd=own)
         self.assertAsks("gh issue create --body 'acme-internal", "解析不了", OUTSIDE, cwd=outside)
