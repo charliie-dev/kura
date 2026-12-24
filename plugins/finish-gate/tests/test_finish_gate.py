@@ -1149,7 +1149,12 @@ class Blocks(Base):
         spaced = "Cookie: theme=light ; sid=SESSION_VALUE，丙案我還沒驗證。"
         # the words after a header in the same run of ASCII characters are hidden with it
         curl = '用 `curl -H "Cookie: PREF=f1=5&tz=(8); sid=OTHER_VALUE" https://x` 測過，我還沒驗證。'
-        self.assertIsNone(self.stop(quoted + digest + spaced + curl, env={"FINISH_GATE_MODE": "log"}))
+        # the URL rule hides a:b too: the header rule reads the line as written, so it does not stop there
+        nested = "Cookie: redirect=https://a:b@x; sid=NESTED_VALUE，丁案我還沒驗證。"
+        # token ends the value of password, and its own separator comes after that value
+        swallowed = "password: token：SWALLOWED，戊案我還沒驗證。"
+        reply = quoted + digest + spaced + curl + nested + swallowed
+        self.assertIsNone(self.stop(reply, env={"FINISH_GATE_MODE": "log"}))
         self.assertEqual(
             self.last()["items"],
             [
@@ -1157,6 +1162,8 @@ class Blocks(Base):
                 "Authorization: ***，乙案我還沒驗證。",
                 "Cookie: ***，丙案我還沒驗證。",
                 '用 `curl -H "Cookie: *** 測過，我還沒驗證。',
+                "Cookie: ***，丁案我還沒驗證。",
+                "password: ***：***，戊案我還沒驗證。",
             ],
         )
 

@@ -667,11 +667,16 @@ _VALUE = (
 # 名稱與等號、冒號之間可有粗體、行內程式碼或引號的標記（**password**: x、"token": x）。冒號後面
 # 的標記組至少要有一個記號：兩段可空的空白緊鄰時，一長串空白會讓比對回溯成平方時間。
 _KEY_END = r"[*_`'\"]{0,3}\s*[=:：]\s*(?:[*_]{1,3}\s*)?"
-# 遮掉的字元先各換成一個它，寫 log 時才把連續的一段換成 ***。它不是 ASCII，所以後面的規則不會把
-# 前一條遮過的值當成值或粗體記號再遮一次（token: abc 不會變成 *****）。一個字元換一個，遮完的行
-# 和原來一樣長，句子的位置照舊。
+# 遮掉的字元先各換成一個它，寫 log 時才把連續的一段換成 ***。一個字元換一個，遮完的行和原來
+# 一樣長，句子的位置照舊。每條規則讀的都是原文，不是別條規則遮過的結果，所以沒有哪一條會停在
+# 別條遮掉的地方（Cookie: r=https://a:b@x; sid=… 的網址帳密不會截斷標頭規則），規則的順序也不影響結果。
 _HIDDEN = "\ue000"
 _HIDDEN_RUN = re.compile(_HIDDEN + "+")
+# 一個值的尾端可以是同一條規則的另一個名稱，它的分隔符號在這個值後面（password: token：y 的
+# token、secret=xauth：y 的 auth）。所以命中之後，從值的尾端往回這麼多字元再找一次。更前面的名稱
+# 不必重找：它的分隔符號落在這個值裡，值不會超出已經遮掉的範圍。202 是加了引號的值連同兩個引號的
+# 長度上限；沒加引號時，名稱到值的尾端不超過 100 字。
+_RESCAN = 202
 # 每條規則的第 1 組是留下的開頭（名稱與分隔符號），其餘比對到的字都遮掉
 _SECRETS = (
     re.compile(r"\b(\w+://)[^" + _NOT_ASCII + r"/:@'\"]+(?::[^" + _NOT_ASCII + r"/@'\"]*)?(?=@)", re.ASCII),
@@ -701,10 +706,16 @@ _SECRETS = (
 
 
 def _hide_secrets(text: str) -> str:
-    """text with each character of a recognised credential replaced by _HIDDEN: the length does not change."""
+    """text with each character of a recognised credential replaced by _HIDDEN: the length does not change.
+
+    Every rule reads text as written, and the result hides what any rule matched."""
+    out = list(text)
     for pattern in _SECRETS:
-        text = pattern.sub(lambda m: m.group(1) + _HIDDEN * (m.end() - m.end(1)), text)
-    return text
+        pos = 0
+        while (m := pattern.search(text, pos)) is not None:
+            out[m.end(1) : m.end()] = _HIDDEN * (m.end() - m.end(1))
+            pos = max(m.end(1), m.end() - _RESCAN, m.start() + 1)  # a key at the end of this value
+    return "".join(out)
 
 
 def _index(sent: str, at: int) -> int:
