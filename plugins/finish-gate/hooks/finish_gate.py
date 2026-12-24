@@ -134,11 +134,12 @@ agent 接著二選一：用現有工具與授權當場查證或收尾，或在�
    LOG_LIMIT 才寫，所以每個檔最多是 LOG_LIMIT 加上最後寫進去的幾行（同時結束的 session 各
    一行），兩個檔合計約 LOG_LIMIT 的兩倍。回覆與 session id 裡的控制字元、雙向文字、行分隔
    符號在比對與記錄之前就去掉，所以不會進到列回給 agent 的句子與 log。
-   寫進 log 的句子先遮掉認得出的憑證，遮完才截成 240 字，截斷處不會留下其中一段：網址裡的
-   帳密、Bearer／Basic／Digest 與 Authorization 後面的值、名稱含 token、password、secret、
-   api_key、cookie 等字的 key=value 或 key: value 的值（ASCII 字串，或引號裡的整段），以及
-   ghp_、github_pat_、sk-、xoxb-、AKIA 這類前綴的金鑰；別的寫法照原文寫入。列回給 agent 的
-   句子不遮，那是它剛寫在回覆裡的字。
+   寫進 log 的句子先遮掉認得出的憑證，遮完才截成 240 字，截斷處不會留下其中一段。認得的寫法
+   涵蓋 agent-guard 的 mask_secrets：網址裡的帳密、Bearer／Basic／Digest 與 Authorization 後面
+   的值、名稱含 token、password、secret、api_key、cookie 等字的 key=value 或 key: value（名稱
+   可加粗或加引號）、--password x、["--token", "x"]、-u user:pass，以及 ghp_、github_pat_、
+   sk-、xoxb-、AKIA 這類前綴的金鑰。沒加引號的值只認 ASCII 字串；別的寫法照原文寫入。列回給
+   agent 的句子不遮，那是它剛寫在回覆裡的字。
    沒有 log 的情況：sentinel 停用、非 Stop 事件、內部錯誤、<state>/finish-gate 不是可用的目錄、
    log.jsonl 不是自己的一般檔、log 滿了而 log.jsonl.1 是目錄（無法改名）或鎖等不到。skip-* 不掃
    回覆，所以那幾行沒有句子。
@@ -639,7 +640,11 @@ _SECRET_KEY = (
     r"|credential|authorization|auth(?!or)|cookie|session[_-]?id)"
 )
 _NOT_ASCII = r"\x00-\x20\x7f-\U0010ffff"  # 放進 [^…]：空白、控制字元與非 ASCII 字元
-_ASCII_RUN = r"[^" + _NOT_ASCII + r"'\",;&|)}]+"
+_ASCII_RUN = r"[^" + _NOT_ASCII + r"'\"`,;&|)}]+"
+# 引號沒收尾就遮到句末：每個命中都吃到下一個引號為止，不會回頭重掃
+_VALUE = r"(?:\"(?:\\.|[^\"\\])*\"?|'(?:\\.|[^'\\])*'?|`[^`]*`?|" + _ASCII_RUN + ")"
+# 名稱與等號、冒號之間可有粗體、行內程式碼或引號的標記（**password**: x、"token": x）
+_KEY_END = r"[*_`'\"]{0,3}\s*[=:：]\s*[*_]{0,3}\s*"
 _SECRETS = (
     (
         re.compile(r"\b(\w+://)[^" + _NOT_ASCII + r"/:@'\"]+(?::[^" + _NOT_ASCII + r"/@'\"]*)?@", re.ASCII),
@@ -648,14 +653,26 @@ _SECRETS = (
     (re.compile(r"\b((?:Bearer|Basic|Digest)\s+)[\w.~+/-]+=*", re.ASCII), r"\1***"),
     # Authorization: <scheme> <credential>；scheme 由下一條遮
     (
-        re.compile(r"(authorization['\"]?\s*[=:：]\s*['\"]?(?:[A-Za-z][\w.-]*\s+)?)" + _ASCII_RUN, re.ASCII | re.I),
+        re.compile(r"(authorization" + _KEY_END + r"['\"]?(?:[A-Za-z][\w.-]*\s+)?)" + _ASCII_RUN, re.ASCII | re.I),
         r"\1***",
     ),
-    # 引號沒收尾就遮到句末：每個命中都吃到下一個引號為止，不會回頭重掃
+    (re.compile(r"(" + _SECRET_KEY + r"[\w-]{0,40}" + _KEY_END + ")" + _VALUE, re.ASCII | re.I), r"\1***"),
+    # --password x
+    (
+        re.compile(r"((?<![\w-])--[\w-]{0,40}?" + _SECRET_KEY + r"[\w-]{0,40}\s+)(?!-)" + _VALUE, re.ASCII | re.I),
+        r"\1***",
+    ),
+    # ["--token", "x"]
+    (
+        re.compile(r"(([\"'])--?[\w-]{0,40}?" + _SECRET_KEY + r"[\w-]{0,40}\2\s*,\s*)" + _VALUE, re.ASCII | re.I),
+        r"\1***",
+    ),
+    # curl -u user:pass、--user 'user:pass'
     (
         re.compile(
-            r"(" + _SECRET_KEY + r"[\w-]{0,40}['\"]?\s*[=:：]\s*)(?:\"[^\"]*\"?|'[^']*'?|" + _ASCII_RUN + ")",
-            re.ASCII | re.I,
+            r"((?<![\w-])(?:-u\s*|--user[=\s]+)(?:([\"'])[^:\"']+|[^" + _NOT_ASCII + r":\"']+):)"
+            r"(?(2)[^\"']*|[^" + _NOT_ASCII + r"\"'`]+)",
+            re.ASCII,
         ),
         r"\1***",
     ),
