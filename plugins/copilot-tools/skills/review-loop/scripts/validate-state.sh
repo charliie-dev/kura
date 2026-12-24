@@ -180,8 +180,8 @@ read -r -d '' JQ_PROGRAM <<'JQ' || true
 # `\z`, never `$`. In jq's Oniguruma `$` matches before a trailing newline, so with `$` a `<hex>\n`
 # value passes every one of these as valid and is never reported -- the same value class the
 # output boundary below sanitizes, one level earlier and with worse consequences.
-# record-challenger.sh's sha check uses `\z` for the same reason, because a newline-bearing sha
-# causes a spurious PUSH_FAILED with `$`. Do not "simplify" these back to `$`.
+# record-challenger.sh's sha check uses `\z` for the same reason. Do not "simplify" these back to
+# `$`.
 def is_full_oid: (type == "string") and test("^[0-9a-f]{40}([0-9a-f]{24})?\\z");
 def is_sha_short: (type == "string") and test("^[0-9a-f]{4,64}\\z");
 def is_nonempty_string: (type == "string") and (length > 0);
