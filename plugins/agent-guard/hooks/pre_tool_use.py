@@ -2053,7 +2053,9 @@ class Shell:
         operation = git_discard(sub, rest, flags)
         if operation is not None:
             created = repo is not None and self.is_created(repo)
-            self.decisions.discards.append((repo, operation, created))
+            self.decisions.discards.append(
+                (repo, operation, created, moves_branch(sub, rest))
+            )
 
     def git_hooks(self, args, sub, rest, flags):
         """Skipping or rerouting git hooks (main-pre-push among them) asks."""
@@ -3889,6 +3891,19 @@ def git_parts(args, cwd):
     return repo, args[index], args[index + 1 :]
 
 
+def git_letters(rest, values):
+    """The option letters among git arguments. What follows a letter that takes a value is
+    that value (`-Cfeature/x`, `-fBfix-12`)."""
+    letters = set()
+    for word in rest:
+        if word is not None and re.match(r"-[A-Za-z]", word):
+            for letter in word[1:]:
+                letters.add(letter)
+                if letter in values:
+                    break
+    return letters
+
+
 def git_discard(sub, rest, flags):
     # Any operand may be a path (git checkout src/foo.py discards its changes); with a
     # branch operand the snapshot is only an unused ref. Creating a branch keeps the
@@ -3900,18 +3915,16 @@ def git_discard(sub, rest, flags):
         # Picking a side of a conflict is resolution, and git stash create cannot run
         # while paths are unmerged.
         return None
-    if (
-        sub == "checkout"
-        and not {"-b", "-B", "--orphan"} & flags
-        and (
-            {"--", "-f", "--force", "."} & flags
-            or any(a is None or not a.startswith("-") for a in rest)
-        )
-    ):
-        return "checkout"
+    if sub == "checkout":
+        letters = git_letters(rest, "bB")
+        if "--force" in flags or "f" in letters:
+            # -f throws local changes away, also when it creates (-b) or resets (-B) a branch.
+            return "checkout -f -B" if "B" in letters else "checkout"
+        creates = "--orphan" in flags or not letters.isdisjoint("bB")
+        operand = "--" in flags or any(a is None or not a.startswith("-") for a in rest)
+        return "checkout" if operand and not creates else None
     if sub == "switch" and (
-        {"-f", "--force", "--discard-changes"} & flags
-        or any(short_cluster(a, "f") for a in rest)
+        {"--force", "--discard-changes"} & flags or "f" in git_letters(rest, "cC")
     ):
         return "switch --discard-changes"
     if sub == "restore":
@@ -4095,7 +4108,26 @@ def bq_writes(args):
 # -- git snapshots ------------------------------------------------------------------------
 
 
-def snapshot(repo, operation, stamp, decisions, created=False):
+def resets_branch(sub, rest):
+    """switch -C/--force-create and checkout -B point a branch at another commit."""
+    if sub == "switch":
+        return "C" in git_letters(rest, "cC") or any(
+            a is not None and a.split("=", 1)[0] == "--force-create" for a in rest
+        )
+    return sub == "checkout" and "B" in git_letters(rest, "bB")
+
+
+def moves_branch(sub, rest):
+    """Whether a discard also moves a branch to another commit: `reset --hard <ref>` (a
+    bare `reset --hard` or HEAD stays), `switch -f -C` and `checkout -f -B` (the discard
+    that also resets a branch; without -f they are no discard)."""
+    operands = [a for a in rest if a is None or not a.startswith("-")]
+    if sub == "reset":
+        return any(a != "HEAD" for a in operands)
+    return resets_branch(sub, rest)
+
+
+def snapshot(repo, operation, stamp, decisions, created=False, moves=False, command=""):
     def git(*args, env=None):
         return subprocess.run(
             [GIT, "-c", "core.hooksPath=/dev/null", "-C", repo, *args],
@@ -4164,6 +4196,33 @@ def snapshot(repo, operation, stamp, decisions, created=False):
             decisions.ask(f"could not record a snapshot before git {operation}")
             return
         log(f"{repo} {ref} {commit} before git {operation}")
+    if moves:
+        # The discard moves a branch, maybe not the checked-out one (`git checkout main
+        # && git reset --hard origin/main`, `switch -f -C main ref`), and unpushed commits
+        # would be left to the reflog. Keep HEAD (with local changes the stash commit has
+        # HEAD as its parent) and every local branch the command text names.
+        saved = []
+        if not commits:
+            saved.append(("HEAD", "head", git("rev-parse", "--verify", "-q", "HEAD").stdout.strip()))
+        listed = git("for-each-ref", "--format=%(objectname) %(refname:lstrip=2)", "refs/heads")
+        if listed.returncode != 0:
+            decisions.ask(f"could not list the branches before git {operation}")
+            return
+        for line in listed.stdout.splitlines():
+            commit, _, name = line.partition(" ")
+            # `-Cmain` and `-Bmain` name main too.
+            before = r"(?:(?<![\w./-])|(?<!\S)-\w*[BC])"
+            if name and re.search(rf"{before}{re.escape(name)}(?![\w./-])", command):
+                saved.append((f"branch {name}", f"branch-{len(saved)}", commit))
+        for label, suffix, commit in saved:
+            ref = f"refs/agent-safety/{stamp}-{suffix}"
+            updated = git(
+                "update-ref", "-m", f"agent-guard before git {operation}", ref, commit
+            )
+            if not commit or updated.returncode != 0:
+                decisions.ask(f"could not record {label} before git {operation}")
+                return
+            log(f"{repo} {ref} {commit} before git {operation} ({label})")
 
 
 def log(line):
@@ -4266,7 +4325,7 @@ def analyse(payload, decisions):
     if decisions.denies:
         return
     stamp = datetime.now().strftime("%Y%m%dT%H%M%S") + f"-{os.getpid()}"
-    for number, (repo, operation, created) in enumerate(decisions.discards):
+    for number, (repo, operation, created, moves) in enumerate(decisions.discards):
         if repo is None:
             decisions.ask(
                 f"cannot tell which repository git {operation} runs in to snapshot it"
@@ -4274,7 +4333,9 @@ def analyse(payload, decisions):
         else:
             # One ref name per discard, so a later snapshot in the same call does not
             # overwrite an earlier one (a dropped stash would be lost).
-            snapshot(repo, operation, f"{stamp}-{number}", decisions, created)
+            snapshot(
+                repo, operation, f"{stamp}-{number}", decisions, created, moves, command
+            )
 
 
 def main():
