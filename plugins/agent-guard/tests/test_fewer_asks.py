@@ -195,6 +195,17 @@ class GoRunPinned(Fixture):
 
 class SandboxSwitchedOff(Fixture):
     COMMAND = "npx -y left-pad"
+    OFF = '{"sandbox": {"enabled": false}}'
+    ON = '{"sandbox": {"enabled": true}}'
+
+    def setUp(self):
+        super().setUp()
+        # The project: a repository root, so the settings search stops here.
+        self.project = self.root / "project"
+        (self.project / ".git").mkdir(parents=True)
+        (self.project / "sub" / "dir").mkdir(parents=True)
+        self.managed = self.root / "managed"
+        self.managed.mkdir()
 
     def settings(self, content):
         folder = self.root / "claude-config"
@@ -202,21 +213,27 @@ class SandboxSwitchedOff(Fixture):
         (folder / "settings.json").write_text(content)
         return {"CLAUDE_CONFIG_DIR": str(folder)}
 
-    def flagged(self, extra_env=None, flag=True):
+    def write(self, directory, name, content):
+        target = Path(directory) / ".claude"
+        target.mkdir(exist_ok=True)
+        (target / name).write_text(content)
+
+    def flagged(self, extra_env=None, flag=True, cwd=None, command=None):
         payload = {
             "tool_name": "Bash",
-            "cwd": str(self.root),
-            "tool_input": {"command": self.COMMAND, "dangerouslyDisableSandbox": flag},
+            "cwd": str(cwd or self.project),
+            "tool_input": {"command": command or self.COMMAND, "dangerouslyDisableSandbox": flag},
         }
-        return self.decision(None, payload=payload, extra_env=extra_env)
+        env = {"AGENT_GUARD_MANAGED_DIR": str(self.managed), **(extra_env or {})}
+        return self.decision(None, payload=payload, extra_env=env)
 
     def test_flag_is_ignored_when_the_sandbox_is_off(self):
-        for content in ('{"sandbox": {"enabled": false}}', '{"sandbox": {}}', "{}", '{"sandbox": "on"}'):
+        for content in (self.OFF, '{"sandbox": {}}', "{}", '{"sandbox": "on"}'):
             with self.subTest(content=content):
                 self.assertEqual(self.flagged(self.settings(content)), PASS)
 
     def test_flag_counts_when_the_sandbox_is_on_or_unknown(self):
-        self.assertEqual(self.flagged(self.settings('{"sandbox": {"enabled": true}}')), ASK)
+        self.assertEqual(self.flagged(self.settings(self.ON)), ASK)
         self.assertEqual(self.flagged(self.settings("{not json")), ASK)
         self.assertEqual(self.flagged(self.settings("[]")), ASK)
         self.assertEqual(self.flagged({"CLAUDE_CONFIG_DIR": str(self.root / "missing")}), ASK)
@@ -225,21 +242,83 @@ class SandboxSwitchedOff(Fixture):
 
     def test_home_settings_file_is_the_fallback(self):
         (self.home / ".claude").mkdir()
-        (self.home / ".claude" / "settings.json").write_text('{"sandbox": {"enabled": false}}')
+        (self.home / ".claude" / "settings.json").write_text(self.OFF)
         self.assertEqual(self.flagged(), PASS)
 
-    def test_off_sandbox_does_not_lift_other_conditions(self):
-        env = {**self.settings('{"sandbox": {"enabled": false}}'), "KURA_AGENT": "pi"}
+    def test_a_project_file_alone_turns_the_sandbox_on(self):
+        env = self.settings(self.OFF)
+        for name in ("settings.json", "settings.local.json"):
+            with self.subTest(name=name):
+                self.write(self.project, name, self.ON)
+                self.assertEqual(self.flagged(env), ASK)
+                self.assertEqual(self.flagged(env, cwd=self.project / "sub" / "dir"), ASK)
+                (self.project / ".claude" / name).unlink()
+        self.assertEqual(self.flagged(env), PASS)
+        # Started in a directory below the root, whose own file turns it on.
+        self.write(self.project / "sub", "settings.local.json", self.ON)
+        self.assertEqual(self.flagged(env, cwd=self.project / "sub" / "dir"), ASK)
+
+    def test_project_dir_variable_and_unreadable_files(self):
+        env = self.settings(self.OFF)
+        other = self.root / "other"
+        (other / ".git").mkdir(parents=True)
+        self.write(other, "settings.local.json", self.ON)
+        self.assertEqual(self.flagged({**env, "CLAUDE_PROJECT_DIR": str(other)}), ASK)
+        self.write(self.project, "settings.json", "{not json")
         self.assertEqual(self.flagged(env), ASK)
-        for command in ("pnpm add left-pad", "brew install jq", 'npx -c "$X"', "npx -y left-pad"):
-            payload = {
-                "tool_name": "Bash",
-                "cwd": str(self.root),
-                "tool_input": {"command": command, "dangerouslyDisableSandbox": True},
-            }
-            expected = PASS if command == "npx -y left-pad" else ASK
+
+    def test_managed_files_turn_the_sandbox_on(self):
+        env = self.settings(self.OFF)
+        (self.managed / "managed-settings.json").write_text(self.ON)
+        self.assertEqual(self.flagged(env), ASK)
+        (self.managed / "managed-settings.json").write_text("{}")
+        (self.managed / "managed-settings.d").mkdir()
+        (self.managed / "managed-settings.d" / "10-box.json").write_text(self.ON)
+        self.assertEqual(self.flagged(env), ASK)
+
+    def test_worktree_reads_the_main_checkout(self):
+        env = self.settings(self.OFF)
+        main = self.root / "main"
+        (main / ".git" / "worktrees" / "wt").mkdir(parents=True)
+        self.write(main, "settings.local.json", self.ON)
+        tree = self.root / "tree"
+        tree.mkdir()
+        (tree / ".git").write_text(f"gitdir: {main}/.git/worktrees/wt\n")
+        self.assertEqual(self.flagged(env, cwd=tree), ASK)
+        # A relative pointer resolves against the directory of the .git file.
+        (tree / ".git").write_text("gitdir: ../main/.git/worktrees/wt\n")
+        self.assertEqual(self.flagged(env, cwd=tree), ASK)
+        (tree / ".git").write_text("not a pointer")
+        self.assertEqual(self.flagged(env, cwd=tree), ASK)
+
+    def test_search_stops_at_the_repository_root(self):
+        # Hermetic: an enabling file above the repository root is never read, so the tests
+        # cannot see the real home's settings. Without any .git only the start directory counts.
+        env = self.settings(self.OFF)
+        self.write(self.root, "settings.json", self.ON)
+        self.assertEqual(self.flagged(env, cwd=self.project / "sub" / "dir"), PASS)
+        bare = self.root / "bare" / "deep"
+        bare.mkdir(parents=True)
+        self.write(self.root / "bare", "settings.json", self.ON)
+        self.assertEqual(self.flagged(env, cwd=bare), PASS)
+        self.write(bare, "settings.json", self.ON)
+        self.assertEqual(self.flagged(env, cwd=bare), ASK)
+
+    def test_a_symlinked_start_directory_is_read_by_its_real_path(self):
+        env = self.settings(self.OFF)
+        self.write(self.project, "settings.local.json", self.ON)
+        link = self.root / "deeplink"
+        link.symlink_to(self.project / "sub" / "dir")
+        self.assertEqual(self.flagged(env, cwd=link), ASK)
+
+    def test_off_sandbox_does_not_lift_other_conditions(self):
+        env = {**self.settings(self.OFF), "KURA_AGENT": "pi"}
+        self.assertEqual(self.flagged(env), ASK)
+        env = self.settings(self.OFF)
+        for command in ("pnpm add left-pad", "brew install jq", 'npx -c "$X"'):
             with self.subTest(command=command):
-                self.assertEqual(self.decision(None, payload=payload, extra_env=self.settings("{}")), expected)
+                self.assertEqual(self.flagged(env, command=command), ASK)
+        self.assertEqual(self.flagged(env, command="npx -y left-pad"), PASS)
 
     def test_unflagged_call_is_unchanged(self):
         self.assertEqual(self.decision(self.COMMAND), PASS)

@@ -53,8 +53,15 @@ stay nix's until `--`. mise exec -c strings are checked; nix develop -c and nix-
 treating the dev shell itself as a runner. npm/pnpm/yarn/bun create, npm init
 <pkg> and uv run --with count as one-shot runners. Global options with values before a
 subcommand (`pnpm --filter web add`, `nix --option a b run`, `mise -C dir x`) are
-skipped to find it. Outside the sandbox, and under Codex, Grok Build or pi, they ask. Installs that persist (npm -g, pnpm/yarn/bun add,
-brew, pip, uv add, pipx, cargo, go install, gem, nix profile, nix-env -i, mise use/install
+skipped to find it. Outside the sandbox, and under Codex, Grok Build or pi, they ask.
+dangerouslyDisableSandbox counts only while the sandbox is on: it is ignored when no settings
+file turns sandbox.enabled on (sandbox_switched_off: the config dir's settings.json, the managed
+files, and .claude/settings[.local].json of $CLAUDE_PROJECT_DIR, the payload cwd, their
+ancestors up to the first .git (none without one) and a worktree's main checkout); a file that
+says true, or exists
+and cannot be read or parsed, keeps it on. --settings, MDM and server-managed settings cannot be
+seen. A runner called only for --version/--help passes; `go run mod@<exact version>` counts as a
+one-shot runner. Installs that persist (npm -g, pnpm/yarn/bun add, brew, pip, uv add, pipx, cargo, go install, gem, nix profile, nix-env -i, mise use/install
 with a backend) always ask. The sandbox is the containment: writes stay in its allowlist,
 credentials stay hidden, network goes through its proxy. A malicious package can still
 read and change the working directory; that is the accepted trade.
@@ -3584,15 +3591,13 @@ def mise_command_option(args):
     return False
 
 
-def sandboxed_claude(tool_input):
+def sandboxed_claude(tool_input, cwd=None):
     """True when Claude Code runs this Bash call inside its own sandbox: the hook runs
     under Claude Code (runner rule: KURA_AGENT, else no GROK_PLUGIN_ROOT/PLUGIN_ROOT) and
     the call leaves dangerouslyDisableSandbox unset or false. Codex, Grok Build and pi
     payloads carry no such flag, so their calls count as unsandboxed. The flag only
-    matters while the sandbox is on: when the user settings file says sandbox.enabled is
-    not true the flag changes nothing and is ignored (the call counts as sandboxed, as
-    it always did without the flag); when the file cannot be read or parsed, or says
-    true, the flag counts."""
+    matters while the sandbox is on: when no settings file turns it on the flag changes
+    nothing and is ignored (see sandbox_switched_off)."""
     named = os.environ.get("KURA_AGENT", "").strip().lower()
     if named:
         claude = named == "claude"
@@ -3605,26 +3610,117 @@ def sandboxed_claude(tool_input):
     # Identity, not equality: 0 == False, but `"dangerouslyDisableSandbox": 0` is not the
     # boolean Claude Code sends, so it counts as unsandboxed.
     flag = tool_input.get("dangerouslyDisableSandbox")
-    return flag is None or flag is False or sandbox_switched_off()
+    return flag is None or flag is False or sandbox_switched_off(cwd)
 
 
-def sandbox_switched_off():
-    """True only when the user settings file ($CLAUDE_CONFIG_DIR/settings.json, else
-    ~/.claude/settings.json) parses and sandbox.enabled is not true. Anything unreadable
-    leaves the sandbox assumed on."""
+def managed_settings_files():
+    """The managed settings files of this platform: managed-settings.json, then the
+    managed-settings.d/*.json drop-ins in name order. AGENT_GUARD_MANAGED_DIR replaces the
+    directory (the hook's own environment, which the agent does not control; the tests
+    use it to stay off the real machine)."""
+    folder = os.environ.get("AGENT_GUARD_MANAGED_DIR")
+    if not folder:
+        if sys.platform == "darwin":
+            folder = "/Library/Application Support/ClaudeCode"
+        elif sys.platform.startswith("linux"):
+            folder = "/etc/claude-code"
+        else:
+            return []
+    files = [os.path.join(folder, "managed-settings.json")]
+    try:
+        names = sorted(os.listdir(os.path.join(folder, "managed-settings.d")))
+    except OSError:
+        names = []
+    files += [
+        os.path.join(folder, "managed-settings.d", n) for n in names if n.endswith(".json")
+    ]
+    return files
+
+
+def project_directories(cwd):
+    """Where project settings are looked up: $CLAUDE_PROJECT_DIR and the payload cwd,
+    each with its ancestors up to and including the first that holds a `.git` entry (none
+    found: the start directory alone), both as given and as real paths, and the main
+    checkout a `.git` file (a worktree) points to. None when a `.git` file cannot be read."""
+    found = []
+
+    def add(path):
+        if path not in found:
+            found.append(path)
+
+    for start in (os.environ.get("CLAUDE_PROJECT_DIR"), cwd):
+        if not start:
+            continue
+        for first in dict.fromkeys((os.path.abspath(start), os.path.realpath(start))):
+            walked, current, root = [], first, None
+            while True:
+                walked.append(current)
+                if os.path.lexists(os.path.join(current, ".git")):
+                    root = current
+                    break
+                parent = os.path.dirname(current)
+                if parent == current:
+                    break
+                current = parent
+            for path in walked if root else [first]:
+                add(path)
+            if root is None:
+                continue
+            gitfile = os.path.join(root, ".git")
+            if not os.path.isfile(gitfile):
+                continue
+            try:
+                with open(gitfile, encoding="utf-8") as handle:
+                    pointer = handle.read().strip()
+            except (OSError, ValueError):
+                return None
+            if not pointer.startswith("gitdir:"):
+                return None
+            target = os.path.normpath(
+                os.path.join(os.path.dirname(gitfile), pointer.partition(":")[2].strip())
+            )
+            # <main>/.git/worktrees/<name>: the main checkout is what the target hangs off.
+            match = re.fullmatch(r"(.*)/\.git/worktrees/[^/]+", target)
+            if match:
+                add(match.group(1))
+    return found
+
+
+def sandbox_switched_off(cwd=None):
+    """True only when no settings file turns the sandbox on. Read: settings.json in the
+    config dir ($CLAUDE_CONFIG_DIR, else ~/.claude), which must exist; the managed files
+    (managed_settings_files); and .claude/settings.json plus .claude/settings.local.json
+    in every project directory (project_directories). /sandbox writes sandbox.enabled
+    into the project's local file. A file that says sandbox.enabled is true, or exists
+    but cannot be read or parsed, leaves the sandbox on, and so does an unreadable
+    worktree pointer. Not visible: --settings, MDM and server-managed settings."""
     folder = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(
         os.path.expanduser("~"), ".claude"
     )
-    try:
-        with open(os.path.join(folder, "settings.json"), encoding="utf-8") as handle:
-            settings = json.load(handle)
-    except (OSError, ValueError):
+    projects = project_directories(cwd)
+    if projects is None:
         return False
-    if not isinstance(settings, dict):
-        return False
-    sandbox = settings.get("sandbox")
-    enabled = sandbox.get("enabled") if isinstance(sandbox, dict) else None
-    return enabled is not True
+    files = [(os.path.join(folder, "settings.json"), True)]
+    files += [(path, False) for path in managed_settings_files()]
+    for directory in projects:
+        for name in ("settings.json", "settings.local.json"):
+            files.append((os.path.join(directory, ".claude", name), False))
+    for path, required in files:
+        try:
+            with open(path, encoding="utf-8") as handle:
+                settings = json.load(handle)
+        except FileNotFoundError:
+            if required:
+                return False
+            continue
+        except (OSError, ValueError):
+            return False
+        if not isinstance(settings, dict):
+            return False
+        sandbox = settings.get("sandbox")
+        if isinstance(sandbox, dict) and sandbox.get("enabled") is True:
+            return False
+    return True
 
 
 def args_after(args, word):
@@ -4319,7 +4415,7 @@ def analyse(payload, decisions):
         decisions,
         targets,
         cwd,
-        sandboxed_claude(tool_input),
+        sandboxed_claude(tool_input, cwd),
     )
     shell.analyse(command)
     if decisions.denies:
