@@ -189,7 +189,7 @@ def oid_width_checks():
         try:
             MODULE.walk_ancestors(objects.__getitem__, head, MODULE.Limits(10, 20, 1024))
         except MODULE.RawAncestryError as exc:
-            assert "length" in str(exc), exc
+            assert "length" in str(exc) and "commit id" in str(exc), exc
             continue
         raise AssertionError("walker accepted a header id of another length under a "
                              "{}-character commit: {!r}".format(len(head), objects[head][:80]))
@@ -207,7 +207,8 @@ def oid_width_checks():
         try:
             MODULE.parse_commit(raw, oid)
         except MODULE.RawAncestryError as exc:
-            assert "length" in str(exc), exc
+            reference = "commit id" if oid is not None else "tree id"
+            assert "length" in str(exc) and reference in str(exc), exc
             continue
         raise AssertionError("mixed-length commit header was accepted: {!r}".format(raw[:80]))
 
