@@ -931,8 +931,11 @@ class ImpPermit(Fixture):
                 ("set -e; ls conf.d/imp*", None),
                 ("n=3; ls imp*", None),
                 ("D=plugins/imp/hooks; head -n 2 $D/imp_permit.py", None),
-                # rg with a run-time word may be --pre: still asks, as on main.
-                ("D=plugins/imp/hooks; rg -n imp_permit $D", "ask"),
+                # rg with a run-time word may be --pre and asks; a name the call writes once to a
+                # literal is no run-time word.
+                ("D=plugins/imp/hooks; rg -n imp_permit $D", None),
+                ("rg -n imp_permit $D", "ask"),
+                ("D=$(pwd); rg -n imp_permit $D", "ask"),
                 ("FOO=1 make test; ls imp*", None),
                 ("find . \\\n  -name 'imp*'", None),
                 ("shopt -s nullglob; ls imp*", None),
