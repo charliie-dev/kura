@@ -60,10 +60,12 @@ agent 接著二選一：用現有工具與授權當場查證或收尾，或在�
      已刪除」這種受詞子句裡的「已…」也不算；
    - 「符合／證實了我的推測」；
    - 命中後面（同一子句、10 個單位內，不跨過「但／不過／可是／然而」）接「：無」（未驗證：無、
-     還留著的分支：無）；只有標題而下一行是「無」；兩格的表格列第一格只有標記詞（同標題）、
-     第二格是「無」。「無」也可以寫成「沒有／none／N/A／0」，後面可以接句讀或括號說明（未驗證：
-     無（以上皆已實測））。下一行開頭只認清單、引用、表格、括號與粗體記號，「0」後面不能接數字，
-     所以「10. …」「1.0.55 …」「0.5 秒」不是「無」，清單編號「0. …」「0) …」也不是；
+     還留著的分支：無）；只有標題而下一行是「無」；兩格的表格列第二格是「無」，而第一格一開頭
+     就是命中的說法（「| 未驗證 | 無 |」「| 還留著的分支 | 無 |」；「| 測試還沒跑 | 無 |」的第一格
+     先有主詞，那裡的「無」答的是別欄）。「無」也可以寫成「沒有／none／N/A／0」，後面可以接句讀
+     或括號說明（未驗證：無（以上皆已實測））。下一行開頭只認清單、引用、表格、括號與粗體記號，
+     「0」後面不能接數字，所以「10. …」「1.0.55 …」「0.5 秒」不是「無」，清單編號「0. …」
+     「0) …」也不是；
    - 表格的表頭列：以直線開頭，而且下一行是分隔列（至少一條直線，每一格只有連字號，前後
      可以有冒號）。
    標題＝整句只有標記詞（可用「與／和／及／或／跟」、頓號或斜線並列，例如「推論與未驗證」），
@@ -381,7 +383,6 @@ _LETTERS = re.compile(r"[\W\d_]+")
 # 標題：命中的前後只有並列的標記詞，後面可以加「的」與一個泛稱
 _HEAD_LEAD = re.compile(r"(?:" + _LW + r"[" + _AND + r"]?)*")
 _HEAD_TAIL = re.compile(r"(?:[" + _AND + r"]?" + _LW + r")*的?(?:項目|事項|部分|地方|內容)?")
-_BARE_LABEL = re.compile(_HEAD_LEAD.pattern + _HEAD_TAIL.pattern)  # 只有標記詞，像標題那樣
 _LIST_ITEM = re.compile(r"^\s*(?:>\s*)*(?:[-*+]|\d+[.)])\s+")
 _TABLE_ROW = re.compile(r"^\s*(?:>\s*)*\|")
 _RULE_CELL = re.compile(r":?-+:?")
@@ -519,11 +520,11 @@ def classify(sent: str, first: bool) -> dict | None:
     """{"kind", "excused", "heading"} when the sentence is an unverified label or a leftover, else None."""
     plain, bare = masked(sent)
     cells = [c.strip() for c in re.split(r"[|｜]", bare) if c.strip()]
-    # 「| 未驗證 | 無 |」答的是第一格；「| 測試還沒跑 | 無 |」的「無」答的是另一欄
+    # 「| 未驗證 | 無 |」答的是第一格；「| 測試還沒跑 | 無 |」的第一格先有主詞，「無」答的是另一欄
     if (
         len(cells) == 2
         and _NONE_CELL.fullmatch(cells[1])
-        and _BARE_LABEL.fullmatch(_LETTERS.sub("", cells[0].replace(MASK, "x")))
+        and any(p.match(cells[0]) for _, p, _ in LABELS + LEFTS)
     ):
         return None
     # a clause ends at any of these; looking back, the enumeration comma does not end it
