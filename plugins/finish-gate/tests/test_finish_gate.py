@@ -576,8 +576,9 @@ class Detection(unittest.TestCase):
         self.assertEqual(kinds("未驗證。其他都跑過了。\n無。"), [("label", False)])
         self.assertEqual(kinds("未驗證\n無法在本機重現的有兩項"), [("label", False)])
         self.assertEqual(kinds("| 未驗證 | 無 | 甲 |"), [("label", False)])
-        # the "none" of a two-cell row answers the first cell only when that cell is a bare label
+        # the "none" of a two-cell row answers the first cell only when that cell is the matched words
         self.assertEqual(kinds("| 驗證狀態 | 卡點 |\n|---|---|\n| 測試還沒跑 | 無 |"), [("label", False)])
+        self.assertEqual(kinds("| 未驗證：CI 還沒跑 | 無 |"), [("label", False)])
         for row in ("| 還留著的分支 | 無 |", "| 還留著的 worktree | 無 |", "| 還沒刪的分支 | 無 |"):
             self.assertEqual(kinds(row), [])
         # a "none" answers only the words it follows, not every claim in the sentence
