@@ -6,7 +6,8 @@ unless the decision depends on it (then it asks). Not a shell interpreter, and n
 defence against deliberate evasion: absolute /bin paths, scripts written to disk and
 run later, other languages, aliases and dynamic executables are out of scope.
 Bashka's own PreToolUse hook still denies unparseable commands and installer
-pipelines; this hook stays silent on syntax it cannot parse.
+pipelines; this hook stays silent on a command it cannot parse, and asks when only the code
+nested in it (`bash -c`, `eval`, a heredoc fed to a shell) cannot be parsed.
 
 Human-controlled switches (Claude settings.json/settings.local.json in the config dir or
 any .claude dir, <config>/hooks/, the global state file .claude.json, ~/.local/state/
@@ -25,7 +26,7 @@ extra operands is deliberate evasion, out of scope.
 Not covered: recursive copies of a directory whose own name lands it on a switch
 (`cp -r tpl/.claude repo/`), writes from other languages or scripts. A read-write open
 (`exec 3<> f`) does not parse in tree-sitter-bash, so it is Bashka's parse-failure deny,
-not an ask here.
+not an ask here (in nested code it asks).
 
 Moved from settings.json permissions.ask so the dialog can carry a reading (Claude Code shows
 a hook's reason only when no ask rule matches too): sudo as any word of a command asks,
@@ -1275,7 +1276,20 @@ class Shell:
             return text[1:-1]
         if kind == "string_content":
             return unescape_double(text)
-        if kind in {"string", "concatenation", "command_name"}:
+        if kind == "string":
+            # The bytes between the children (a newline inside "…") belong to the text;
+            # the parser drops them from string_content.
+            values, position = [], node.start_byte + 1
+            for child in node.children:
+                if not child.is_named:
+                    continue
+                gap = data[position : child.start_byte].decode("utf-8")
+                values += [unescape_double(gap) if gap else "", self.literal(child, data)]
+                position = child.end_byte
+            gap = data[position : node.end_byte - 1].decode("utf-8")
+            values.append(unescape_double(gap) if gap else "")
+            return None if any(v is None for v in values) else "".join(values)
+        if kind in {"concatenation", "command_name"}:
             values = [self.literal(c, data) for c in node.children if c.is_named]
             return None if any(v is None for v in values) else "".join(values)
         if kind in {"simple_expansion", "expansion"} and text in {"$HOME", "${HOME}"}:
@@ -1384,12 +1398,15 @@ class Shell:
         )
 
     def heredoc_body(self, redirects, data):
+        """A heredoc's text as its reader gets it: unless the delimiter is quoted, the shell
+        drops the backslash before `$`, a backtick, a backslash and a newline."""
         for redirect in redirects:
             if redirect.type == "heredoc_redirect":
-                for child in redirect.named_children:
-                    if child.type == "heredoc_body":
-                        return self.text(child, data)
-                return ""
+                parts = {c.type: self.text(c, data) for c in redirect.named_children}
+                body = parts.get("heredoc_body", "")
+                if not re.search(r"[\"'\\]", parts.get("heredoc_start", "")):
+                    body = re.sub(r"\\(?:([$`\\])|\n)", lambda m: m[1] or "", body)
+                return body
         return None
 
     def has_stdin(self, redirects, data):
@@ -1694,6 +1711,8 @@ class Shell:
         try:
             parsed = self.parse(code)
             if parsed is None:
+                # An unparseable script (`echo 5$; sudo id`) cannot be checked.
+                self.decisions.ask("shell code that cannot be parsed cannot be checked")
                 return
             root, data = parsed
             seen = words_seen | self.static_words(root, data)
@@ -1789,7 +1808,10 @@ class Shell:
                 self.decisions.ask(f"{base} -c runs code built at run time")
                 code = None
             elif code is None and self.has_stdin(redirects, data):
-                code = self.heredoc_body(redirects, data)
+                # The words a runner launches are a plain list without tails.
+                tails = getattr(words, "tails", [None] * len(words))
+                if script_on_stdin(args, tails[len(words) - len(args) :]):
+                    code = self.heredoc_body(redirects, data)
             # A child shell's cd and exports end with it (eval below runs in this one).
             saved = (self.cwd, self.git_elsewhere)
             self.nested(code, words_seen)
@@ -3918,32 +3940,43 @@ def unwrap(words):
     return None, []
 
 
-def shell_code(args):
-    """The -c script of a shell call: its text, DYNAMIC, or None without -c.
-
-    Options are skipped with their values (-o pipefail, -euo pipefail, --rcfile f), so
-    the script is the first operand once -c has been seen.
-    """
-    index, command = 0, False
-    while index < len(args):
+def shell_operand(args):
+    """(index of a shell call's first operand, its option letters). Options are skipped with
+    their values (-o pipefail, -euo pipefail, --rcfile f); a run-time word ends them."""
+    index, letters = 0, ""
+    while index < len(args) and args[index] is not None:
         arg = args[index]
-        if arg is None:
-            return DYNAMIC if command else None
         if arg in {"--", "-"}:
             index += 1
             break
         if arg.startswith("--"):
-            index += 2 if arg in {"--rcfile", "--init-file"} else 1
-            continue
-        if arg[:1] in {"-", "+"} and len(arg) > 1:
-            letters = arg[1:]
-            command |= "c" in letters
-            index += 2 if letters[-1] in {"o", "O"} else 1
-            continue
-        break
-    if not command or index >= len(args):
+            index += 2 if arg in {"--rcfile", "--init-file", "--emulate"} else 1
+        elif arg[:1] in {"-", "+"} and len(arg) > 1:
+            letters += arg[1:]
+            index += 2 if arg[-1] in {"o", "O"} else 1
+        else:
+            break
+    return index, letters
+
+
+def shell_code(args):
+    """The -c script of a shell call: its text, DYNAMIC, or None without -c."""
+    index, letters = shell_operand(args)
+    if "c" not in letters or index >= len(args):
         return None
     return DYNAMIC if args[index] is None else args[index]
+
+
+def script_on_stdin(args, tails):
+    """Whether a shell without -c takes its script from stdin: -s, no operand, or one that
+    is stdin or a run-time word without a spelled-out name (`$OPTS`, not `$D/run.sh`). With
+    a script file, stdin is that script's data."""
+    index, letters = shell_operand(args)
+    if "s" in letters or index >= len(args):
+        return True
+    if args[index] is None:
+        return tails[index] is None
+    return args[index] in {"/dev/stdin", "/dev/fd/0"}
 
 
 def reads_stdin_script(command):

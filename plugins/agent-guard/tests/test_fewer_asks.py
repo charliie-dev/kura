@@ -368,6 +368,16 @@ class SmallRules(Fixture):
     def test_command_ls_keeps_the_read_only_positions_but_bare_command_voids_them(self):
         self.check([(f"command ls; cat {PERMIT}*", PASS), (f"command; cat {PERMIT}*", ASK)])
 
+    def test_multi_line_double_quoted_script_is_checked_line_by_line(self):
+        self.check(
+            [
+                ('bash -c "echo a\nterraform apply"', ASK),
+                ('bash -c "echo a\nsudo id"', ASK),
+                ('bash -c "echo a\necho b"', PASS),
+                ('bash -c "echo a\n  echo \\"b\\" > /dev/null"', PASS),
+            ]
+        )
+
 
 class PermitNameWithCommand(Fixture):
     def test_command_read_tool_counts_as_that_tool(self):
@@ -412,6 +422,76 @@ class PermitNameWithCommand(Fixture):
                 (f"command ./grep {PERMIT}", ASK),
                 (f"{PERMIT} --issue", ASK),
                 (f"python3 {PERMIT}.py", ASK),
+            ]
+        )
+
+
+class ReviewGaps(Fixture):
+    def test_unparseable_nested_script_asks(self):
+        self.check(
+            [
+                ('bash -c "echo 5$; sudo id"', ASK),
+                ("bash -c 'echo 5$; sudo id'", ASK),
+                ('bash -c "echo 5$; terraform apply"', ASK),
+                ('bash -c ""', PASS),
+                ('bash -c "  "', PASS),
+            ]
+        )
+
+    def test_a_heredoc_is_code_only_when_the_shell_reads_its_script_from_it(self):
+        data = '<<\'E\'\n{"a": 1}\nit doesn\'t parse; sudo id\nE'
+        code = "<<'E'\nls\nsudo id\nE"
+        self.check(
+            [
+                (f"bash ./run.sh {data}", PASS),
+                (f"bash -x -o pipefail ./run.sh {data}", PASS),
+                (f"env A=1 sh ./run.sh {data}", PASS),
+                (f'bash "$D/run.sh" {data}', PASS),
+                (f"nix shell nixpkgs#bash -c bash ./run.sh {data}", PASS),
+                (f"nix shell nixpkgs#bash -c bash {code}", ASK),
+                (f"bash {code}", ASK),
+                (f"bash -s x {code}", ASK),
+                (f"bash -eo pipefail {code}", ASK),
+                (f"bash /dev/stdin {code}", ASK),
+                (f"bash $OPTS {code}", ASK),
+                (f"zsh --emulate sh {code}", ASK),
+            ]
+        )
+
+    def test_an_unquoted_heredoc_is_read_without_its_escapes(self):
+        self.check(
+            [
+                ("bash <<EOF\nx=\\$(date)\necho \\$x\nEOF", PASS),
+                ("bash <<EOF\nx=\\$(sudo id)\nEOF", ASK),
+                ('bash <<EOF\necho "\\$(sudo id)"\nEOF', ASK),
+                # With a quoted delimiter the backslash reaches the inner shell.
+                ("bash <<'EOF'\necho \"\\$(sudo id)\"\nEOF", PASS),
+            ]
+        )
+
+    def test_git_config_read_words_as_values_are_still_writes(self):
+        self.check(
+            [
+                ("git config core.hooksPath get-regexp", ASK),
+                ("git config core.hooksPath get", ASK),
+                ("git config core.hooksPath list", ASK),
+                ("git config core.hooksPath get-all", ASK),
+                ("git config core.hooksPath --global", ASK),
+                ("git config core.hooksPath --get", ASK),
+                ("git config get core.hooksPath", PASS),
+                ("git config --file cfg --get core.hooksPath", PASS),
+                ('git config "$SCOPE" --get core.hooksPath', PASS),
+            ]
+        )
+
+    def test_run_time_words_and_empty_runners_keep_asking(self):
+        self.check(
+            [
+                ("go run $F example.com/o/tool@v1.0.0", ASK),
+                ("go run example.com/o/sudo/v2@v2.0.0 id", ASK),
+                ("npx", ASK),
+                ("uvx", ASK),
+                (f"command -v $(printf {PERMIT})", ASK),
             ]
         )
 
