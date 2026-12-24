@@ -107,6 +107,9 @@ class GitHooks(Fixture):
                 (f"{quiet} $SUB", PASS),
                 (f'run() {{ {quiet} "$@"; }}; run status', PASS),
                 (f"{quiet}", PASS),
+                (f'{quiet} -c "user.name=$N" $SUB', PASS),
+                ('g() { git -c "user.email=$E" "$@"; }; g log', PASS),
+                ('git -c "$X" commit -m x', ASK),
             ]
         )
 
@@ -133,7 +136,7 @@ class VersionAndHelp(Fixture):
                 ("npx --help", PASS),
                 ("uv --version", PASS),
                 ("npx -h", PASS),
-                ("bunx -V", PASS),
+                ("uvx -V", PASS),
             ]
         )
 
@@ -322,6 +325,48 @@ class SandboxSwitchedOff(Fixture):
 
     def test_unflagged_call_is_unchanged(self):
         self.assertEqual(self.decision(self.COMMAND), PASS)
+
+
+class SmallRules(Fixture):
+    def test_git_config_hook_key_with_a_run_time_word_asks(self):
+        self.check(
+            [
+                ('git config core.hooksPath "$V"', ASK),
+                ('git config "$FLAG" core.hooksPath', ASK),
+                ('git config --get core.hooksPath "$V"', PASS),
+                ("git config set core.hooksPath get", ASK),
+            ]
+        )
+
+    def test_go_run_exec_flags_with_two_dashes_ask(self):
+        base = "example.com/o/tool/cmd/tool@v2.30.0"
+        self.check(
+            [
+                (f"go run --exec=./wrap {base}", ASK),
+                (f"go run --toolexec ./wrap {base}", ASK),
+                (f"go run -toolexec=./wrap {base}", ASK),
+                (f"go run -exec ./wrap {base}", ASK),
+                ("go run example.com/o/tool/v2@v2.0.0 x", PASS),
+            ]
+        )
+
+    def test_capital_v_is_a_version_flag_for_uvx_and_aubx_only(self):
+        self.check(
+            [("uvx -V", PASS), ("aubx -V", PASS), ("npx -V", ASK), ("bunx -V", ASK), ("npx --version", PASS)]
+        )
+
+    def test_run_time_subcommand_after_a_run_time_option_value_asks(self):
+        self.check(
+            [
+                ('git -C "$D" -c core.hooksPath=/tmp/h $SUB', ASK),
+                ('git -c core.hooksPath=/tmp/h -C "$D" $SUB', ASK),
+                ('git -C "$D" -c core.hooksPath=/dev/null $SUB', PASS),
+                ('git -C "$D" status', PASS),
+            ]
+        )
+
+    def test_command_ls_keeps_the_read_only_positions_but_bare_command_voids_them(self):
+        self.check([(f"command ls; cat {PERMIT}*", PASS), (f"command; cat {PERMIT}*", ASK)])
 
 
 class PermitNameWithCommand(Fixture):

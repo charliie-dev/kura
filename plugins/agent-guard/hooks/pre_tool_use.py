@@ -393,6 +393,8 @@ GIT_CONFIG_ENV = (
     "GIT_CONFIG_PARAMETERS",
 )
 HOOKED = {"push", "commit", "merge", "rebase", "am"}
+# git options whose next word is their value, so a run-time word after one is no subcommand.
+GIT_VALUE_OPTIONS = {"-c", "-C", "--config-env", "--git-dir", "--work-tree", "--namespace"}
 # Subcommands that run no commit-side or push-side hook (worktree add is checked apart).
 HOOK_FREE = {
     "switch",
@@ -405,33 +407,16 @@ HOOK_FREE = {
     "rev-parse",
     "ls-files",
 }
-# git config: flags and first operands that only print settings, or that write them, and
-# the flags that leave `git config KEY` a plain lookup.
+# git config: options and subcommands that only print settings, the options that leave
+# `git config KEY` a plain lookup, and those whose next word is their value.
 GIT_CONFIG_READS = {
     "get",
-    "get-all",
-    "get-regexp",
     "list",
     "--get",
     "--get-all",
     "--get-regexp",
     "--list",
     "-l",
-}
-GIT_CONFIG_WRITES = {
-    "set",
-    "unset",
-    "edit",
-    "rename-section",
-    "remove-section",
-    "--add",
-    "--replace-all",
-    "--unset",
-    "--unset-all",
-    "--edit",
-    "-e",
-    "--rename-section",
-    "--remove-section",
 }
 GIT_CONFIG_PLAIN_FLAGS = {
     "--global",
@@ -444,6 +429,17 @@ GIT_CONFIG_PLAIN_FLAGS = {
     "--null",
     "--includes",
     "--no-includes",
+}
+GIT_CONFIG_VALUE_OPTIONS = {
+    "-f",
+    "--file",
+    "--blob",
+    "-t",
+    "--type",
+    "--default",
+    "--comment",
+    "--value",
+    "--url",
 }
 # Name tokens that mark an MCP tool as changing state even after a read verb
 # (find_and_replace, getOrCreateUser).
@@ -1557,7 +1553,7 @@ class Shell:
                 word = self.literal(name, data) if name is not None else None
                 if word is None or (
                     posixpath.basename(word) in REBINDING_BUILTINS
-                    and not self.command_reads(node, data)
+                    and self.command_reads(node, data) is None
                 ):
                     return True
                 if word in {"set", "shopt"}:
@@ -2026,8 +2022,8 @@ class Shell:
     def git(self, args, elsewhere=False, replaced=False):
         repo, sub, rest = git_parts(args, self.cwd)
         if sub is None:
-            # A subcommand that cannot be told may be one that runs the hooks; only
-            # core.hooksPath=/dev/null passes then, as it did before the hook check.
+            # A subcommand that cannot be told may be one that runs the hooks: a hook option
+            # spelled out before it asks, unless it is core.hooksPath=/dev/null.
             self.git_hooks(args, None, [], set())
             return
         if elsewhere:
@@ -2072,46 +2068,48 @@ class Shell:
         if sub == "commit" and any(short_cluster(a, "n") for a in rest):
             self.decisions.ask("git commit -n skips the git hooks")
             return
-        options, from_env = [], set()
+        options = []
         for index, value in enumerate(args):
-            if value == sub:
+            if value == sub and (
+                sub is not None or index == 0 or args[index - 1] not in GIT_VALUE_OPTIONS
+            ):
                 break
             if value == "-c" and index + 1 < len(args):
                 options.append(args[index + 1])
             elif value is not None and value.startswith("--config-env="):
-                from_env.add(len(options))
                 options.append(value.removeprefix("--config-env="))
             elif value == "--config-env" and index + 1 < len(args):
-                from_env.add(len(options))
                 options.append(args[index + 1])
-        keys = [o.split("=", 1)[0].lower() for o in options if o is not None]
-        if any(o is None for o in options) or any(
-            k.startswith(HOOK_KEYS) for k in keys
-        ):
+        # With a subcommand known only at run time, only a hook option in plain sight counts.
+        unseen = sub is not None and None in options
+        hooks = [
+            o
+            for o in options
+            if o is not None and o.split("=", 1)[0].lower().startswith(HOOK_KEYS)
+        ]
+        if unseen or hooks:
             # core.hooksPath=/dev/null on a subcommand that runs no commit-side or
             # push-side hook only keeps the owner's hooks from firing a second time on
             # a scratch checkout. Any other value may point at hooks of its own (the
             # post-checkout of switch/checkout/clone/worktree add would run them).
             quiet = (
                 sub is None or sub in HOOK_FREE or (sub == "worktree" and rest[:1] == ["add"])
-            ) and all(
-                o is not None and i not in from_env and o.lower() == "core.hookspath=/dev/null"
-                for i, o in enumerate(options)
-                if o is None or o.split("=", 1)[0].lower().startswith(HOOK_KEYS)
-            )
+            ) and not unseen and all(o.lower() == "core.hookspath=/dev/null" for o in hooks)
             if not quiet:
                 self.decisions.ask("git -c changes which git hooks run")
                 return
         if sub == "config":
-            operands = [a for a in rest if a is not None and not a.startswith("-")]
-            writes = GIT_CONFIG_WRITES & (flags | set(operands[:1]))
-            reads = GIT_CONFIG_READS & (flags | set(operands[:1]))
-            # `git config core.hooksPath` (one key, no value, no value-taking option)
-            # prints the setting; with a value it sets it.
-            dashed = {a for a in flags if a.startswith("-")}
-            lookup = len(operands) == 1 and not (dashed - GIT_CONFIG_PLAIN_FLAGS)
-            if (writes or not (reads or lookup)) and any(
-                o.lower().startswith(HOOK_KEYS) for o in operands
+            # git stops reading options at the first operand: a dashed word after the key
+            # is its new value (`git config core.hooksPath --global` stores "--global").
+            start = 0
+            while start < len(rest) and (rest[start] is None or rest[start].startswith("-")):
+                start += 2 if rest[start] in GIT_CONFIG_VALUE_OPTIONS else 1
+            leading, operands = set(rest[:start]), rest[start:]
+            reads = GIT_CONFIG_READS & (leading | set(operands[:1]))
+            # `git config core.hooksPath` prints the setting; with a value it sets it.
+            lookup = len(operands) == 1 and leading <= GIT_CONFIG_PLAIN_FLAGS
+            if not (reads or lookup) and any(
+                a is not None and a.lower().startswith(HOOK_KEYS) for a in rest
             ):
                 self.decisions.ask("git config changes which git hooks run")
 
@@ -2356,7 +2354,9 @@ class Shell:
     def installers(self, base, args, words_seen, redirects=(), data=b""):
         # The subcommand after global options and their values (`pnpm --filter web add
         # x`, `npm --prefix web install x`, `uv --directory svc add x`).
-        if args and all(a in INFO_FLAGS for a in args):
+        if args and all(
+            a in INFO_FLAGS and (a != "-V" or base in {"uvx", "aubx"}) for a in args
+        ):
             # `uvx --version`, `npx --help`: the tool prints its version or usage and
             # exits; no package is fetched and nothing is launched.
             return
@@ -3429,7 +3429,7 @@ def go_run_launch(args):
         arg = args[index]
         if arg is None:
             return None
-        if arg.split("=", 1)[0] in GO_EXEC_FLAGS:
+        if arg.split("=", 1)[0].lstrip("-") in {f.lstrip("-") for f in GO_EXEC_FLAGS}:
             return None
         if arg.startswith("-"):
             index += 2 if arg in GO_VALUE_FLAGS else 1
