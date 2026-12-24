@@ -81,7 +81,8 @@ agent 接著二選一：用現有工具與授權當場查證或收尾，或在�
      新的 token」是沒查，不是缺 token）；
    - 「要等下次／合併／發版／部署／排程」，或「要等＋最多 24 個單位＋才／後」（要等 PR 合併
      後再刪）。
-   只有標題的命中，底下緊接的清單項目每一項都有卡點時也算已交代。
+   只有標題的命中，底下緊接的清單項目每一項都有卡點時也算已交代。同一句出現多次時只列一次，
+   其中任何一次沒交代卡點就算沒交代。
 
    明文不承諾：
    - 不承諾完整語意，只認上面的繁體中文句型；英文回覆或換個說法不會命中，句型相近的其他意思
@@ -562,7 +563,7 @@ def _excused_runs(lines: list[str]) -> list[bool]:
 def scan(text: str) -> list[dict]:
     """Flagged sentences: [{"kind": label|leftover, "text", "key", "excused"}]."""
     out: list[dict] = []
-    seen: set[str] = set()
+    index: dict[str, int] = {}  # a sentence's entry in out; a repeat is judged again where it stands
     lines = prose_lines(text or "")
     runs: list[bool] | None = None  # built on the first bare heading, then reused
     for n, line in enumerate(lines):
@@ -571,8 +572,6 @@ def scan(text: str) -> list[dict]:
             continue  # a table's header row names columns, it claims nothing
         parts = sentences(line)
         for k, sent in enumerate(parts):
-            if sent in seen:
-                continue
             found = classify(sent, k == 0)
             if not found:
                 continue
@@ -584,7 +583,11 @@ def scan(text: str) -> list[dict]:
                     runs = _excused_runs(lines)
                 if runs[n + 1]:
                     found["excused"] = True
-            seen.add(sent)
+            if sent in index:  # listed once; an occurrence without a blocker makes it unexcused
+                if not found["excused"]:
+                    out[index[sent]]["excused"] = False
+                continue
+            index[sent] = len(out)
             # digits, spaces and punctuation do not make a sentence new to an agent that saw it
             key = hashlib.sha256(re.sub(r"[\s\d\W_]+", "", sent).encode("utf-8", "replace")).hexdigest()[:12]
             out.append({**found, "text": sent[:240], "key": key})

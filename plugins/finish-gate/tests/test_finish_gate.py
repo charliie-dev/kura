@@ -639,6 +639,10 @@ class Detection(unittest.TestCase):
             kinds("## 未驗證\n" + blocker + "\n## 推論\n- 甲元件的行為\n## 推測\n" + blocker),
             [("label", True), ("label", False), ("label", True)],
         )
+        # one occurrence of a repeated heading without a blocker is enough, in either order
+        open_items = "## 未驗證\n- 甲元件的行為"
+        self.assertEqual(kinds("## 未驗證\n" + blocker + "\n" + open_items), [("label", False)])
+        self.assertEqual(kinds(open_items + "\n## 未驗證\n" + blocker), [("label", False)])
         # a bare label that ends a list item is a heading too, so it speaks through the items below it
         self.assertEqual(kinds("- 部署流程。未驗證\n- 憑證輪替要等你核可。"), [("label", True)])
         # a line with too many quote characters is read without pairing them, also as a list item
