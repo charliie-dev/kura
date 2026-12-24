@@ -666,6 +666,9 @@ class Detection(unittest.TestCase):
             with self.subTest(tail=tail):
                 self.assertEqual(kinds("這點還沒驗證，" + tail), [("label", True)])
         self.assertEqual(kinds("本機還留著這條分支，等你確認後再刪。"), [("leftover", True)])
+        # a sentence ends at a half-width ! or ? before a space, and runs on through a semicolon
+        self.assertEqual(kinds("部署要等你批准! 這次的修正尚未測試。"), [("label", False)])
+        self.assertEqual(kinds("這點還沒驗證；卡點：需要 VPN。"), [("label", True)])
         self.assert_all([("label", False)], NOT_AN_EXCUSE)
         self.assertEqual(kinds("我沒有刪 token 的暫存檔。"), [("leftover", False)])
 
