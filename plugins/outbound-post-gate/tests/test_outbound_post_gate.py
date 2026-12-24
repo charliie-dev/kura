@@ -195,6 +195,7 @@ class Gate(unittest.TestCase):
             self.assertDenied(f"gh pr create -R upstream/proj {flag}", flag)
         # --fill supplies only what --title and --body leave out.
         self.assertDenied("gh pr create -R upstream/proj --fill --title t", "--fill")
+        self.assertDenied("gh pr create -R upstream/proj --fill --body b", "--fill")
         self.assertPasses("gh pr create -R upstream/proj --fill --title t --body b")
         self.assertPasses("gh pr create -R upstream/proj --fill --title t --body-file clean.md")
         self.assertAsks("gh pr create -R upstream/proj --fill --title t --body acme-internal", OUTSIDE)
