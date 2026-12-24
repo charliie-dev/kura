@@ -705,6 +705,8 @@ class Detection(unittest.TestCase):
         self.assertEqual(kinds(BAD + "\n" + "好。\n" * finish_gate.MAX_TEXT), [])
         self.assertEqual(kinds("好。\n" * 10 + BAD), [("label", False)])
         self.assertEqual(kinds("甲" * finish_gate.MAX_LINE + BAD), [])
+        # a fence opened before the tail still frames it: the line that closes it is no opener
+        self.assertEqual(kinds("```\n" + "x\n" * finish_gate.MAX_TEXT + "```\n" + BAD), [("label", False)])
 
     def test_pathological_replies_stay_fast(self):
         # Whole replies of MAX_TEXT characters. Lines carry a number because a flagged sentence is read

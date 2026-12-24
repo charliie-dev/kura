@@ -98,8 +98,8 @@ agent 接著二選一：用現有工具與授權當場查證或收尾，或在�
      過期」也算卡點，這種句子不擋。
    - 不處理：「無法驗證／沒辦法確認／未能確認」（已經在講做不到）、「待驗證／待確認」（看不出
      等誰）、「還沒 commit／push」（等使用者開口）、「要我…嗎」、只寫計畫沒動手。
-   - 只看回覆最後 MAX_TEXT 個字元，一行只看前 MAX_LINE 個字元，一句每種句型只看前
-     MAX_MATCHES 個命中。
+   - 只看回覆最後 MAX_TEXT 個字元裡的完整行（之前的部分只用來判斷是不是還在程式碼區塊裡），
+     一行只看前 MAX_LINE 個字元，一句每種句型只看前 MAX_MATCHES 個命中。
 
 1. Surface（<state> 預設 ~/.local/state/agent-hooks，FINISH_GATE_STATE_DIR 可改；agent-guard
    對寫入該目錄一律 ask）：
@@ -425,25 +425,36 @@ def gate_dir() -> Path | None:
     return None
 
 
+def _fence_step(fence: tuple[str, int] | None, line: str) -> tuple[tuple[str, int] | None, bool]:
+    """The fence state after line, and whether line itself opens or closes a fence."""
+    m = _FENCE.match(line)
+    if m:
+        mark, info = (m.group(1), m.group(2)) if m.group(1) else (m.group(3), m.group(4))
+        if fence is None:
+            return (mark[0], len(mark)), True
+        if mark[0] == fence[0] and len(mark) >= fence[1] and not info.strip():
+            return None, True
+    return fence, False
+
+
 def prose_lines(text: str) -> list[str]:
-    """The reply's non-empty lines outside fenced code, each cut to MAX_LINE."""
+    """The non-empty lines outside fenced code of the reply's last MAX_TEXT characters, each cut to MAX_LINE."""
     out: list[str] = []
     fence: tuple[str, int] | None = None
-    for line in text[-MAX_TEXT:].split("\n"):
+    tail = text
+    if len(text) > MAX_TEXT:
+        cut = text.find("\n", len(text) - MAX_TEXT)  # whole lines only
+        head, tail = (text, "") if cut < 0 else (text[:cut], text[cut + 1 :])
+        for line in head.split("\n"):  # read only to know whether the tail starts in fenced code
+            fence, _ = _fence_step(fence, _CONTROL.sub("", line[:MAX_LINE]))
+    for line in tail.split("\n"):
         line = _CONTROL.sub("", line[:MAX_LINE])  # invisible to the reader, so not part of the words
-        m = _FENCE.match(line)
-        if m:
-            mark, info = (m.group(1), m.group(2)) if m.group(1) else (m.group(3), m.group(4))
-            if fence is None:
-                fence = (mark[0], len(mark))
-                continue
-            if mark[0] == fence[0] and len(mark) >= fence[1] and not info.strip():
-                fence = None
-                continue
-        if fence is None and line.strip():
-            if sum(line.count(c) for c in _QUOTE_CHARS) > MAX_QUOTES:
-                line = line.translate(_NO_QUOTES)  # too many to pair in linear time: read as plain words
-            out.append(line)
+        fence, fenced = _fence_step(fence, line)
+        if fenced or fence is not None or not line.strip():
+            continue
+        if sum(line.count(c) for c in _QUOTE_CHARS) > MAX_QUOTES:
+            line = line.translate(_NO_QUOTES)  # too many to pair in linear time: read as plain words
+        out.append(line)
     return out
 
 
