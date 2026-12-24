@@ -109,10 +109,11 @@ agent 接著二選一：用現有工具與授權當場查證或收尾，或在�
    log 只寫自己擁有的一般檔：不跟 symlink、不寫有其他 hard link 的檔、遇到 FIFO 不等。超過
    LOG_LIMIT 時把它改名成 log.jsonl.1（只留這一代，原有的 log.jsonl.1 被取代）再從新檔寫起。
    改名前先鎖住這個滿的檔，再確認它還在原位，所以兩個 session 同時遇到滿檔時只會改名一次；
-   鎖等不到（LOCK_TRIES 次）就這一行不寫。寫入時檔案還沒超過 LOG_LIMIT 才寫，所以每個檔最多
-   是 LOG_LIMIT 加上最後寫進去的幾行（同時結束的 session 各一行），兩個檔合計約 LOG_LIMIT
-   的兩倍。回覆與 session id 裡的控制字元、雙向文字、
-   行分隔符號在比對與記錄之前就去掉，所以不會進到列回給 agent 的句子與 log。
+   檔案系統不支援鎖時不上鎖直接改名，這時仍可能各改名一次。鎖等不到就這一行不寫：寫一行
+   最多兩輪，每輪試 LOCK_TRIES 次、每次隔 LOCK_PAUSE 秒，合計約 1 秒。寫入時檔案還沒超過
+   LOG_LIMIT 才寫，所以每個檔最多是 LOG_LIMIT 加上最後寫進去的幾行（同時結束的 session 各
+   一行），兩個檔合計約 LOG_LIMIT 的兩倍。回覆與 session id 裡的控制字元、雙向文字、行分隔
+   符號在比對與記錄之前就去掉，所以不會進到列回給 agent 的句子與 log。
    沒有 log 的情況：sentinel 停用、非 Stop 事件、內部錯誤、<state>/finish-gate 不是可用的目錄、
    log.jsonl 不是自己的一般檔、log 滿了而 log.jsonl.1 是目錄（無法改名）或鎖等不到。skip-* 不掃
    回覆，所以那幾行沒有句子。
@@ -180,7 +181,7 @@ MAX_QUOTES = 200  # 一行的引號字元超過這個數就不做引號配對（
 MAX_MATCHES = 20  # 一句裡每種句型只看前幾個命中
 SPAN = 200  # 命中前後各看這麼多字元找否定、回指與完成的說法
 LOG_LIMIT = 512 * 1024  # log 超過這個大小就改名成 log.jsonl.1，從新檔寫起
-LOCK_TRIES = 10  # 改名前等滿檔的鎖：最多試這麼多次，每次隔 LOCK_PAUSE 秒
+LOCK_TRIES = 10  # 改名前等滿檔的鎖：每輪最多試這麼多次，每次隔 LOCK_PAUSE 秒；寫一行最多兩輪
 LOCK_PAUSE = 0.05
 STALE = 2 * 86400  # 狀態檔超過這麼久沒動就清掉
 MASK = "\ufffc"  # 引號與行內程式碼裡的字換成它：不拿來比對，但仍佔位置
