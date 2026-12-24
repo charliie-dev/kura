@@ -1,0 +1,10 @@
+# Copy to ${XDG_CONFIG_HOME:-~/.config}/outbound-post-gate/terms.toml and edit.
+# The gate does nothing until that file exists.
+
+# GitHub owners (users or organisations) whose repositories are yours. A post there is never checked.
+own_owners = ["your-user", "your-org"]
+
+# Words that must not appear in a post anywhere else: organisation names, internal repository
+# prefixes, host names. Matched as case-insensitive substrings; entries shorter than three
+# characters are ignored.
+private_terms = ["your-org", "internal-prefix-"]

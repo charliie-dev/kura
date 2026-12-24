@@ -1,0 +1,16 @@
+name = "outbound-post-gate"
+version = "0.1.0"
+description = "Asks before a gh command posts text that names your private terms to a repository outside your own owners; the terms and owners come from your own config file"
+category = "security"
+keywords = ["hooks", "github", "privacy", "gh", "guard"]
+license = "MIT"
+
+# Advisory and strict about what it recognises: a gh post to an outside or unknown repository asks
+# when its text carries a configured private term; one to a known outside repository is denied
+# when its text cannot be read before it runs. Without a config file the hook does nothing.
+[[hook]]
+event = "PreToolUse"
+matcher = "Bash"
+script = "outbound_post_gate.py"
+gate = "advisory"
+timeout = 10
