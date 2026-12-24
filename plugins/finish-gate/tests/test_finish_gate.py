@@ -790,7 +790,7 @@ class Detection(unittest.TestCase):
                 logged += [f for f in found if f["excused"]][: finish_gate.MAX_ITEMS]
                 started = time.monotonic()
                 for f in logged:
-                    finish_gate._excerpt(f["sent"], f["at"], hide=True)
+                    finish_gate._logged(f["line"], f["span"], f["at"])
                 self.assertLess(time.monotonic() - started, 1.0)
         # a line stripped of its quote characters is still read
         self.assertEqual(kinds("「" * 300 + BAD), [("label", False)])
@@ -1126,29 +1126,42 @@ class Blocks(Base):
         field = "密碼放在 `password:` 欄位，我還沒驗證。"
         # the URL after the header is not hidden as a second value of the key
         cookie = '用 `curl -H "Cookie: PREF=f1=5&tz=(8); sid=SESSION_VALUE" https://x` 測過，我還沒驗證。'
-        # a ! or ? inside a single-quoted value does not end the sentence, so the key stays with it
         # a *** written in the reply is bold, not a hidden value: the value after it is hidden
-        quoted = "password='alpha! swordfish delta' 與 token='beta? gamma'，secret: *** omega9，我還沒驗證。"
-        # the 240-character cut starts inside the token: a mask applied after the cut misses its tail
-        cut = "甲" * 300 + "，" + secret + "乙" * 45 + "，我還沒驗證，" + "丙" * 200 + "。"
+        literal = "secret: *** omega9，我還沒驗證。"
         excused = f"用 https://bot:{secret}@github.com 推送這點還沒驗證，等你確認。"
-        out = self.stop(bad + flags + field + cookie + quoted + cut + excused)
+        out = self.stop(bad + flags + field + cookie + literal + excused)
         self.assertIn(f"- {bad}\n", out["reason"])
         self.assertEqual(
-            self.last()["items"][:5],
+            self.last()["items"],
             [
                 "新的 token=*** 我還沒驗證。",
                 "用 `mysql --password *** -u bob:***` 連線，**api_key**: ***，我還沒驗證。",
                 field,
                 '用 `curl -H "Cookie: *** https://x` 測過，我還沒驗證。',
-                "password=*** 與 token=***，secret: *** ***，我還沒驗證。",
+                "secret: *** ***，我還沒驗證。",
             ],
         )
-        self.assertEqual(len(self.last()["items"]), 6)  # the cut sentence is logged too
-        self.assertEqual(finish_gate.sentences("It's done! I can't say."), ["It's done!", "I can't say."])
         self.assertEqual(self.last()["excused"], ["用 https://***@github.com 推送這點還沒驗證，等你確認。"])
         log = self.log.read_text(encoding="utf-8")
-        for value in ("a1B2", "hunter2", "pw9", "abc123", "SESSION_VALUE", "swordfish", "gamma", "omega9"):
+        for value in ("a1B2", "hunter2", "pw9", "abc123", "SESSION_VALUE", "omega9"):
+            self.assertNotIn(value, log)
+
+    def test_log_hides_a_credential_that_the_split_or_the_cut_divides(self):
+        secret = "ghp_" + "a1B2" * 9
+        # the "! " and "? " in these values end a sentence: the flagged half has no key before it
+        double = 'password="alpha\\"! swordfish delta"，甲案我還沒驗證。'
+        single = "token='beta? gamma'，乙案我還沒驗證。"
+        # the 240-character cut starts inside the token: a mask applied after the cut misses its tail
+        cut = "甲" * 300 + "，" + secret + "乙" * 45 + "，我還沒驗證，" + "丙" * 200 + "。"
+        # a line with more than MAX_QUOTES quote characters is matched without them; the log keeps them
+        crowded = "{" + ",".join(f'"k{i}":"v"' for i in range(101)) + ',"password":"alpha swordfish delta"}，我還沒驗證。'
+        self.assertIsNone(self.stop(double + single + cut + "\n" + crowded, env={"FINISH_GATE_MODE": "log"}))
+        items = self.last()["items"]
+        self.assertEqual(items[:2], ["***，甲案我還沒驗證。", "***，乙案我還沒驗證。"])
+        self.assertEqual(len(items), 4)
+        self.assertTrue(items[3].endswith('"password":***}，我還沒驗證。'), items[3])
+        log = self.log.read_text(encoding="utf-8")
+        for value in ("swordfish", "gamma", "a1B2"):
             self.assertNotIn(value, log)
 
     def test_output_survives_a_lone_surrogate_and_a_c_locale(self):

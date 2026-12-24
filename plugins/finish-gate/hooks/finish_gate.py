@@ -105,7 +105,8 @@ agent 接著二選一：用現有工具與授權當場查證或收尾，或在�
    - 也會攔到「談論」這些說法的文字（轉述別人的話、給 subagent 的交辦、草稿）。同一行內成對的
      引號（「」『』“”‘’""）與行內程式碼（單或雙反引號）、以及程式碼區塊裡的文字不拿來比對；
      程式碼區塊所在的引用或清單項目一結束，後面的文字就照樣比對；區塊仍等自己的收尾圍欄，
-     在那之前的圍欄行不開新的區塊。一行的引號字元超過 MAX_QUOTES 時不配對，引號裡的字照比。
+     在那之前的圍欄行不開新的區塊。一行的引號字元超過 MAX_QUOTES 時不配對，引號裡的字照比；
+     這只影響比對，寫 log 的遮罩看的仍是帶引號的原文。
    - 不判斷 agent 做不做得到，那由 agent 自己回答；本 gate 只保證列出的句子被它看過一次。
    - 卡點只看說法，不看它是不是推論的內容：「我推論是 token 過期後…，這點未驗證」的「token
      過期」也算卡點，這種句子不擋。
@@ -134,7 +135,8 @@ agent 接著二選一：用現有工具與授權當場查證或收尾，或在�
    LOG_LIMIT 才寫，所以每個檔最多是 LOG_LIMIT 加上最後寫進去的幾行（同時結束的 session 各
    一行），兩個檔合計約 LOG_LIMIT 的兩倍。回覆與 session id 裡的控制字元、雙向文字、行分隔
    符號在比對與記錄之前就去掉，所以不會進到列回給 agent 的句子與 log。
-   寫進 log 的句子先遮掉認得出的憑證，遮完才截成 240 字，截斷處不會留下其中一段。認得的寫法
+   寫進 log 的句子先遮掉認得出的憑證。遮罩對原文的整行做，在斷句與截成 240 字之前，所以一個
+   值被斷句或截斷切開時，log 不會留下其中一段（那一句只剩 ***，前面的名稱在另一句）。認得的寫法
    涵蓋 agent-guard 的 mask_secrets：網址裡的帳密、Bearer／Basic／Digest 與 Authorization 後面
    的值、名稱含 token、password、secret、api_key、cookie 等字的 key=value 或 key: value（名稱
    可加粗或加引號）、--password x、["--token", "x"]、-u user:pass，以及 ghp_、github_pat_、
@@ -204,7 +206,7 @@ MAX_SEEN = 200  # 狀態檔最多記幾個句子鍵
 MAX_STATE = 16_384  # 狀態檔讀回的位元組上限
 MAX_TEXT = 200_000  # 只看回覆最後這麼多字元
 MAX_LINE = 4_000  # 一行只看前這麼多字元
-MAX_QUOTES = 200  # 一行的引號字元超過這個數就不做引號配對（避免平方時間）
+MAX_QUOTES = 200  # 一行的引號字元超過這個數就不做引號配對（避免平方時間）；寫 log 的遮罩不受影響
 MAX_MATCHES = 20  # 一句裡每種句型只看前幾個命中
 SPAN = 200  # 命中前後各看這麼多字元找否定、回指與完成的說法
 LOG_LIMIT = 512 * 1024  # log 超過這個大小就改名成 log.jsonl.1，從新檔寫起
@@ -409,12 +411,10 @@ _QUOTE_CHARS = "「『“‘\"`"
 _NO_QUOTES = {ord(c): " " for c in _QUOTE_CHARS}
 QUOTED = re.compile(r"「[^」\n]*」|『[^』\n]*』|“[^”\n]*”|‘[^’\n]*’|\"[^\"\n]*\"|``(?:[^`\n]|`(?!`))*``|`[^`\n]*`")
 # 一句＝到「。！？」或後面接空白、行尾的半形 ! ? 為止；分號不斷句。成對的引號與行內程式碼
-# 整段算在句子裡，裡面的標點不斷句。單引號值也是（開頭的引號不接在文字、數字、底線或另一個引號
-# 後面，\w 含中文；內容規則同 _VALUE 的單引號）：password='a! b' 不在 ! 斷開，寫 log 前的遮罩
-# 才看得到整個值。
+# 整段算在句子裡，裡面的標點不斷句。斷句只決定比對的範圍：寫 log 的遮罩在斷句之前、對整行做
+# （見 _logged），一個值被斷成兩句也不會漏出來。
 _SENT = re.compile(
     r"(?:「[^」\n]*」|『[^』\n]*』|“[^”\n]*”|‘[^’\n]*’|\"[^\"\n]*\"|``(?:[^`\n]|`(?!`))*``|`[^`\n]*`"
-    r"|(?<![\w'])'(?:\\.|[^'\\\x00-\x1f\x7f-\U0010ffff]){0,200}'"
     r"|[^。！？!?]|[!?](?!\s|$))+(?:[。！？]|[!?](?=\s|$))?"
 )
 # 圍欄：前面可有引用符號與清單符號；反引號圍欄的說明文字裡不能再有反引號。
@@ -486,9 +486,13 @@ def _fence_step(fence: Fence | None, line: str) -> tuple[Fence | None, bool]:
     return None, False
 
 
-def prose_lines(text: str) -> list[str]:
-    """Non-empty lines outside fenced code among the whole lines of the last MAX_TEXT characters, cut to MAX_LINE."""
+def prose_lines(text: str) -> tuple[list[str], list[str]]:
+    """Non-empty lines outside fenced code among the whole lines of the last MAX_TEXT characters, cut to MAX_LINE.
+
+    (lines, written): the patterns read lines; written[i] is lines[i] as the reply has it, of the same
+    length. They differ only for a line that lost its quote characters, and the log is cut from written."""
     out: list[str] = []
+    written: list[str] = []
     fence: Fence | None = None
     tail = text
     if len(text) > MAX_TEXT:
@@ -507,15 +511,22 @@ def prose_lines(text: str) -> list[str]:
         fence, fenced = _fence_step(fence, line)
         if fenced or (fence is not None and fence[4]) or not line.strip():
             continue
+        written.append(line)
         if sum(line.count(c) for c in _QUOTE_CHARS) > MAX_QUOTES:
             line = line.translate(_NO_QUOTES)  # too many to pair in linear time: read as plain words
         out.append(line)
+    return out, written
+
+
+def sentence_spans(line: str) -> list[tuple[int, int]]:
+    """(start, end) of each sentence of line; a quoted span stays whole even with sentence punctuation inside."""
+    out = []
+    for m in _SENT.finditer(line):
+        text = m.group(0)
+        start, end = m.end() - len(text.lstrip()), m.start() + len(text.rstrip())
+        if start < end:
+            out.append((start, end))
     return out
-
-
-def sentences(line: str) -> list[str]:
-    """Sentences of one line; a quoted span stays whole even with sentence punctuation inside."""
-    return [m.group(0).strip() for m in _SENT.finditer(line) if m.group(0).strip()]
 
 
 def masked(sent: str) -> tuple[str, str]:
@@ -654,81 +665,79 @@ _VALUE = (
 # 名稱與等號、冒號之間可有粗體、行內程式碼或引號的標記（**password**: x、"token": x）。冒號後面
 # 的標記組至少要有一個記號：兩段可空的空白緊鄰時，一長串空白會讓比對回溯成平方時間。
 _KEY_END = r"[*_`'\"]{0,3}\s*[=:：]\s*(?:[*_]{1,3}\s*)?"
-# 遮掉的值先換成它，規則全跑完才換成 ***。它不是 ASCII，所以後面的規則不會把前一條遮過的值
-# 當成值或粗體記號再遮一次：Authorization: abc 不會變成 *****，Cookie 後面的網址也不會被遮。
+# 遮掉的字元先各換成一個它，寫 log 時才把連續的一段換成 ***。它不是 ASCII，所以後面的規則不會把
+# 前一條遮過的值當成值或粗體記號再遮一次：Authorization: abc 不會變成 *****，Cookie 後面的網址
+# 也不會被遮。一個字元換一個，遮完的行和原來一樣長，句子的位置照舊。
 _HIDDEN = "\ue000"
+_HIDDEN_RUN = re.compile(_HIDDEN + "+")
+# 每條規則的第 1 組是留下的開頭（名稱與分隔符號），其餘比對到的字都遮掉
 _SECRETS = (
-    (
-        re.compile(r"\b(\w+://)[^" + _NOT_ASCII + r"/:@'\"]+(?::[^" + _NOT_ASCII + r"/@'\"]*)?@", re.ASCII),
-        r"\1" + _HIDDEN + "@",
-    ),
-    (re.compile(r"\b((?:Bearer|Basic|Digest)\s+)[\w.~+/-]+=*", re.ASCII), r"\1" + _HIDDEN),
+    re.compile(r"\b(\w+://)[^" + _NOT_ASCII + r"/:@'\"]+(?::[^" + _NOT_ASCII + r"/@'\"]*)?(?=@)", re.ASCII),
+    re.compile(r"\b((?:Bearer|Basic|Digest)\s+)[\w.~+/-]+=*", re.ASCII),
     # Authorization: <scheme> <credential>；scheme 由下一條遮
-    (
-        re.compile(r"(authorization" + _KEY_END + r"['\"]?(?:[A-Za-z][\w.-]*\s+)?)" + _ASCII_RUN, re.ASCII | re.I),
-        r"\1" + _HIDDEN,
-    ),
+    re.compile(r"(authorization" + _KEY_END + r"['\"]?(?:[A-Za-z][\w.-]*\s+)?)" + _ASCII_RUN, re.ASCII | re.I),
     # Cookie: a=1; b=2、Set-Cookie: sid=x; Path=/：分號隔開的每一組都遮，下一條只會遮到第一個分號。
     # RFC 6265 的值可含 & ( ) | 與引號，所以每一組取到空白或分號為止，結尾的引號也一起遮掉。
-    (
-        re.compile(
-            r"(cookie[\w-]{0,40}" + _KEY_END + r")[^" + _NOT_ASCII + r";]+(?:;\s*[^" + _NOT_ASCII + r";]+)*",
-            re.ASCII | re.I,
-        ),
-        r"\1" + _HIDDEN,
+    re.compile(
+        r"(cookie[\w-]{0,40}" + _KEY_END + r")[^" + _NOT_ASCII + r";]+(?:;\s*[^" + _NOT_ASCII + r";]+)*",
+        re.ASCII | re.I,
     ),
-    (re.compile(r"(" + _SECRET_KEY + r"[\w-]{0,40}" + _KEY_END + ")" + _VALUE, re.ASCII | re.I), r"\1" + _HIDDEN),
+    re.compile(r"(" + _SECRET_KEY + r"[\w-]{0,40}" + _KEY_END + ")" + _VALUE, re.ASCII | re.I),
     # --password x
-    (
-        re.compile(r"((?<![\w-])--[\w-]{0,40}?" + _SECRET_KEY + r"[\w-]{0,40}\s+)(?!-)" + _VALUE, re.ASCII | re.I),
-        r"\1" + _HIDDEN,
-    ),
+    re.compile(r"((?<![\w-])--[\w-]{0,40}?" + _SECRET_KEY + r"[\w-]{0,40}\s+)(?!-)" + _VALUE, re.ASCII | re.I),
     # ["--token", "x"]
-    (
-        re.compile(r"(([\"'])--?[\w-]{0,40}?" + _SECRET_KEY + r"[\w-]{0,40}\2\s*,\s*)" + _VALUE, re.ASCII | re.I),
-        r"\1" + _HIDDEN,
-    ),
+    re.compile(r"(([\"'])--?[\w-]{0,40}?" + _SECRET_KEY + r"[\w-]{0,40}\2\s*,\s*)" + _VALUE, re.ASCII | re.I),
     # curl -u user:pass、--user 'user:pass'
-    (
-        re.compile(
-            r"((?<![\w-])(?:-u\s*|--user[=\s]+)(?:([\"'])[^:\"']+|[^" + _NOT_ASCII + r":\"']+):)"
-            r"(?(2)[^\"']*|[^" + _NOT_ASCII + r"\"'`]+)",
-            re.ASCII,
-        ),
-        r"\1" + _HIDDEN,
+    re.compile(
+        r"((?<![\w-])(?:-u\s*|--user[=\s]+)(?:([\"'])[^:\"']+|[^" + _NOT_ASCII + r":\"']+):)"
+        r"(?(2)[^\"']*|[^" + _NOT_ASCII + r"\"'`]+)",
+        re.ASCII,
     ),
-    (
-        re.compile(
-            r"\b(?:(?:sk|pk|gh[pousr]|xox[abprs])[-_][\w-]{16,}|github_pat_\w{16,}|AKIA[0-9A-Z]{16}\b)", re.ASCII
-        ),
-        _HIDDEN,
+    re.compile(
+        r"\b()(?:(?:sk|pk|gh[pousr]|xox[abprs])[-_][\w-]{16,}|github_pat_\w{16,}|AKIA[0-9A-Z]{16}\b)", re.ASCII
     ),
 )
 
 
 def _hide_secrets(text: str) -> str:
-    for pattern, repl in _SECRETS:
-        text = pattern.sub(repl, text)
-    return text.replace(_HIDDEN, "***")
+    """text with each character of a recognised credential replaced by _HIDDEN: the length does not change."""
+    for pattern in _SECRETS:
+        text = pattern.sub(lambda m: m.group(1) + _HIDDEN * (m.end() - m.end(1)), text)
+    return text
 
 
-def _excerpt(sent: str, at: int, hide: bool = False) -> str:
-    """At most 240 characters of sent that hold the match starting at index at of the masked text;
-    with hide, credentials are hidden before the cut, so the cut cannot keep a part of one."""
-    if len(sent) <= 240 and not hide:
-        return sent
+def _index(sent: str, at: int) -> int:
+    """The index in sent of index at of its masked text, which has no emphasis marks."""
     i, kept = 0, 0
-    for i, ch in enumerate(sent):  # the masked text has no emphasis marks: map its index back to sent
+    for i, ch in enumerate(sent):
         if ch != "*":
             if kept == at:
                 break
             kept += 1
-    if hide:
-        sent, i = _hide_secrets(sent), len(_hide_secrets(sent[:i]))
-        if len(sent) <= 240:
-            return sent
+    return i
+
+
+def _cut(sent: str, i: int) -> str:
+    """At most 240 characters of sent that hold index i."""
+    if len(sent) <= 240:
+        return sent
     start = max(0, min(i - 80, len(sent) - 240))
     return sent[:240] if start == 0 else "…" + sent[start + 1 : start + 240]
+
+
+def _excerpt(sent: str, at: int) -> str:
+    """At most 240 characters of sent that hold the match starting at index at of the masked text."""
+    return sent if len(sent) <= 240 else _cut(sent, _index(sent, at))
+
+
+def _logged(line: str, span: tuple[int, int], at: int) -> str:
+    """The sentence at span of line as the log keeps it, cut like _excerpt.
+
+    Credentials are hidden in the whole line first. So a value that the sentence split or the
+    240-character cut divides does not leave a part in the log."""
+    i = _index(line[span[0] : span[1]], at)
+    hidden = _hide_secrets(line)[span[0] : span[1]]
+    return _cut(_HIDDEN_RUN.sub("***", hidden), len(_HIDDEN_RUN.sub("***", hidden[:i])))
 
 
 def _excused_runs(lines: list[str]) -> list[bool]:
@@ -747,17 +756,20 @@ def _excused_runs(lines: list[str]) -> list[bool]:
 
 
 def scan(text: str) -> list[dict]:
-    """Flagged sentences: [{"kind": label|leftover, "text", "key", "excused", "sent", "at"}]."""
+    """Flagged sentences: [{"kind": label|leftover, "text", "key", "excused", "line", "span", "at"}].
+
+    text is the sentence for the agent; line[span[0]:span[1]] is the same sentence as the reply has it."""
     out: list[dict] = []
     index: dict[str, int] = {}  # a sentence's entry in out; a repeat is judged again where it stands
-    lines = prose_lines(text or "")
+    lines, written = prose_lines(text or "")
     runs: list[bool] | None = None  # built on the first bare heading, then reused
     for n, line in enumerate(lines):
         nxt = lines[n + 1] if n + 1 < len(lines) else ""
         if _TABLE_ROW.match(line) and _table_rule(nxt):
             continue  # a table's header row names columns, it claims nothing
-        parts = sentences(line)
-        for k, sent in enumerate(parts):
+        parts = sentence_spans(line)
+        for k, span in enumerate(parts):
+            sent = line[span[0] : span[1]]
             found = classify(sent, k == 0)
             if not found:
                 continue
@@ -777,7 +789,7 @@ def scan(text: str) -> list[dict]:
             # digits, spaces and punctuation do not make a sentence new to an agent that saw it
             key = hashlib.sha256(re.sub(r"[\s\d\W_]+", "", sent).encode("utf-8", "replace")).hexdigest()[:12]
             at = found.pop("at")
-            out.append({**found, "text": _excerpt(sent, at), "key": key, "sent": sent, "at": at})
+            out.append({**found, "text": _excerpt(sent, at), "key": key, "line": written[n], "span": span, "at": at})
     return out
 
 
@@ -969,9 +981,9 @@ def main() -> int:
                 "action": action,
                 "mode": mode,
                 "session": session,
-                "items": [_excerpt(f["sent"], f["at"], hide=True) for f in res["items"]],
+                "items": [_logged(f["line"], f["span"], f["at"]) for f in res["items"]],
                 "more": res["more"],
-                "excused": [_excerpt(f["sent"], f["at"], hide=True) for f in res["excused"][:MAX_ITEMS]],
+                "excused": [_logged(f["line"], f["span"], f["at"]) for f in res["excused"][:MAX_ITEMS]],
                 "ts": int(time.time()),
             }
         )
