@@ -1175,6 +1175,13 @@ class Release(Base):
         seen = json.loads((self.gate / "full.json").read_text())["seen"]
         self.assertEqual((len(seen), seen[0], seen[-1]), (finish_gate.MAX_SEEN, "k1", key))
 
+    def test_a_turn_whose_first_stop_blocks_still_prunes(self):
+        self.stop(BAD, session="old")
+        past = time.time() - finish_gate.STALE - 60
+        os.utime(self.gate / "old.json", (past, past))
+        self.assertEqual(self.stop(BAD, session="other")["decision"], "block")
+        self.assertFalse((self.gate / "old.json").exists())
+
     def test_stale_state_and_temp_files_are_pruned_and_nothing_else(self):
         self.stop(BAD, session="old")
         self.stop(BAD, session="recent")
