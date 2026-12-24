@@ -255,7 +255,8 @@ def joined_values: (map(tostring) | join(", "));
 # challengerEntry.commit: null is legal only on a migrated legacy scalar; otherwise 4-64 hex.
 def is_commit_ref: (. == null) or ((type == "string") and test("^[0-9a-f]{4,64}\\z"));
 def is_array_or_null: (. == null) or (type == "array");
-# Prefix-aware identity used only for cross-entry graph checks. No Git lookup is available here;
+# Prefix-aware identity for the cross-entry checks: the supersedes graph and the ledger /
+# extra_commits disjointness check. No Git lookup is available here;
 # either side may be a historical abbreviation, so exact-one textual prefix matching is the
 # fail-loud boundary.
 def same_ref($a; $b):
