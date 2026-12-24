@@ -652,20 +652,21 @@ _VALUE = (
     r"|`[^`" + _NOT_TEXT + r"]{0,200}`|[\"'`]?" + _ASCII_RUN + ")"
 )
 # 名稱與等號、冒號之間可有粗體、行內程式碼或引號的標記（**password**: x、"token": x）。冒號後面
-# 的標記組至少要有一個記號：兩段可空的空白緊鄰時，一長串空白會讓比對回溯成平方時間。標記組也
-# 不能吃前一條留下的 ***，整段或一部分都不行：否則同一個值會再遮一次（*****），或 *** 被當成
-# 粗體，改遮它後面的字。
-_KEY_END = r"[*_`'\"]{0,3}\s*[=:：]\s*(?:(?!\*\*\*(?![*_]))[*_]{1,3}(?![*_])\s*)?"
+# 的標記組至少要有一個記號：兩段可空的空白緊鄰時，一長串空白會讓比對回溯成平方時間。
+_KEY_END = r"[*_`'\"]{0,3}\s*[=:：]\s*(?:[*_]{1,3}\s*)?"
+# 遮掉的值先換成它，規則全跑完才換成 ***。它不是 ASCII，所以後面的規則不會把前一條遮過的值
+# 當成值或粗體記號再遮一次：Authorization: abc 不會變成 *****，Cookie 後面的網址也不會被遮。
+_HIDDEN = "\ue000"
 _SECRETS = (
     (
         re.compile(r"\b(\w+://)[^" + _NOT_ASCII + r"/:@'\"]+(?::[^" + _NOT_ASCII + r"/@'\"]*)?@", re.ASCII),
-        r"\1***@",
+        r"\1" + _HIDDEN + "@",
     ),
-    (re.compile(r"\b((?:Bearer|Basic|Digest)\s+)[\w.~+/-]+=*", re.ASCII), r"\1***"),
+    (re.compile(r"\b((?:Bearer|Basic|Digest)\s+)[\w.~+/-]+=*", re.ASCII), r"\1" + _HIDDEN),
     # Authorization: <scheme> <credential>；scheme 由下一條遮
     (
         re.compile(r"(authorization" + _KEY_END + r"['\"]?(?:[A-Za-z][\w.-]*\s+)?)" + _ASCII_RUN, re.ASCII | re.I),
-        r"\1***",
+        r"\1" + _HIDDEN,
     ),
     # Cookie: a=1; b=2、Set-Cookie: sid=x; Path=/：分號隔開的每一組都遮，下一條只會遮到第一個分號。
     # RFC 6265 的值可含 & ( ) | 與引號，所以每一組取到空白或分號為止，結尾的引號也一起遮掉。
@@ -674,18 +675,18 @@ _SECRETS = (
             r"(cookie[\w-]{0,40}" + _KEY_END + r")[^" + _NOT_ASCII + r";]+(?:;\s*[^" + _NOT_ASCII + r";]+)*",
             re.ASCII | re.I,
         ),
-        r"\1***",
+        r"\1" + _HIDDEN,
     ),
-    (re.compile(r"(" + _SECRET_KEY + r"[\w-]{0,40}" + _KEY_END + ")" + _VALUE, re.ASCII | re.I), r"\1***"),
+    (re.compile(r"(" + _SECRET_KEY + r"[\w-]{0,40}" + _KEY_END + ")" + _VALUE, re.ASCII | re.I), r"\1" + _HIDDEN),
     # --password x
     (
         re.compile(r"((?<![\w-])--[\w-]{0,40}?" + _SECRET_KEY + r"[\w-]{0,40}\s+)(?!-)" + _VALUE, re.ASCII | re.I),
-        r"\1***",
+        r"\1" + _HIDDEN,
     ),
     # ["--token", "x"]
     (
         re.compile(r"(([\"'])--?[\w-]{0,40}?" + _SECRET_KEY + r"[\w-]{0,40}\2\s*,\s*)" + _VALUE, re.ASCII | re.I),
-        r"\1***",
+        r"\1" + _HIDDEN,
     ),
     # curl -u user:pass、--user 'user:pass'
     (
@@ -694,13 +695,13 @@ _SECRETS = (
             r"(?(2)[^\"']*|[^" + _NOT_ASCII + r"\"'`]+)",
             re.ASCII,
         ),
-        r"\1***",
+        r"\1" + _HIDDEN,
     ),
     (
         re.compile(
             r"\b(?:(?:sk|pk|gh[pousr]|xox[abprs])[-_][\w-]{16,}|github_pat_\w{16,}|AKIA[0-9A-Z]{16}\b)", re.ASCII
         ),
-        "***",
+        _HIDDEN,
     ),
 )
 
@@ -708,7 +709,7 @@ _SECRETS = (
 def _hide_secrets(text: str) -> str:
     for pattern, repl in _SECRETS:
         text = pattern.sub(repl, text)
-    return text
+    return text.replace(_HIDDEN, "***")
 
 
 def _excerpt(sent: str, at: int, hide: bool = False) -> str:
