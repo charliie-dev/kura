@@ -598,8 +598,10 @@ class Detection(unittest.TestCase):
         self.assertEqual(kinds("| 未驗證：CI 還沒跑 | 無 |"), [("label", False)])
         self.assertEqual(kinds("| 沒跑測試 | 無 |"), [("label", False)])
         self.assertEqual(kinds("| 未驗證 | | 無 |"), [("label", False)])
+        self.assertEqual(kinds("| 測試還沒跑 | 無 | |"), [("label", False)])
         self.assertEqual(kinds("| 測試還沒跑，還留著的分支 | 無 |"), [("label", False)])
         self.assertEqual(kinds("| 未驗證：還沒跑的測試 | 無 |"), [("label", False)])
+        self.assertEqual(kinds("| 還沒刪的 /tmp 我也沒驗證 | 無 |"), [("label", False)])
         self.assertEqual(kinds("| 還留著 feat/x 的分支 | 無 |"), [("leftover", False)])
         self.assertEqual(kinds("| 這是從設定推論的內容 | 無 |"), [("label", False)])
         for row in (
@@ -611,6 +613,9 @@ class Detection(unittest.TestCase):
             "| 還沒跑的測試 | 無 |",
             "| 還留著的分支： | 無 |",
             "| 我還沒跑過的 e2e 測試 | 無 |",
+            "| 還留著的分支、worktree、暫存檔 | 無 |",
+            "| 還沒刪的 /tmp/demo | 無 |",
+            "| 未驗證 | 無 | |",
         ):
             self.assertEqual(kinds(row), [])
         # a "none" answers only the words it follows, not every claim in the sentence
@@ -788,6 +793,8 @@ class Detection(unittest.TestCase):
             ("nested phrases", ("我沒" + "在上" * 16) * (size // 34)),
             ("word runs", "branch-" * (size // 7)),
             ("negations before a label", "無或" * (size // 2 - 8) + "未驗證。"),
+            # label words and cell nouns have one reading each: a long run that fails at its end is read once
+            ("cell nouns before other text", "| 還沒刪的" + "測試檔" * (size // 3 - 12) + "甲 | 無 |"),
         ]
         replies = [(name, "\n".join(f"{i:05d}{line}"[:size] for i in range(finish_gate.MAX_TEXT // size))) for name, line in lines]
         replies += [

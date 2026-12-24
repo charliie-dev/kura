@@ -63,7 +63,8 @@ agent 接著二選一：用現有工具與授權當場查證或收尾，或在�
      還留著的分支：無）；只有標題而下一行是「無」；兩格的表格列第二格是「無」，而第一格本身就是
      標題（見下面「標題」，標點、空白與數字不算），或是修飾名詞的片語：動詞（刪、清、關、移除、
      切回、留著、跑、執行、驗證、確認、測試、推論等，可帶「過／完／完成／完畢」）緊接「的」，再接
-     「項目／事項／部分／地方／內容」、OBJ 或測試類的詞；名詞可以用「與／和／及／或／跟」、頓號、
+     「項目／事項／部分／地方／內容／檔案／目錄／資料夾」、OBJ（暫存檔、/tmp/demo 這種完整的名詞
+     也算）或測試類的詞；第二格之後的欄都留空時仍算兩格；名詞可以用「與／和／及／或／跟」、頓號、
      逗號或斜線並列，最後可以有冒號；片語裡沒有「是」、逗號、分號或冒號（放行的例子：
      「| 未驗證、未實測： | 無 |」「| 還沒刪的分支和 worktree | 無 |」「| 還沒跑的測試 | 無 |」；
      「| 測試還沒跑 | 無 |」「| 還留著 feat/x 的分支 | 無 |」「| 這是從設定推論的內容 | 無 |」
@@ -332,11 +333,11 @@ LEFTS = [
         None,
     ),
 ]
-_OBJ = (
-    r"分支|暫存|日誌|背景工作|背景程式|容器|測試訊息|測試資料|測試檔|/tmp"
-    r"|(?<![A-Za-z])(?:branch(?:es)?|worktrees?|stash|logs?|sessions?|panes?|teammates?|subagents?|containers?)"
+_OBJ_EN = (
+    r"(?<![A-Za-z])(?:branch(?:es)?|worktrees?|stash|logs?|sessions?|panes?|teammates?|subagents?|containers?)"
     r"(?![A-Za-z])"
 )
+_OBJ = r"分支|暫存|日誌|背景工作|背景程式|容器|測試訊息|測試資料|測試檔|/tmp|" + _OBJ_EN
 OBJ = re.compile(_OBJ, re.I)
 PLACE = re.compile(
     _OBJ + r"|儲存庫|(?<![A-Za-z])(?:clones?|checkouts?|repos?)(?![A-Za-z])|(?<![\w/])" + _BRANCH, re.I
@@ -561,7 +562,12 @@ def _own_match(bare: str, plain: str, name: str, pattern: re.Pattern, need, cuts
 
 
 _SEP = _AND + r"、,，/／"  # 並列用的連接字與記號
-_NOUN = r"(?:項目|事項|部分|地方|內容|" + _OBJ + r"|" + TEST.pattern + r")"
+# 片語裡的名詞：泛稱、檔案類、OBJ 與測試類的詞。這裡整格都要配得上，所以 _OBJ 的字首寫成完整的
+# 名詞（暫存檔＝暫存＋檔、測試檔＝測試＋檔、/tmp/demo 整段），而且各選項互不重疊，一串字只有一種拆法
+_NOUN = (
+    r"(?:項目|事項|部分|地方|內容|檔案|檔|目錄|資料夾|分支|暫存|日誌|背景工作|背景程式|容器|測試訊息|測試資料"
+    r"|/tmp[A-Za-z0-9._/\-]*(?![A-Za-z0-9._/\-])|" + _OBJ_EN + r"|" + TEST.pattern + r")"
+)
 _VERB_END = (
     r"(?:刪除?|刪掉|清(?:掉|理|除)?|關(?:閉|掉)?|移除|切回|切到|留著|留有|收尾"
     r"|跑|執行|驗證|查證|實測|確認|測試|核對|核實|檢查|試|測|看|讀|查|推論|推測|推斷)(?:過|完成|完畢|完)?"
@@ -588,6 +594,8 @@ def classify(sent: str, first: bool) -> dict | None:
     # 外側的直線前後是空字串；中間的空格是一欄，「| 未驗證 | | 無 |」是三欄
     cells = cells[1:] if cells and not cells[0] else cells
     cells = cells[:-1] if cells and not cells[-1] else cells
+    if len(cells) > 2 and not any(cells[2:]):
+        cells = cells[:2]  # 後面留空的欄不算：「| 未驗證 | 無 | |」答的仍是第一格
     # 「| 未驗證 | 無 |」答的是第一格；第一格是完整的說法時（| 測試還沒跑 | 無 |），「無」答的是另一欄
     if len(cells) == 2 and _NONE_CELL.fullmatch(cells[1]) and _names_a_column(cells[0]):
         return None
