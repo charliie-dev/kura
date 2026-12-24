@@ -239,6 +239,9 @@ const p = `template ${'agent("x")'} text`
             ("fable-ok: no brackets at all", "model: fable"),
             ("[fable ok] 全形＜fable-ok：理由＞", "model: fable"),
             ("fork_ok: needs the thread", "subagent_type: fork"),
+            ("<FORK-OK: needs the thread>", "subagent_type: fork"),
+            ("fork ok, needs the thread", "subagent_type: fork"),
+            ("fable_ok user asked", "model: fable"),
         ):
             with self.subTest(description=description):
                 out = self.agent(description=description)
@@ -278,6 +281,14 @@ const p = `template ${'agent("x")'} text`
                         description="<fable-ok: opus missed it twice>",
                     )
                 )
+
+    def test_a_fable_dispatch_still_needs_the_strict_marker(self):
+        # The loose spellings only stop a fill; they never let a fable dispatch through.
+        for description in ("fable-ok: user asked for it", "[fable ok] user asked", "<fable-ok: x>",
+                            "<Fable-OK：使用者要求用 fable>"):
+            with self.subTest(description=description):
+                self.assertTrue(self.denied(self.agent(model="fable", description=description)))
+        self.assertIsNone(self.agent(model="fable", description="<fable-ok: user asked for it>"))
 
     def test_workflow_fable_literal_needs_a_reason(self):
         bad = (
