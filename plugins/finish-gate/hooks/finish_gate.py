@@ -61,9 +61,11 @@ agent 接著二選一：用現有工具與授權當場查證或收尾，或在�
    - 「符合／證實了我的推測」；
    - 命中後面（同一子句、10 個單位內，不跨過「但／不過／可是／然而」）接「：無」（未驗證：無、
      還留著的分支：無）；只有標題而下一行是「無」；兩格的表格列第二格是「無」，而第一格只有命中
-     的說法，後面最多加「的」與「項目／事項／部分／地方／內容」或 OBJ（「| 未驗證 | 無 |」
-     「| 還留著的分支 | 無 |」；「| 測試還沒跑 | 無 |」「| 未驗證：CI 還沒跑 | 無 |」的第一格還有
-     別的字，那裡的「無」答的是別欄）。「無」也可以寫成「沒有／none／N/A／0」，後面可以接句讀
+     的說法，後面依序最多再接：並列的標記詞（以「與／和／及／或／跟」、頓號、逗號或斜線連接）、
+     「的」、「項目／事項／部分／地方／內容」或並列的 OBJ、冒號（「| 未驗證 | 無 |」「| 未驗證、
+     未實測： | 無 |」「| 還沒刪的分支和 worktree | 無 |」；「| 測試還沒跑 | 無 |」「| 未驗證：CI
+     還沒跑 | 無 |」的第一格還有別的字，那裡的「無」答的是別欄）。「無」也可以寫成「沒有／none／
+     N/A／0」，後面可以接句讀
      或括號說明（未驗證：無（以上皆已實測））。下一行開頭只認清單、引用、表格、括號與粗體記號，
      「0」後面不能接數字，所以「10. …」「1.0.55 …」「0.5 秒」不是「無」，清單編號「0. …」
      「0) …」也不是；
@@ -517,11 +519,15 @@ def _own_match(bare: str, plain: str, name: str, pattern: re.Pattern, need, cuts
     return None
 
 
-_CELL_TAIL = re.compile(r"的?(?:項目|事項|部分|地方|內容|" + _OBJ + r")?", re.I)
+_SEP = _AND + r"、,，/／"  # 並列用的連接字與記號
+_NOUN = r"(?:項目|事項|部分|地方|內容|" + _OBJ + r")"
+_CELL_TAIL = re.compile(
+    r"(?:[" + _SEP + r"]?" + _LW + r")*的?(?:" + _NOUN + r"(?:[" + _SEP + r"]?" + _NOUN + r")*)?[:：]?", re.I
+)
 
 
 def _bare_cell(cell: str, pattern: re.Pattern) -> bool:
-    """The cell is the matched words alone, maybe with 的 and a generic noun or an OBJ after them."""
+    """The cell is the matched words alone, maybe followed by more label words, 的, nouns and a colon."""
     m = pattern.match(cell)
     return bool(m) and bool(_CELL_TAIL.fullmatch(re.sub(r"[\s*_`]+", "", cell[m.end() :])))
 

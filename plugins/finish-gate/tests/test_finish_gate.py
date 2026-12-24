@@ -579,7 +579,13 @@ class Detection(unittest.TestCase):
         # the "none" of a two-cell row answers the first cell only when that cell is the matched words
         self.assertEqual(kinds("| 驗證狀態 | 卡點 |\n|---|---|\n| 測試還沒跑 | 無 |"), [("label", False)])
         self.assertEqual(kinds("| 未驗證：CI 還沒跑 | 無 |"), [("label", False)])
-        for row in ("| 還留著的分支 | 無 |", "| 還留著的 worktree | 無 |", "| 還沒刪的分支 | 無 |"):
+        for row in (
+            "| 還留著的分支 | 無 |",
+            "| 還留著的 worktree | 無 |",
+            "| 還沒刪的分支 | 無 |",
+            "| 未驗證、未實測： | 無 |",
+            "| 還沒刪的分支和 worktree | 無 |",
+        ):
             self.assertEqual(kinds(row), [])
         # a "none" answers only the words it follows, not every claim in the sentence
         self.assertEqual(kinds("這點我還沒驗證，已知副作用：無。"), [("label", False)])
