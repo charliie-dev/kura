@@ -6,17 +6,33 @@ your own owners. It covers `gh issue`, `gh pr`, `gh release`, `gh gist` and writ
 you decide. Text the gate cannot read before the command runs is sent back to the agent to rewrite,
 without a dialog.
 
+## Install
+
+1. Install the parser the hook reads commands with (tree-sitter and tree-sitter-bash, the same
+   packages bashka and agent-guard use), once per machine:
+
+   ```sh
+   python3 -IS <plugin>/hooks/_kura_run.py --setup-pydeps
+   ```
+
+   Until they exist the hook does not run: it is an advisory gate, so nothing is blocked and
+   nothing is checked.
+2. Enable the plugin.
+3. Create the config file below. Without it the gate does nothing.
+
 ## Configure
 
-The gate does nothing until its config file exists. Copy `terms.example.toml` to
-`${XDG_CONFIG_HOME:-~/.config}/outbound-post-gate/terms.toml` and fill in:
+Copy `terms.example.toml` to `${XDG_CONFIG_HOME:-~/.config}/outbound-post-gate/terms.toml` and
+fill in:
 
 ```toml
 own_owners = ["your-user", "your-org"]             # posts to these owners are never checked
 private_terms = ["your-org", "internal-prefix-"]    # case-insensitive substrings, 3+ characters
 ```
 
-The file is yours to keep: nothing in this plugin carries private names.
+Both keys are required and no other key is allowed. A file that cannot be read, lacks a key or has
+an unknown one asks on every gh post, so a broken or misspelt file is noticed. The file is yours to
+keep: nothing in this plugin carries private names.
 
 ## What asks
 
@@ -24,28 +40,46 @@ The file is yours to keep: nothing in this plugin carries private names.
 |---|---|---|
 | one of `own_owners` | anything | passes |
 | another owner, a gist, or unknown | contains a private term | asks, naming the terms |
-| another owner or a gist | cannot be read before the command runs | denied: the agent is told to resend with `--body-file <absolute path>` and literal text |
+| another owner or a gist | cannot be read before the command runs | denied: the agent is told how to resend it in a readable form |
 | unknown | cannot be read | passes |
 | any | readable, no private term | passes |
 
-Text cannot be read when it comes from stdin, `--fill`, a missing file, or a title or body that
-holds `$VAR` or `$(…)`. A variable the same command sets to a literal (`D=/abs/dir`,
-`B='text'`) is followed, and so is a body file the same command writes from a heredoc.
+The target is the first of these that the command gives: the owner in the path of a `gh api` call
+(`repos/<owner>/…`, `orgs/<owner>/…`; `gists` is a gist); a GitHub issue or pull request URL given
+as an argument; `-R/--repo`; `GH_REPO` (set in front of the command, exported earlier in it, or in
+the environment); the git remotes of the directory gh runs in, which is the session's working
+directory moved by any literal `cd` in the command. A remote owned by someone else makes it an
+outside target; a `cd` to a path that is not literal, or a `gh api` path outside `repos/` and
+`orgs/`, makes it unknown.
 
-The target comes from `-R/--repo`, a GitHub URL in the command, the path of `gh api`, or the git
-remotes of the working directory (any remote owned by someone else makes it an outside target).
-The text is the gh command's own words, a heredoc body, and the files named by `--body-file`,
-`--notes-file`, `--input`, `-F key=@file` or `gh gist create`.
+The text is the gh command's own words and whatever it is fed:
 
-A config file that cannot be parsed asks on every gh post, so a broken file is noticed.
+- a heredoc or here-string on stdin, a file redirected to stdin, or `cat <files> | gh …`;
+- the files named by `--body-file`, `--notes-file`, `--input`, `-F key=@file`, `gh gist create`
+  and `gh gist edit`;
+- `"$(cat <<'EOF' … EOF)"` and `"$(cat <file>)"` in a title or body;
+- a variable the same command sets to a literal (`D=/abs/dir`, `B='text'`);
+- a file the same command writes with `cat`/`tee` from a heredoc or from a readable file, also
+  when its path is held in a variable such as `B=$(mktemp)`.
+
+Text cannot be read when it comes from another program's output (a pipe, `$(…)`, backticks), from
+a variable the command does not set to a literal, from `--fill` or `--notes-from-tag`, from a
+missing, oversized (over 512 KB) or non-regular file, or from a file the same command writes in
+any other way. Fetching a body, editing it and posting it back in one command is therefore denied
+for an outside target: write the file in one command and post it in the next.
 
 ## Limits
 
-- Only `gh` on the command line is seen: commit messages pushed with git, `curl` against the API,
-  GitHub MCP tools and `gh` calls inside a script are not.
+- Only `gh` in the command itself is seen: commit messages pushed with git, `curl` against the
+  API, GitHub MCP tools, and `gh` behind an alias, a function, `eval`, `bash -c`, `xargs` or a
+  script are not. Release assets are not read.
+- A command the parser cannot read is searched as a whole instead: a private term asks, nothing is
+  denied, and a line of documentation that looks like a gh post counts as one.
 - `gh api graphql` is not checked: a mutation names its target by node id.
 - A fork cloned without an `upstream` remote looks like your own repository, although
   `gh pr create` resolves the parent over the network.
+- Files written by `cp`, `mv`, `sed -i` or another program in the same command are not tracked;
+  the gate reads what is on disk before the command runs.
 - It guards against forgetting, not against evasion: split or encoded terms pass.
 - Codex has no ask decision, so a term match passes there; the deny for unreadable text still holds.
 

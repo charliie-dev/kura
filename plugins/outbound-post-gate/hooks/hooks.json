@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -IS \"${CLAUDE_PLUGIN_ROOT}/hooks/_kura_run.py\" --gate advisory outbound_post_gate.py",
+            "command": "python3 -IS \"${CLAUDE_PLUGIN_ROOT}/hooks/_kura_run.py\" --gate advisory --pydeps outbound_post_gate.py",
             "timeout": 10
           }
         ]

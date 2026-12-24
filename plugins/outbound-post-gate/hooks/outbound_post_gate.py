@@ -8,53 +8,66 @@ gist、`gh api` 寫入），而那段文字含使用者設定檔列出的私有�
 
 0. Threat model：
 - 防漂移的提示型偏嚴 gate：防誠實但健忘的 agent 在上游 issue／PR 裡順手寫出公司名、內部 repo 名。
-  ask 之後由使用者決定；不 deny。
-- 字串比對型：不承諾完整語意，只認常見入口（指令位置上的 `gh issue|pr|release|gist|api`）。
-  它也會攔到貼文內文裡「談論」私有字樣的文字，這正是要攔的東西；指令其他子句（例如 `cd` 的路徑）
-  出現字樣不算，但指令含 heredoc 或解析不了時會改掃整段指令。heredoc 內文、測試 payload、文件段落
-  裡若有一行長得像 gh 貼文指令，也會被當成指令；遇到這種情況，內容改走 Write／Edit 落檔。
+  字樣命中時 ask，由使用者決定；讀不到內文時 deny，由 agent 改寫重送。
+- 用 tree-sitter-bash 解析指令（與 bashka、agent-guard 同一份 pydeps），讀出每個 `gh` 指令的引數、
+  引號種類、heredoc 內文、同一個指令裡的 `cd` 與字面變數指派。仍只認常見入口，不承諾完整的 shell
+  語意：別名、函式呼叫、`eval`、`bash -c '…'`、`xargs gh`、script 檔裡的 `gh` 都看不到；迴圈只照
+  原始碼順序看一遍。
+- 只比對貼文自己的文字（gh 的引數、餵給它的 heredoc 或 here-string、它指到的檔案）；同一個指令其他
+  子句出現字樣不算。解析失敗時退回整段指令比對，這時文件或測試資料裡一行長得像 gh 貼文的文字也會被
+  當成指令；遇到這種情況，內容改走 Write／Edit 落檔。
 - 明文不承諾：
-  1. 不看 `gh` 以外的出口：`git push` 的 commit message、`curl` 打 GitHub API、GitHub MCP 工具、
-     script 裡面再呼叫的 `gh`（hook 只看得到 `bash script.sh` 這一行）。
-  2. 只用本機資訊判斷目標：`-R/--repo`、指令裡的 GitHub URL、`gh api` 的路徑、cwd 的 git remote。
-     fork 的 clone 若沒有設 upstream remote，`gh pr create` 會經網路解析到上游，本 hook 看不到，
-     會當成自己的 repo 放行。
-  3. 不防主動規避：把字樣拆開、編碼、改寫設定檔或建立停用 sentinel 都擋不住（sentinel 路徑由
+  1. 不看 `gh` 以外的出口：`git push` 的 commit message、`curl` 打 GitHub API、GitHub MCP 工具。
+     `gh release` 上傳的 asset 檔案也不讀。
+  2. 只用本機資訊判斷目標：指令裡的 GitHub URL、`-R/--repo`、`GH_REPO`（同一個指令裡的前置指派或
+     `export`，或 hook 自己的環境變數）、`gh api` 的路徑、執行時工作目錄（payload 的 cwd 加上指令裡
+     的字面 `cd`）的 git remote。先前的 Bash 呼叫 export 的 `GH_REPO` 看不到。fork 的 clone 若沒有
+     設 upstream remote，`gh pr create` 會經網路解析到上游，本 hook 會當成自己的 repo 放行。
+  3. `gh api graphql` 不看：mutation 的目標是 node id，從指令判不出 owner。
+  4. 同一個指令裡寫出的檔案只追蹤重導向（`>`、`>>`）與 `tee`；`cp`、`mv`、`sed -i` 或其他程式寫的
+     檔案不追蹤，比對到的是磁碟上執行前的內容。
+  5. 不防主動規避：把字樣拆開、編碼、改寫設定檔或建立停用 sentinel 都擋不住（sentinel 路徑由
      agent-guard 對寫入 ask；設定檔不在它的保護範圍）。
 - 判不出來時的方向（提示型偏嚴）：
   - payload 壞掉、不是 Bash、沒有 `gh`、內部例外 → 放行。
-  - 設定檔不存在 → 放行（尚未啟用）。設定檔存在但讀不懂 → 對 gh 貼文 ask，讓使用者看見它壞了。
-  - 目標確定是外部（或 gist），且內文讀不到（stdin、`--fill`、標題或內文裡未展開的變數或命令替換、
-    讀不到的檔案）→ deny，訊息要 agent 改成讀得到的寫法重送；不問使用者。回放 2026-11-24 起一個月的
-    真實 gh 指令時，這一格若用 ask 會問 59 次而字樣命中 0 次，所以改成由 agent 自己重寫。
-  - 目標判不出來：有字樣 → ask；讀不到或沒有字樣 → 放行。
-  - `gh api graphql` 不看：mutation 的目標是 node id，從指令判不出 owner。
+  - pydeps 還沒安裝 → runner 在提示型 gate 下不啟動本檔，等於沒有生效（README 寫了安裝指令）。
+  - 設定檔不存在 → 放行（尚未啟用）。設定檔存在但讀不懂、缺 key 或有不認得的 key → 對 gh 貼文
+    ask，讓使用者看見它壞了。
+  - 目標確定是外部（或 gist），且內文讀不到（stdin 來自查不出內容的 pipe、`--fill`、
+    `--notes-from-tag`、標題或內文裡查不出值的變數或命令替換、讀不到或同一個指令才產生的檔案）
+    → deny，訊息要 agent 改成讀得到的寫法重送；不問使用者。回放 2026-11-24 起一個月的真實 gh 指令
+    時，這一格若用 ask 會問 59 次而字樣命中 0 次，所以改成由 agent 自己重寫。
+  - 目標判不出來（變數、判不出的工作目錄）：有字樣 → ask；讀不到或沒有字樣 → 放行。
 - Codex 沒有 ask：runner 在提示型 gate 下會讓 ask 通過，所以字樣命中在 Codex 不會攔；deny 照常生效。
 
 1. Surface 四分表：
 | 類別 | 範圍 |
 |---|---|
-| Locked | 本檔與產生的 hooks.json、_kura_run.py（kura plugin 安裝目錄） |
+| Locked | 本檔與產生的 hooks.json、_kura_run.py、pydeps.txt（kura plugin 安裝目錄） |
 | Editable | 貼文草稿、`--body-file` 指到的檔案、一般原始碼 |
 | Append-only | <state>/outbound-post-gate.jsonl（每次 ask／deny 一列：時間、session、目標、原因、字樣數；不記內文） |
-| Human-controlled | 設定檔 ${XDG_CONFIG_HOME:-~/.config}/outbound-post-gate/terms.toml、<state>/outbound-post-gate.disabled、env OUTBOUND_POST_GATE_DISABLE=1、plugin 的安裝與啟用 |
+| Human-controlled | 設定檔 ${XDG_CONFIG_HOME:-~/.config}/outbound-post-gate/terms.toml、<state>/outbound-post-gate.disabled、env OUTBOUND_POST_GATE_DISABLE=1、plugin 的安裝與啟用、pydeps 的安裝 |
 
 <state> 預設 ~/.local/state/agent-hooks，OUTBOUND_POST_GATE_STATE_DIR 可改（測試用）；
 OUTBOUND_POST_GATE_CONFIG 可改設定檔路徑（測試用）。
 
-Locked 面三路徑：bootstrap＝使用者從 kura marketplace 安裝並啟用，再建立設定檔；update＝PR 提交到
-kura 後由使用者更新 plugin；recovery＝sentinel、env，或停用 plugin。每次 ask 與 deny 都寫 audit log。
+Locked 面三路徑：bootstrap＝使用者從 kura marketplace 安裝並啟用、執行一次 `--setup-pydeps`，再建立
+設定檔；update＝PR 提交到 kura 後由使用者更新 plugin；recovery＝sentinel、env，或停用 plugin。
+每次 ask 與 deny 都寫 audit log。
 
 4. 繞行場景表：
-1. 內文改走 `--body-file`、heredoc 或 `-F body=@file` → 檔案內容與 heredoc 內文一併比對；路徑或內文
-   用同一個指令先前以字面值指派的變數（`D=/abs/dir`、`B='text'`）時先代入再讀。
-2. 內文用 `$(cat x)`、`$VAR`、stdin 或 `--fill` 帶入，讓字樣不出現在指令裡 → 目標確定不是自己的
-   owner 時視為讀不到，deny 並要求改用 `--body-file`。
-3. 不寫 `-R`，靠 cwd 決定目標 → 讀 cwd 的 git remote；任何一個 remote 的 owner 不在清單就算外部。
-4. 用 `gh api -X POST repos/<owner>/<repo>/issues` 或 `gh gist create` 代替 `gh issue create` →
-   `gh api` 的寫入方法與 gist 都算貼文；gist 一律當外部。
-5. 把 `gh` 藏在 `bash -c '…'`、`eval`、script 檔或另一個工具裡 → 不承諾（第 1 條）；`bash -c` 的字串
-   因為整段解析不了而退回整段比對時仍可能命中。
+1. 內文改走 `--body-file`、heredoc、here-string 或 `-F body=@file` → 檔案內容與 heredoc 內文一併
+   比對；`"$(cat <<'EOF' … EOF)"`、`"$(cat file)"`、`cat file | gh … -F -` 讀它的 heredoc 或檔案；
+   路徑或內文用同一個指令先前以字面值指派的變數時先代入再讀。
+2. 內文用查不出值的 `$VAR`、`$(…)`、反引號、pipe 的 stdin 或 `--fill` 帶入 → 目標確定不是自己的
+   owner 時視為讀不到，deny。同一個指令先寫入再貼出的檔案，除非內容是由 heredoc 或讀得到的檔案經
+   `cat`／`tee` 寫入，也算讀不到，不拿磁碟上的舊內容代替。
+3. 不寫 `-R`，靠工作目錄決定目標，或先 `cd` 到別的 repository → 追蹤字面 `cd`，讀那個目錄的 git
+   remote；任何一個 remote 的 owner 不在清單就算外部；`cd` 的參數不是字面值時目標算判不出來。
+4. 用 `gh api -X POST repos/<owner>/<repo>/issues`、`gh gist create`、`GH_REPO=… gh …` 代替
+   `gh issue create -R …` → 都算貼文；gist 一律當外部。
+5. 把 `gh` 放進 `for`／`if`／`$(…)`／subshell → 語法樹裡的每個指令都看。放進 `bash -c '…'`、`eval`、
+   `xargs` 或 script 檔 → 不承諾（threat model）。
 """
 
 from __future__ import annotations
@@ -62,7 +75,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shlex
 import stat
 import subprocess
 import sys
@@ -71,34 +83,93 @@ import tomllib
 from pathlib import Path
 
 MAX_FILE = 512 * 1024
+MAX_COMMAND = 2 * 1024 * 1024
 MIN_TERM = 3
 GIT_SECONDS = 2.0
-OPERATORS = frozenset({";", ";;", "&", "&&", "|", "||", "|&", "(", ")"})
-WRAPPERS = frozenset({"command", "builtin", "env", "exec", "time", "nohup"})
-ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+# A piece of a word whose value cannot be known before the command runs is written "\x00<label>\x01".
+# UNKNOWN has no label; an unset or command-assigned variable carries its name, so that two uses of
+# "$body" are seen to name the same file even though the path itself is not known.
+UNKNOWN = "\x00\x01"
+UNKNOWN_PIECE = re.compile("\x00[^\x01]*\x01")
+CHANGING_VARIABLES = frozenset({"RANDOM", "SRANDOM", "SECONDS", "EPOCHSECONDS", "EPOCHREALTIME", "LINENO", "BASHPID"})
+WRAPPERS = frozenset({"command", "builtin", "exec", "time", "nohup"})
+ENV_VALUE_FLAGS = frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"})
+TIMEOUT_VALUE_FLAGS = frozenset({"-k", "--kill-after", "-s", "--signal"})
+ASSIGNMENT = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)\Z", re.S)
+CONFIG_KEYS = frozenset({"own_owners", "private_terms"})
+
+REPO_FLAGS = frozenset({"-R", "--repo"})
 POSTS = {
     "issue": frozenset({"create", "comment", "edit", "close", "reopen"}),
-    "pr": frozenset({"create", "comment", "edit", "review", "close", "merge"}),
+    "pr": frozenset({"create", "comment", "edit", "review", "close", "reopen", "merge", "revert"}),
     "release": frozenset({"create", "edit"}),
     "gist": frozenset({"create", "edit"}),
 }
-TEXT_VALUE_FLAGS = frozenset({"-t", "--title", "-b", "--body", "-n", "--notes", "-c", "--comment", "-d", "--desc"})
-FILE_FLAGS = frozenset({"-F", "--body-file", "--notes-file"})
-FILL_FLAGS = frozenset({"-f", "--fill", "--fill-first", "--fill-verbose"})
-API_FIELD_FLAGS = frozenset({"-f", "--raw-field", "-F", "--field"})
-API_VALUE_FLAGS = API_FIELD_FLAGS | frozenset(
-    {"-X", "--method", "-H", "--header", "--input", "-q", "--jq", "-t", "--template", "--hostname", "--cache", "-p", "--preview"}
-)
+TITLE_BODY = frozenset({"-t", "--title", "-b", "--body"})
+BODY = frozenset({"-b", "--body"})
+COMMENT = frozenset({"-c", "--comment"})
+NOTES = frozenset({"-t", "--title", "-n", "--notes"})
+TEXT_FLAGS = {
+    ("issue", "create"): TITLE_BODY,
+    ("issue", "comment"): BODY,
+    ("issue", "edit"): TITLE_BODY,
+    ("issue", "close"): COMMENT,
+    ("issue", "reopen"): COMMENT,
+    ("pr", "create"): TITLE_BODY,
+    ("pr", "comment"): BODY,
+    ("pr", "edit"): TITLE_BODY,
+    ("pr", "review"): BODY,
+    ("pr", "close"): COMMENT,
+    ("pr", "reopen"): COMMENT,
+    ("pr", "merge"): frozenset({"-b", "--body", "-t", "--subject"}),
+    ("pr", "revert"): TITLE_BODY,
+    ("release", "create"): NOTES,
+    ("release", "edit"): NOTES,
+    ("gist", "create"): frozenset({"-d", "--desc"}),
+    ("gist", "edit"): frozenset({"-d", "--desc"}),
+}
+BODY_FILE = frozenset({"-F", "--body-file"})
+NOTES_FILE = frozenset({"-F", "--notes-file"})
+FILE_FLAGS = {
+    ("issue", "create"): BODY_FILE,
+    ("issue", "comment"): BODY_FILE,
+    ("issue", "edit"): BODY_FILE,
+    ("pr", "create"): BODY_FILE,
+    ("pr", "comment"): BODY_FILE,
+    ("pr", "edit"): BODY_FILE,
+    ("pr", "review"): BODY_FILE,
+    ("pr", "merge"): BODY_FILE,
+    ("pr", "revert"): BODY_FILE,
+    ("release", "create"): NOTES_FILE,
+    ("release", "edit"): NOTES_FILE,
+    ("gist", "edit"): frozenset({"-a", "--add"}),
+}
+# The post is written in the browser, so the command itself publishes nothing.
+WEB_ONLY = frozenset({("issue", "create"), ("issue", "comment"), ("pr", "create"), ("pr", "comment")})
+# Flags that take the text from local git history, which this hook does not read.
+LOCAL_TEXT_FLAGS = {
+    ("pr", "create"): frozenset({"-f", "--fill", "--fill-first", "--fill-verbose"}),
+    ("release", "create"): frozenset({"--notes-from-tag"}),
+}
 GIST_VALUE_FLAGS = frozenset({"-d", "--desc", "-f", "--filename", "-a", "--add", "-r", "--remove"})
+API_RAW_FLAGS = frozenset({"-f", "--raw-field"})
+API_TYPED_FLAGS = frozenset({"-F", "--field"})
+API_VALUE_FLAGS = (
+    API_RAW_FLAGS
+    | API_TYPED_FLAGS
+    | frozenset({"-X", "--method", "-H", "--header", "--input", "-q", "--jq", "-t", "--template", "--hostname", "--cache", "-p", "--preview"})
+)
 WRITE_METHODS = frozenset({"POST", "PATCH", "PUT"})
 GITHUB_REPO = re.compile(r"github\.com[:/]+([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9._-]+)", re.I)
 THREAD_URL = re.compile(r"https?://(?:www\.)?github\.com/([A-Za-z0-9][A-Za-z0-9-]*)/[A-Za-z0-9._-]+/(?:issues|pull|discussions|releases)\b", re.I)
-EXPANSION = re.compile(r"\$(?:[A-Za-z_{(]|$)")
 FALLBACK_GH = re.compile(r"(?:^|[\s;&|(])gh\s+(issue|pr|release|gist|api)\b")
 FALLBACK_REPO = re.compile(r"(?:\s-R|\s--repo)[\s=]+(?:[A-Za-z0-9.-]+/)?([A-Za-z0-9][A-Za-z0-9-]*)/[A-Za-z0-9._-]+(?=\s|$)")
 PLACEHOLDER = re.compile(r"^[{:]")
-LITERAL_ASSIGNMENT = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=([^$`]*)\Z", re.S)
-VARIABLE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+ANSI_C = {"n": "\n", "t": "\t", "r": "\r", "a": "", "b": "", "e": "", "E": "", "f": "", "v": ""}
+SUBSTITUTIONS = frozenset({"command_substitution", "process_substitution"})
+EXPANSIONS = SUBSTITUTIONS | frozenset({"simple_expansion", "expansion", "arithmetic_expansion"})
+OUTPUT_OPERATORS = frozenset({">", ">>", ">|", "&>", "&>>", ">&"})
+SETS_VARIABLES = frozenset({"read", "mapfile", "readarray", "getopts"})
 
 
 def state_dir() -> Path:
@@ -119,15 +190,17 @@ def config_path() -> Path:
 
 def load_config():
     """None when there is no config file, "invalid" when it cannot be used, else (owners, terms)."""
-    path = config_path()
     try:
-        with open(path, "rb") as handle:
+        with open(config_path(), "rb") as handle:
             data = tomllib.load(handle)
     except FileNotFoundError:
         return None
     except (OSError, tomllib.TOMLDecodeError):
         return "invalid"
-    owners, terms = data.get("own_owners", []), data.get("private_terms", [])
+    # A misspelt or misplaced key would otherwise read as "no terms" and switch the gate off quietly.
+    if set(data) != CONFIG_KEYS:
+        return "invalid"
+    owners, terms = data["own_owners"], data["private_terms"]
     if not isinstance(owners, list) or not isinstance(terms, list):
         return "invalid"
     if not all(isinstance(x, str) for x in owners + terms):
@@ -138,264 +211,606 @@ def load_config():
     )
 
 
-def split_lines(command: str) -> str:
-    """The command with every newline outside quotes turned into `;`. ValueError when a quote stays open."""
-    out, quote, i = [], "", 0
-    while i < len(command):
-        c = command[i]
-        if quote == "'":
-            quote = "" if c == "'" else quote
-        elif c == "\\" and i + 1 < len(command):
-            out.append(c + command[i + 1])
-            i += 2
-            continue
-        elif quote == '"':
-            quote = "" if c == '"' else quote
-        elif c in "'\"":
-            quote = c
-        elif c == "\n":
-            out.append(" ; ")
-            i += 1
-            continue
-        out.append(c)
-        i += 1
-    if quote:
-        raise ValueError("unbalanced quote")
-    return "".join(out)
+def load_parser():
+    """A tree-sitter-bash parser, or None when the packages cannot be loaded."""
+    try:
+        import tree_sitter_bash
+        from tree_sitter import Language, Parser
+
+        return Parser(Language(tree_sitter_bash.language()))
+    except Exception:  # noqa: BLE001 - any import or ABI problem means "no parser"
+        return None
 
 
-def clauses(command: str) -> list[list[str]]:
-    lexer = shlex.shlex(split_lines(command), posix=True, punctuation_chars=";&|()")
-    lexer.whitespace_split = True
-    lexer.commenters = ""
-    out: list[list[str]] = [[]]
-    for token in lexer:
-        if token in OPERATORS or (token and set(token) <= set(";&|()")):
-            out.append([])
-        else:
-            out[-1].append(token)
-    return [c for c in out if c]
+def read_text(path: str) -> str | None:
+    """Text of a small regular file, or None when it cannot be read before the command runs."""
+    try:
+        info = os.stat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FILE:
+            return None
+        with open(path, "rb") as handle:
+            return handle.read(MAX_FILE + 1).decode("utf-8", "replace")
+    except (OSError, ValueError):
+        return None
 
 
-def gh_argv(clause: list[str]) -> list[str] | None:
-    """The words after `gh` when the clause runs gh, past env assignments and simple wrappers."""
-    i = 0
-    while i < len(clause):
-        word = clause[i]
-        if ASSIGNMENT.match(word) or word in WRAPPERS or (i and clause[i - 1] == "env" and word.startswith("-")):
-            i += 1
-            continue
-        break
-    if i < len(clause) and os.path.basename(clause[i]) == "gh":
-        return clause[i + 1 :]
-    return None
+def known(word: str) -> bool:
+    return "\x00" not in word
 
 
-def flag_values(argv: list[str], names: frozenset[str]) -> list[str]:
-    """Values of the named flags, written as `--flag value`, `--flag=value` or `-Rvalue`."""
+def shown(word: str) -> str:
+    return UNKNOWN_PIECE.sub("$…", word)
+
+
+def readable(text: str) -> str:
+    """The text with its unknown pieces blanked, for the search; a variable's name is not text."""
+    return UNKNOWN_PIECE.sub(" ", text)
+
+
+def flag_values(args: list[str], names: frozenset[str]) -> list[str]:
+    """Values of the named flags, written as `--flag value`, `--flag=value` or `-Xvalue`."""
     values = []
-    for i, word in enumerate(argv):
-        if word in names and i + 1 < len(argv):
-            values.append(argv[i + 1])
+    for i, word in enumerate(args):
+        if word in names:
+            if i + 1 < len(args):
+                values.append(args[i + 1])
             continue
         for name in names:
             if name.startswith("--") and word.startswith(name + "="):
                 values.append(word[len(name) + 1 :])
             elif len(name) == 2 and word.startswith(name) and len(word) > 2 and not word.startswith("--"):
-                values.append(word[2:].lstrip("="))
+                values.append(word[2:].removeprefix("="))
     return values
 
 
-def positionals(argv: list[str], value_flags: frozenset[str] = frozenset()) -> list[str]:
-    """Words that are neither flags nor the value that follows one of value_flags."""
+def without_flags(args: list[str], names: frozenset[str]) -> list[str]:
+    """The words left once the named flags and their values are taken out."""
     out, skip = [], False
-    for word in argv:
+    for word in args:
         if skip:
             skip = False
-        elif word in value_flags:
+        elif word in names:
             skip = True
-        elif not word.startswith("-"):
+        elif not any(
+            word.startswith(name + "=") if name.startswith("--") else word.startswith(name) and not word.startswith("--")
+            for name in names
+        ):
             out.append(word)
     return out
 
 
-def remote_owners(cwd: str | None) -> set[str]:
-    if not cwd or not os.path.isdir(cwd):
-        return set()
-    try:
-        run = subprocess.run(
-            ["git", "-C", cwd, "remote", "-v"],
-            capture_output=True,
-            text=True,
-            timeout=GIT_SECONDS,
-            check=False,
-            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
-        )
-    except (OSError, subprocess.SubprocessError):
-        return set()
-    return {m.group(1).lower() for m in GITHUB_REPO.finditer(run.stdout or "")}
+def positionals(args: list[str], value_flags: frozenset[str] = frozenset()) -> list[str]:
+    """Words that are neither flags nor the value that follows one of value_flags; a lone `-` stays."""
+    out, skip = [], False
+    for word in args:
+        if skip:
+            skip = False
+        elif word in value_flags:
+            skip = True
+        elif word == "-" or not word.startswith("-"):
+            out.append(word)
+    return out
 
 
-def read_text(path: str, cwd: str | None) -> str | None:
-    """Text of a small regular file, or None when it cannot be read before the command runs."""
-    full = path if os.path.isabs(path) else os.path.join(cwd or "", path)
-    try:
-        info = os.stat(full)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FILE:
-            return None
-        with open(full, "rb") as handle:
-            return handle.read(MAX_FILE + 1).decode("utf-8", "replace")
-    except OSError:
-        return None
+def owner_of(repo: str) -> str | None:
+    """The owner in OWNER/REPO, HOST/OWNER/REPO or a GitHub URL; None when it cannot be told."""
+    url = GITHUB_REPO.search(repo)
+    if url:
+        return url.group(1).lower()
+    parts = repo.split("/")
+    if len(parts) in (2, 3) and parts[-2] and known(parts[-2]):
+        return parts[-2].lower()
+    return None
 
 
 class Post:
     """One gh call that publishes text: where it goes, what can be read of it, why it cannot."""
 
-    def __init__(self) -> None:
+    def __init__(self, kind: str) -> None:
+        self.kind = kind  # issue, pr, release, gist or api
         self.owners: set[str] = set()
         self.where = ""
         self.gist = False
-        self.cwd_target = True
         self.text: list[str] = []
         self.unreadable: list[str] = []
 
 
-def expand(text: str, assigned: dict[str, str]) -> str:
-    """text with `$NAME` and `${NAME}` replaced for names the same command set to a literal."""
-    return VARIABLE.sub(lambda m: assigned.get(m.group(1) or m.group(2), m.group(0)), text)
+class Scan:
+    """Walks the syntax tree in source order and collects the gh posts it meets."""
 
+    def __init__(self, source: bytes, cwd: str | None) -> None:
+        self.source = source
+        self.cwd = cwd if cwd and os.path.isabs(cwd) else None
+        self.assigned: dict[str, str] = {}  # variables set to a literal
+        self.opaque: dict[str, str] = {}  # variables set to something unknown: name -> its piece
+        self.serial = 0
+        self.exported: set[str] = set()
+        self.written: dict[str, str] = {}  # file key -> text the command leaves there, or UNKNOWN
+        self.remotes: dict[str, set[str]] = {}
+        self.posts: list[Post] = []
 
-def parse_gh(argv: list[str], command: str, cwd: str | None, assigned: dict[str, str]) -> Post | None:
-    words = positionals(argv)
-    if not words or words[0] not in ("issue", "pr", "release", "gist", "api"):
-        return None
-    group = words[0]
-    post = Post()
-    has_heredoc = "<<" in command
-    files: list[str] = []
-    values: list[str] = []
+    # ---- values ----------------------------------------------------------------------------
 
-    if group == "api":
-        fields = flag_values(argv, API_FIELD_FLAGS)
-        inputs = flag_values(argv, frozenset({"--input"}))
-        methods = flag_values(argv, frozenset({"-X", "--method"}))
-        method = (methods[-1] if methods else ("POST" if fields or inputs else "GET")).upper()
-        endpoint = (positionals(argv, API_VALUE_FLAGS)[1:] or [""])[0]
-        if endpoint.rstrip("/").endswith("graphql") or method not in WRITE_METHODS:
+    def between(self, start: int, end: int) -> str:
+        return self.source[start:end].decode("utf-8", "replace")
+
+    def raw(self, node) -> str:
+        return self.between(node.start_byte, node.end_byte)
+
+    def top(self, node, types):
+        """Nodes of the given types under node, in source order, not looking inside a match."""
+        for child in node.children:
+            if child.type in types:
+                yield child
+            else:
+                yield from self.top(child, types)
+
+    def variable(self, name: str) -> str:
+        if name in self.assigned:
+            return self.assigned[name]
+        if name in self.opaque:
+            return self.opaque[name]
+        if name == "PWD" and self.cwd:
+            return self.cwd
+        if name in ("HOME", "TMPDIR") and os.environ.get(name):
+            return os.environ[name]
+        return UNKNOWN if name in CHANGING_VARIABLES else f"\x00{name}\x01"
+
+    def forget(self, name: str) -> None:
+        """The variable now holds something this hook cannot know, and not what it held before."""
+        self.serial += 1
+        self.assigned.pop(name, None)
+        self.opaque[name] = f"\x00{name}#{self.serial}\x01"
+
+    def heredoc(self, redirect) -> str:
+        """Text of a heredoc; with an unquoted delimiter its expansions are filled in or unknown."""
+        start = next((c for c in redirect.children if c.type == "heredoc_start"), None)
+        body = next((c for c in redirect.children if c.type == "heredoc_body"), None)
+        if body is None:
+            return ""
+        if start is not None and any(quote in self.raw(start) for quote in "'\"\\"):
+            return self.raw(body)
+        out, at = [], body.start_byte
+        for sub in self.top(body, EXPANSIONS):
+            out += [self.between(at, sub.start_byte), self.value(sub)]
+            at = sub.end_byte
+        return "".join(out) + self.between(at, body.end_byte)
+
+    def value(self, node) -> str:
+        """What a word expands to; UNKNOWN stands for each piece that only the shell can tell."""
+        kind = node.type
+        if kind in ("word", "number"):
+            return re.sub(r"\\(.)", lambda m: "" if m.group(1) == "\n" else m.group(1), self.raw(node), flags=re.S)
+        if kind == "raw_string":
+            return self.raw(node)[1:-1]
+        if kind == "ansi_c_string":
+            return re.sub(r"\\(.)", lambda m: ANSI_C.get(m.group(1), m.group(1)), self.raw(node)[2:-1], flags=re.S)
+        if kind in ("string", "concatenation", "command_name", "translated_string"):
+            return "".join(self.value(c) for c in node.children if c.type not in ('"', "$"))
+        if kind == "string_content":
+            return re.sub(r'\\([$`"\\\n])', lambda m: "" if m.group(1) == "\n" else m.group(1), self.raw(node))
+        if kind == "simple_expansion":
+            name = next((c for c in node.children if c.type == "variable_name"), None)
+            return self.variable(self.raw(name)) if name is not None else UNKNOWN
+        if kind == "expansion":
+            parts = [c for c in node.children if c.type not in ("${", "}")]
+            if len(parts) == 1 and parts[0].type == "variable_name":
+                return self.variable(self.raw(parts[0]))
+        if kind == "command_substitution":
+            out = self.scoped(node)
+            return out.rstrip("\n") if known(out) else UNKNOWN
+        if kind == "process_substitution":
+            self.scoped(node)
+            return UNKNOWN
+        for sub in self.top(node, SUBSTITUTIONS):
+            self.scoped(sub)
+        return UNKNOWN
+
+    def resolve(self, path: str) -> str | None:
+        """Absolute path of a file word, or None when it depends on something unknown."""
+        if not path or not known(path):
             return None
+        path = os.path.expanduser(path)
+        if not os.path.isabs(path):
+            if self.cwd is None:
+                return None
+            path = os.path.join(self.cwd, path)
+        return os.path.normpath(path)
+
+    def file_key(self, name: str) -> str | None:
+        """What identifies a file within this command: its path, or the same unknown variables."""
+        path = self.resolve(name)
+        if path is not None:
+            return path
+        return name if name and UNKNOWN not in name else None
+
+    def file_text(self, name: str) -> tuple[str | None, str]:
+        """(text, "") of a file as the command will find it, or (None, why it cannot be read)."""
+        key = self.file_key(name)
+        if key in self.written:
+            text = self.written[key]
+            return (text, "") if known(text) else (None, f"{shown(name)} 是同一個指令才寫入的")
+        path = self.resolve(name)
+        if path is None:
+            return None, f"{shown(name)} 的路徑在執行前判不出來"
+        text = read_text(path)
+        return (text, "") if text is not None else (None, f"讀不到 {shown(name)}")
+
+    # ---- walk ------------------------------------------------------------------------------
+    # walk() and the handlers it calls return what the statement writes to stdout when that can be
+    # told (`cat` of a heredoc or of readable files), else UNKNOWN.
+
+    def scoped(self, node) -> str:
+        """Walk a subshell or substitution; its `cd` and assignments do not leak out."""
+        saved = (self.cwd, dict(self.assigned), dict(self.opaque), set(self.exported))
+        parts = [c for c in node.named_children if c.type != "comment"]
+        out = UNKNOWN
+        for part in parts:
+            out = self.walk(part)
+        self.cwd, self.assigned, self.opaque, self.exported = saved
+        return out if len(parts) == 1 else UNKNOWN
+
+    def assign(self, node, export: bool = False) -> None:
+        name = node.child_by_field_name("name")
+        value = node.child_by_field_name("value")
+        if name is None:
+            return
+        key = self.raw(name)
+        text = self.value(value) if value is not None else ""
+        if any(c.type == "+=" for c in node.children):
+            text = self.assigned[key] + text if key in self.assigned else UNKNOWN
+        if known(text):
+            self.assigned[key] = text
+            self.opaque.pop(key, None)
+        elif UNKNOWN in text:
+            self.forget(key)
         else:
-            path = endpoint.split("github.com/", 1)[-1].lstrip("/")
-            parts = path.split("/")
+            # Built from other unknown variables: still the same value wherever it is used.
+            self.assigned.pop(key, None)
+            self.opaque[key] = text
+        if export:
+            self.exported.add(key)
+
+    def stages(self, node) -> list:
+        out = []
+        for child in node.named_children:
+            if child.type == "pipeline":
+                out += self.stages(child)
+            elif child.type != "comment":
+                out.append(child)
+        return out
+
+    def pipeline(self, stages: list, feed: str | None, stdin: str | None, extra: tuple[str, ...]) -> str:
+        """feed is what the first stage reads; a heredoc written after the pipeline feeds the last."""
+        out = UNKNOWN
+        for i, stage in enumerate(stages):
+            last = i == len(stages) - 1
+            out = self.walk(stage, stdin if last and stdin is not None else feed, extra if last else ())
+            feed = out
+        return out
+
+    def walk(self, node, stdin: str | None = None, extra: tuple[str, ...] = ()) -> str:
+        kind = node.type
+        if kind == "command":
+            return self.command(node, stdin, extra)
+        if kind == "redirected_statement":
+            return self.redirected(node, stdin, extra)
+        if kind == "pipeline":
+            return self.pipeline(self.stages(node), None, stdin, extra)
+        if kind in SUBSTITUTIONS or kind in ("subshell", "function_definition"):
+            self.scoped(node)
+        elif kind == "variable_assignment":
+            self.assign(node)
+        elif kind == "declaration_command":
+            export = any(c.type == "export" for c in node.children)
+            for child in node.named_children:
+                if child.type == "variable_assignment":
+                    self.assign(child, export)
+                elif export and child.type in ("word", "variable_name"):
+                    self.exported.add(self.raw(child))
+        elif kind == "unset_command":
+            for child in node.named_children:
+                self.forget(self.raw(child))
+        else:
+            if kind == "for_statement":
+                variable = node.child_by_field_name("variable")
+                if variable is not None:
+                    self.forget(self.raw(variable))
+            # list, if/for/while bodies, compound statements, program: a heredoc that follows such
+            # a group feeds its last statement.
+            children = [c for c in node.named_children if c.type != "comment"]
+            for i, child in enumerate(children):
+                last = i == len(children) - 1
+                self.walk(child, stdin if last else None, extra if last else ())
+        return UNKNOWN
+
+    def redirected(self, node, stdin: str | None, extra: tuple[str, ...]) -> str:
+        body = node.child_by_field_name("body")
+        # The grammar hangs `a && b > file` under one redirect; the shell redirects only `b`, after
+        # `a` has run.
+        while body is not None and body.type == "list":
+            parts = [c for c in body.named_children if c.type != "comment"]
+            for part in parts[:-1]:
+                self.walk(part)
+            body = parts[-1] if parts else None
+        queue = [c for c in node.children if c.type.endswith("_redirect")]
+        words = list(extra)
+        if body is not None and queue:
+            # The grammar drops a lone `-` that stands between a command and its redirect.
+            if self.between(body.end_byte, queue[0].start_byte).strip() == "-":
+                words.append("-")
+        text = stdin
+        outputs: list[tuple[str, str | None]] = []
+        piped, then = [], []
+        while queue:
+            redirect = queue.pop(0)
+            if redirect.type == "heredoc_redirect":
+                text = self.heredoc(redirect)
+                # `cmd <<EOF | next`, `cmd <<EOF && next`, `cmd <<EOF > file` and `cmd <<EOF arg`
+                # all hang what follows the delimiter under the heredoc node.
+                for i, child in enumerate(redirect.children):
+                    if child.type.endswith("_redirect"):
+                        queue.append(child)
+                    elif child.type == "pipeline":
+                        piped.append(child)
+                    elif redirect.field_name_for_child(i) == "right":
+                        then.append(child)
+                    elif child.is_named and not child.type.startswith("heredoc_"):
+                        words.append(self.value(child))
+            elif redirect.type == "herestring_redirect":
+                text = self.value(redirect.named_children[-1]) if redirect.named_children else ""
+            elif redirect.type == "file_redirect":
+                operator = next((c.type for c in redirect.children if not c.is_named), "")
+                targets = [self.value(c) for c in redirect.children_by_field_name("destination")]
+                if not targets:
+                    continue
+                # Words after the target are further arguments of the command.
+                words += targets[1:]
+                if operator == "<":
+                    content, _ = self.file_text(targets[0])
+                    text = UNKNOWN if content is None else content
+                elif operator in OUTPUT_OPERATORS and not (operator == ">&" and (targets[0].isdigit() or targets[0] == "-")):
+                    outputs.append((operator, self.file_key(targets[0])))
+        out = self.walk(body, text, tuple(words)) if body is not None else UNKNOWN
+        for operator, key in outputs:
+            if key is not None:
+                self.written[key] = out if operator in (">", ">|") and known(out) else UNKNOWN
+        if outputs:
+            out = UNKNOWN
+        for tail in piped:
+            out = self.pipeline(self.stages(tail), out, None, ())
+        for statement in then:
+            self.walk(statement)
+        return out
+
+    def command(self, node, stdin: str | None, extra: tuple[str, ...]) -> str:
+        prefix: dict[str, str] = {}
+        for child in node.children:
+            if child.type == "variable_assignment":
+                name, value = child.child_by_field_name("name"), child.child_by_field_name("value")
+                if name is not None:
+                    prefix[self.raw(name)] = self.value(value) if value is not None else ""
+            elif child.type == "herestring_redirect":
+                stdin = self.value(child.named_children[-1]) if child.named_children else ""
+        name_node = node.child_by_field_name("name")
+        if name_node is None:
+            return UNKNOWN
+        words, previous = [self.value(name_node)], name_node
+        for argument in node.children_by_field_name("argument"):
+            # The grammar splits a word at a backslash-newline; the shell does not.
+            if len(words) > 1 and self.between(previous.end_byte, argument.start_byte) == "\\\n":
+                words[-1] += self.value(argument)
+            else:
+                words.append(self.value(argument))
+            previous = argument
+        words += extra
+        while words:
+            head = words[0]
+            if head in WRAPPERS:
+                words = words[1:]
+            elif head == "env":
+                words = words[1:]
+                while words and (words[0].startswith("-") or ASSIGNMENT.match(words[0])):
+                    found = ASSIGNMENT.match(words[0])
+                    if found:
+                        prefix[found.group(1)] = found.group(2)
+                    words = words[2:] if words[0] in ENV_VALUE_FLAGS else words[1:]
+            elif head == "timeout":
+                words = words[1:]
+                while words and words[0].startswith("-"):
+                    words = words[2:] if words[0] in TIMEOUT_VALUE_FLAGS else words[1:]
+                words = words[1:]  # the duration
+            else:
+                break
+        if not words or not known(words[0]):
+            return UNKNOWN
+        program, args = os.path.basename(words[0]), words[1:]
+        if program == "gh":
+            post = self.gh(args, prefix, stdin)
+            if post is not None:
+                self.posts.append(post)
+        elif program == "cd":
+            targets = positionals(args)
+            if not targets:
+                self.cwd = os.environ.get("HOME") or None
+            else:
+                self.cwd = None if targets[0] == "-" else self.resolve(targets[0])
+        elif program in ("pushd", "popd"):
+            self.cwd = None
+        elif program in SETS_VARIABLES or (program == "printf" and "-v" in args):
+            for word in args:
+                if word.isidentifier():
+                    self.forget(word)
+        elif program == "cat":
+            names = args or ["-"]
+            if any(name.startswith("-") and name != "-" for name in names):
+                return UNKNOWN
+            parts = []
+            for name in names:
+                content = stdin if name == "-" else self.file_text(name)[0]
+                parts.append(UNKNOWN if content is None else content)
+            return "".join(parts)
+        elif program == "tee":
+            keeps = stdin is not None and known(stdin) and not any(a in ("-a", "--append") for a in args)
+            for name in positionals(args):
+                key = self.file_key(name)
+                if key is not None:
+                    self.written[key] = stdin if keeps else UNKNOWN
+            return UNKNOWN if stdin is None else stdin
+        return UNKNOWN
+
+    # ---- gh --------------------------------------------------------------------------------
+
+    def remote_owners(self, cwd: str | None) -> set[str]:
+        if not cwd or not os.path.isdir(cwd):
+            return set()
+        if cwd not in self.remotes:
+            try:
+                run = subprocess.run(
+                    ["git", "-C", cwd, "remote", "-v"],
+                    capture_output=True,
+                    text=True,
+                    timeout=GIT_SECONDS,
+                    check=False,
+                    env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+                )
+                self.remotes[cwd] = {m.group(1).lower() for m in GITHUB_REPO.finditer(run.stdout or "")}
+            except (OSError, subprocess.SubprocessError):
+                self.remotes[cwd] = set()
+        return self.remotes[cwd]
+
+    def gh(self, words: list[str], prefix: dict[str, str], stdin: str | None) -> Post | None:
+        if "--help" in words or "-h" in words:
+            return None
+        repos = flag_values(words, REPO_FLAGS)
+        args = without_flags(words, REPO_FLAGS)
+        plain = positionals(args)
+        if not plain or (plain[0] != "api" and plain[0] not in POSTS):
+            return None
+        group = plain[0]
+        args = args[args.index(group) + 1 :]
+        post = Post(group)
+        texts: list[str] = []
+        files: list[str] = []
+        settled = False  # the command itself says where the post goes
+
+        if group == "api":
+            typed = flag_values(args, API_TYPED_FLAGS)
+            raws = flag_values(args, API_RAW_FLAGS)
+            inputs = flag_values(args, frozenset({"--input"}))
+            methods = flag_values(args, frozenset({"-X", "--method"}))
+            method = (methods[-1] if methods else ("POST" if typed or raws or inputs else "GET")).upper()
+            endpoint = (positionals(args, API_VALUE_FLAGS) or [""])[0]
+            if endpoint.rstrip("/").endswith("graphql") or method not in WRITE_METHODS:
+                return None
+            parts = endpoint.split("github.com/", 1)[-1].lstrip("/").split("/")
             if parts[0] == "gists":
-                post.gist, post.cwd_target, post.where = True, False, "gist"
+                post.gist, post.where, settled = True, "gist", True
             elif parts[0] in ("repos", "orgs") and len(parts) > 1 and not PLACEHOLDER.match(parts[1]):
-                post.owners, post.cwd_target = {parts[1].lower()}, False
-                post.where = "/".join(parts[1:3]) if parts[0] == "repos" else parts[1]
+                settled = True
+                post.where = shown("/".join(parts[1:3] if parts[0] == "repos" else parts[1:2]))
+                if parts[1] and known(parts[1]):
+                    post.owners = {parts[1].lower()}
             elif parts[0] != "repos":
-                post.cwd_target = False
-                post.where = endpoint or "gh api"
-        for value in fields:
-            content = value.split("=", 1)[1] if "=" in value else ""
-            if content.startswith("@"):
-                files.append(content[1:])
-            else:
-                values.append(content)
-        files += inputs
-    else:
-        if len(words) < 2 or words[1] not in POSTS[group]:
-            return None
-        if "-w" in argv or "--web" in argv:
-            return None
-        sub = words[1]
-        if group == "gist":
-            post.gist, post.cwd_target, post.where = True, False, "gist"
-            if sub == "create":
-                files += positionals(argv, GIST_VALUE_FLAGS)[2:]
+                post.where, settled = shown(endpoint) or "gh api", True
+            # Only -F reads `@file`; with -f the value is the text itself, `@mention` included.
+            texts += [field.partition("=")[2] for field in raws]
+            for field in typed:
+                content = field.partition("=")[2]
+                if content.startswith("@"):
+                    files.append(content[1:])
+                else:
+                    texts.append(content)
+            files += inputs
         else:
-            files += flag_values(argv, FILE_FLAGS)
-        values += flag_values(argv, TEXT_VALUE_FLAGS)
-        if group == "pr" and sub == "create" and any(w in FILL_FLAGS for w in argv):
-            post.unreadable.append("--fill 取自 commit message")
-        repos = flag_values(argv, frozenset({"-R", "--repo"}))
-        if repos:
-            post.cwd_target = False
-            value = repos[-1]
-            parts = value.split("/")
-            if len(parts) not in (2, 3) or EXPANSION.search(parts[-2]) or not parts[-2]:
-                post.where = value
+            subs = positionals(args)
+            if not subs or subs[0] not in POSTS[group]:
+                return None
+            key = (group, subs[0])
+            args = args[args.index(subs[0]) + 1 :]
+            if key in WEB_ONLY and ("-w" in args or "--web" in args):
+                return None
+            texts += flag_values(args, TEXT_FLAGS.get(key, frozenset()))
+            files += flag_values(args, FILE_FLAGS.get(key, frozenset()))
+            local = sorted(LOCAL_TEXT_FLAGS.get(key, frozenset()).intersection(args))
+            if local:
+                post.unreadable.append(f"{local[0]} 的文字取自本機的 commit 或 tag")
+            if group == "gist":
+                post.gist, post.where, settled = True, "gist", True
+                names = positionals(args, GIST_VALUE_FLAGS)
+                # `gh gist create` with no file reads stdin; `gh gist edit <id> <file>` replaces a file.
+                files += (names or ["-"]) if key[1] == "create" else names[1:]
             else:
-                post.owners, post.where = {parts[-2].lower()}, value
-        else:
-            for i, word in enumerate(argv):
-                found = THREAD_URL.match(word)
-                if found and (i == 0 or argv[i - 1] not in TEXT_VALUE_FLAGS):
-                    post.owners, post.where, post.cwd_target = {found.group(1).lower()}, word, False
-                    break
+                value_flags = TEXT_FLAGS.get(key, frozenset()) | FILE_FLAGS.get(key, frozenset())
+                for word in positionals(args, value_flags):
+                    if THREAD_URL.match(word):
+                        owner, name = GITHUB_REPO.search(word).groups()
+                        post.owners, post.where, settled = {owner.lower()}, f"{owner}/{name}", True
+                        break
 
-    if post.cwd_target:
-        post.owners = remote_owners(cwd)
-        post.where = "cwd 的 repository（" + ("、".join(sorted(post.owners)) or "讀不到 remote") + "）"
+        if not settled:
+            named = repos[-1] if repos else prefix.get("GH_REPO")
+            if not named and "GH_REPO" in self.exported:
+                named = self.assigned.get("GH_REPO")
+            named = named or os.environ.get("GH_REPO")
+            if named:
+                owner = owner_of(named)
+                post.owners, post.where = ({owner} if owner else set()), shown(named)
+            elif self.cwd is None:
+                post.where = "判不出的工作目錄"
+            else:
+                post.owners = self.remote_owners(self.cwd)
+                post.where = "工作目錄的 repository（" + ("、".join(sorted(post.owners)) or "讀不到 remote") + "）"
 
-    post.text.append(" ".join(argv))
-    if has_heredoc:
-        post.text.append(command)
-    for name in files:
-        if name == "-":
-            if not has_heredoc:
-                post.unreadable.append("內文來自 stdin")
-            continue
-        content = read_text(os.path.expanduser(os.path.expandvars(expand(name, assigned))), cwd)
-        if content is not None:
-            post.text.append(content)
-        elif not (has_heredoc and written_here(name, command)):
-            post.unreadable.append(f"讀不到 {name}")
-    values = [expand(v, assigned) for v in values]
-    post.text.extend(values)
-    if any(EXPANSION.search(v) for v in values):
-        post.unreadable.append("標題或內文含未展開的變數或命令替換")
-    return post
+        post.text.append(readable(" ".join(words)))
+        if any(not known(t) for t in texts):
+            post.unreadable.append("標題或內文含查不出值的變數或命令替換")
+        for name in files:
+            if name == "-":
+                if stdin is None:
+                    post.unreadable.append("內文來自 stdin，指令裡看不到")
+                elif not known(stdin):
+                    post.unreadable.append("內文來自查不出內容的 pipe 或 heredoc")
+                    post.text.append(readable(stdin))
+                else:
+                    post.text.append(stdin)
+                continue
+            content, why = self.file_text(name)
+            if content is None:
+                post.unreadable.append(why)
+            else:
+                post.text.append(content)
+        return post
 
 
-def written_here(name: str, command: str) -> bool:
-    """True when the same command redirects into this file: its text is then in the heredoc the
-    whole-command search already covers."""
-    return bool(re.search(r">\s*[\"']?" + re.escape(name) + r"[\"']?(?:\s|$)", command))
+def fallback_posts(command: str, cwd: str | None) -> list[Post]:
+    """Without a usable syntax tree: one coarse post per command, searched whole."""
+    found = FALLBACK_GH.search(command)
+    if not found:
+        return []
+    post = Post(found.group(1))
+    named = FALLBACK_REPO.search(command)
+    if named:
+        post.owners = {named.group(1).lower()}
+    elif found.group(1) != "api":
+        post.owners = Scan(b"", cwd).remote_owners(cwd)
+    post.gist = found.group(1) == "gist"
+    post.where = "解析不了的指令（" + found.group(0).strip() + "）"
+    post.text.append(command)
+    return [post]
 
 
 def find_posts(command: str, cwd: str | None) -> list[Post]:
-    try:
-        parsed = clauses(command)
-    except ValueError:
-        found = FALLBACK_GH.search(command)
-        if not found:
-            return []
-        post = Post()
-        post.cwd_target = False
-        named = FALLBACK_REPO.search(command)
-        owner = GITHUB_REPO.search(command)
-        if named:
-            post.owners = {named.group(1).lower()}
-        elif owner:
-            post.owners = {owner.group(1).lower()}
-        post.where = "解析不了的指令（" + found.group(0).strip() + "）"
-        post.text.append(command)
-        return [post]
-    posts = []
-    assigned: dict[str, str] = {}
-    for clause in parsed:
-        literals = [LITERAL_ASSIGNMENT.match(word) for word in clause]
-        if all(literals):
-            # `NAME=literal` on its own: later clauses may name a body file or text through it.
-            assigned.update((m.group(1), m.group(2)) for m in literals)
-            continue
-        argv = gh_argv(clause)
-        if argv is None:
-            continue
-        post = parse_gh(argv, command, cwd, assigned)
-        if post is not None:
-            posts.append(post)
-    return posts
+    parser = load_parser() if len(command) <= MAX_COMMAND else None
+    if parser is None:
+        return fallback_posts(command, cwd)
+    source = command.encode("utf-8", "replace")
+    tree = parser.parse(source)
+    if tree.root_node.has_error:
+        return fallback_posts(command, cwd)
+    scan = Scan(source, cwd)
+    scan.walk(tree.root_node)
+    return scan.posts
 
 
 def answer(decision: str, reason: str) -> dict:
@@ -424,6 +839,18 @@ def audit(event: dict) -> None:
         os.close(fd)
 
 
+REWRITE = {
+    "api": "文字用字面值的 `-f key=value`，或先寫成檔案再用 `-F key=@<絕對路徑>`；不要用查不出值的 `$VAR`、`$(…)` 或 pipe 的 stdin。",
+    "gist": "檔案用字面的絕對路徑，不要從 pipe 的 stdin 或同一個指令才產生的檔案；超過 512 KB 的檔案本 hook 不讀，請使用者確認後自行貼出。",
+    "release": "先用 Write 工具或另一個指令把 notes 寫成檔案，再以 `--notes-file <絕對路徑>` 傳入；標題用字面值，不要用 `--notes-from-tag`。",
+}
+REWRITE_DEFAULT = (
+    "先用 Write 工具或另一個指令把內文寫成檔案，再以 `--body-file <絕對路徑>` 傳入，或用 "
+    "`--body \"$(cat <<'EOF' … EOF)\"`；標題與內文不要用查不出值的 `$VAR`、`$(…)` 或 pipe 的 stdin，"
+    "`gh pr create` 不要用 `--fill`。"
+)
+
+
 def decide(payload: dict) -> dict | None:
     if payload.get("tool_name") != "Bash":
         return None
@@ -443,8 +870,8 @@ def decide(payload: dict) -> dict | None:
         audit({"session": session, "reason": "config"})
         return answer(
             "ask",
-            "[outbound-post-gate] 設定檔 " + str(config_path()) + " 讀不懂（要有字串陣列 own_owners 與 "
-            "private_terms），無法檢查這則 gh 貼文。請使用者修好設定檔，或確認後照貼。"
+            "[outbound-post-gate] 設定檔 " + str(config_path()) + " 讀不懂（只能有字串陣列 own_owners 與 "
+            "private_terms 兩個 key，兩個都要有），無法檢查這則 gh 貼文。請使用者修好設定檔，或確認後照貼。",
         )
     own, terms = config
     if not terms:
@@ -455,25 +882,23 @@ def decide(payload: dict) -> dict | None:
             continue
         haystack = "\n".join(post.text).lower()
         hits = [t for t in terms if t in haystack]
-        known = bool(outside) or post.gist
+        is_outside = bool(outside) or post.gist
+        verdict = "（不是你自己的 owner）" if is_outside else "（判不出是不是你自己的 owner）"
         if hits:
             audit({"session": session, "target": post.where, "reason": "terms", "matched": len(hits)})
             return answer(
                 "ask",
-                "[outbound-post-gate] 這個 gh 指令會在 " + post.where + "（"
-                + ("不是你自己的 owner" if known else "判不出是不是你自己的 owner") + "）貼出文字，"
+                "[outbound-post-gate] 這個 gh 指令會在 " + post.where + verdict + "貼出文字，"
                 "內容含私有字樣：" + "、".join(hits) + "。先把草稿給使用者看並拿掉這些字樣；"
                 "使用者確認要照貼才同意。若這只是文件或測試資料提到該指令，內容改走 Write／Edit 落檔。",
             )
-        if post.unreadable and known:
+        if post.unreadable and is_outside:
             audit({"session": session, "target": post.where, "reason": "unreadable"})
             return answer(
                 "deny",
-                "[outbound-post-gate] 這個 gh 指令要在 " + post.where + "（不是你自己的 owner）貼出文字，"
+                "[outbound-post-gate] 這個 gh 指令要在 " + post.where + verdict + "貼出文字，"
                 "但內文在執行前讀不到（" + "；".join(post.unreadable) + "），無法檢查私有字樣。原指令沒有執行。"
-                "改成讀得到的寫法再送一次：先用 Write 工具或另一個指令把內文寫成檔案，再以 "
-                "`--body-file <絕對路徑>` 傳入；標題與內文不要用 `$VAR`、`$(…)` 或 stdin，"
-                "`gh pr create` 不要用 `--fill`。",
+                "改成讀得到的寫法再送一次：" + REWRITE.get(post.kind, REWRITE_DEFAULT),
             )
     return None
 

@@ -1,12 +1,15 @@
 """Fixtures for hooks/outbound_post_gate.py, run by `mise run test`.
 
-Every case runs the gate through hooks/_kura_run.py as Claude Code, in advisory gate mode as
-plugin.toml registers it. The owners and terms below are made up; real ones live only in the
-user's own config file.
+Every case runs the gate through hooks/_kura_run.py as Claude Code, in advisory gate mode with
+pydeps as plugin.toml registers it. The owners and terms below are made up; real ones live only
+in the user's own config file.
 """
 
 from __future__ import annotations
 
+import contextlib
+import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -14,6 +17,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 # Running the gate must not leave __pycache__ beside it in hooks/.
 sys.dont_write_bytecode = True
@@ -21,7 +25,14 @@ sys.dont_write_bytecode = True
 HOOKS = Path(__file__).resolve().parents[1] / "hooks"
 RUNNER = HOOKS / "_kura_run.py"
 GATE = HOOKS / "outbound_post_gate.py"
+# The fixtures move HOME, so the runner is told where the developer's pydeps really are.
+PYDEPS_HOME = os.environ.get("KURA_PYDEPS_HOME") or str(
+    Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "kura" / "pydeps"
+)
 CONFIG = 'own_owners = ["me", "My-Org"]\nprivate_terms = ["acme-internal", "secretproj-", "x"]\n'
+OUTSIDE = "（不是你自己的 owner）"
+UNKNOWN_TARGET = "（判不出是不是你自己的 owner）"
+POST = "gh issue create -R upstream/proj --title bug"
 
 
 class Gate(unittest.TestCase):
@@ -34,17 +45,20 @@ class Gate(unittest.TestCase):
         self.config.write_text(CONFIG)
         self.cwd = self.tmp / "work"
         self.cwd.mkdir()
+        (self.cwd / "body.md").write_text("Hello,\nwe run this inside Acme-Internal.\n")
+        (self.cwd / "clean.md").write_text("nothing private here\n")
         # Built from scratch, so KURA_AGENT, GROK_PLUGIN_ROOT and PLUGIN_ROOT never reach the runner.
         self.env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": str(self.tmp / "home"),
             "OUTBOUND_POST_GATE_STATE_DIR": str(self.state),
             "OUTBOUND_POST_GATE_CONFIG": str(self.config),
+            "KURA_PYDEPS_HOME": PYDEPS_HOME,
         }
 
     def run_gate(self, payload, env=None, agent_env=None):
         r = subprocess.run(
-            [sys.executable, "-IS", str(RUNNER), "--gate", "advisory", GATE.name],
+            [sys.executable, "-IS", str(RUNNER), "--gate", "advisory", "--pydeps", GATE.name],
             input=payload if isinstance(payload, str) else json.dumps(payload),
             capture_output=True,
             text=True,
@@ -80,7 +94,7 @@ class Gate(unittest.TestCase):
         out = self.bash(command, **kw)
         self.assertIsNotNone(out, command)
         self.assertEqual(out["permissionDecision"], "ask", command)
-        for needle in needles:
+        for needle in ("[outbound-post-gate]", *needles):
             self.assertIn(needle, out["permissionDecisionReason"], command)
         return out["permissionDecisionReason"]
 
@@ -88,7 +102,7 @@ class Gate(unittest.TestCase):
         out = self.bash(command, **kw)
         self.assertIsNotNone(out, command)
         self.assertEqual(out["permissionDecision"], "deny", command)
-        for needle in ("[outbound-post-gate]", "--body-file", *needles):
+        for needle in ("[outbound-post-gate]", OUTSIDE, "原指令沒有執行", *needles):
             self.assertIn(needle, out["permissionDecisionReason"], command)
 
     def assertPasses(self, command, **kw):
@@ -105,14 +119,17 @@ class Gate(unittest.TestCase):
         ):
             self.assertPasses(command)
         own = self.repo("own", origin="me/tool", backup="my-org/tool")
-        self.assertPasses("gh pr create --title 'acme-internal' --body \"$(cat notes.md)\"", cwd=own)
+        self.assertPasses("gh pr create --title 'acme-internal' --body \"$(some-tool notes.md)\"", cwd=own)
 
     def test_outside_posts_without_a_private_term_pass(self):
         for command in (
-            "gh issue create -R upstream/proj --title 'crash on start' --body 'steps to reproduce'",
+            f"{POST} --body 'steps to reproduce'",
             "gh pr review 5 -R upstream/proj --approve",
             "gh issue close 7 -R upstream/proj",
             "gh api --method PATCH repos/upstream/proj/issues/1 -f body='fixed in 1.2'",
+            "gh api -X PUT repos/upstream/proj/issues/1/labels -f 'labels[]=bug'",
+            # With -f the value is the text itself, so a leading @ is a mention and not a file.
+            "gh api -X POST repos/upstream/proj/issues/1/comments -f body='@maintainer thanks, fixed'",
         ):
             self.assertPasses(command)
 
@@ -122,10 +139,14 @@ class Gate(unittest.TestCase):
             "gh issue list -R upstream/proj --search acme-internal",
             "gh api repos/upstream/proj/issues -f state=open -X GET",
             "gh issue create -R upstream/proj --title acme-internal --web",
+            "gh pr create -R upstream/proj --title acme-internal -w",
             "gh api graphql -f query='mutation { addComment(input: {body: \"acme-internal\"}) { clientMutationId } }'",
             "echo 'gh issue create -R upstream/proj --body acme-internal'",
             "git log --grep 'gh issue create acme-internal'",
             "ls acme-internal && pwd",
+            "command -v gh && echo acme-internal",
+            "gh gist create --help 2>&1 | rg -n -- '--web|--desc'",
+            "gh issue create -R upstream/proj --title acme-internal -h",
         ):
             self.assertPasses(command)
 
@@ -133,150 +154,424 @@ class Gate(unittest.TestCase):
 
     def test_a_private_term_in_an_outside_post_asks(self):
         for command in (
-            "gh issue create -R upstream/proj --title 'bug' --body 'seen in acme-internal builds'",
+            f"{POST} --body 'seen in acme-internal builds'",
             "gh issue comment https://github.com/upstream/proj/issues/3 --body 'our secretproj-api hits this'",
             "gh pr review 5 -R github.com/upstream/proj --comment --body 'ACME-Internal'",
             "gh api -X POST repos/upstream/proj/issues/1/comments -f body='from secretproj-web'",
             "gh api repos/upstream/proj/issues -F title='acme-internal'",
+            "gh api -X PUT repos/upstream/proj/contents/a.md -f message=acme-internal",
+            "gh api https://api.github.com/repos/upstream/proj/issues -f title=acme-internal",
             "gh release create v1 -R upstream/proj --notes 'built for acme-internal'",
             "cd /tmp && GH_PAGER= command gh issue create -R upstream/proj -b 'acme-internal'",
         ):
-            reason = self.assertAsks(command, "[outbound-post-gate]", "不是你自己的 owner")
+            reason = self.assertAsks(command, "upstream/proj" + OUTSIDE)
             self.assertTrue("acme-internal" in reason or "secretproj-" in reason, reason)
+        self.assertAsks("gh api -X PUT orgs/upstream/teams/core/discussions -f body=acme-internal", "upstream" + OUTSIDE)
 
-    def test_text_in_files_heredocs_and_gists_is_read(self):
-        body = self.cwd / "body.md"
-        body.write_text("Hello,\nwe run this inside Acme-Internal.\n")
-        self.assertAsks("gh issue create -R upstream/proj --title bug --body-file body.md", "acme-internal")
-        self.assertAsks(f"gh issue create -R upstream/proj --title bug -F {body}", "acme-internal")
+    def test_every_posting_subcommand_and_text_flag_is_covered(self):
+        for command in (
+            "gh issue edit 5 -R upstream/proj --body acme-internal",
+            "gh issue reopen 5 -R upstream/proj -c acme-internal",
+            "gh pr reopen 5 -R upstream/proj --comment 'acme-internal again'",
+            "gh pr revert 5 -R upstream/proj --title revert --body 'broke acme-internal'",
+            "gh pr merge 3 -R upstream/proj --squash --subject acme-internal",
+            "gh release edit v1 -R upstream/proj --notes acme-internal",
+        ):
+            self.assertAsks(command, OUTSIDE, "acme-internal")
+        for command in (
+            'gh issue close 3 -R upstream/proj -c "$WHY"',
+            'gh pr merge 3 -R upstream/proj --squash --subject "$S"',
+            'gh pr revert 5 -R upstream/proj --body "$BODY"',
+        ):
+            self.assertDenied(command, "--body-file")
+        self.assertDenied('gh release create v1 -R upstream/proj -n "$NOTES"', "--notes-file")
+        self.assertDenied("gh release create v1 -R upstream/proj --notes-from-tag", "--notes-from-tag", "--notes-file")
+        for flag in ("--fill", "-f", "--fill-first", "--fill-verbose"):
+            self.assertDenied(f"gh pr create -R upstream/proj {flag}", flag)
+
+    def test_text_in_files_and_on_stdin_is_read(self):
+        self.assertAsks(f"{POST} --body-file body.md", "acme-internal")
+        self.assertAsks(f"{POST} -F {self.cwd}/body.md", "acme-internal")
         self.assertAsks("gh api repos/upstream/proj/issues -f title=bug -F body=@body.md", "acme-internal")
-        self.assertAsks("gh gist create body.md -d 'notes'", "gist", "acme-internal")
+        self.assertAsks("gh api repos/upstream/proj/issues --input body.md", "acme-internal")
+        self.assertAsks("gh release create v1 -R upstream/proj --notes-file body.md", "acme-internal")
+        self.assertAsks("gh release create v1 -R upstream/proj -F body.md", "acme-internal")
         self.assertAsks(
             "gh issue comment 9 -R upstream/proj --body-file - <<'EOF'\nline one; then secretproj-api\nEOF",
             "secretproj-",
         )
-        clean = self.cwd / "clean.md"
-        clean.write_text("nothing private here\n")
-        self.assertPasses("gh issue create -R upstream/proj --title bug --body-file clean.md")
+        self.assertAsks("gh issue comment 9 -R upstream/proj -F - <<'EOF' && echo done\nacme-internal\nEOF")
+        self.assertAsks("gh issue comment 9 -R upstream/proj --body-file - <<'EOF' --edit-last\nacme-internal\nEOF")
+        self.assertAsks("gh issue comment 9 -R upstream/proj --body-file - < body.md", "acme-internal")
+        self.assertAsks("gh api repos/upstream/proj/issues --input - <<'EOF'\n{\"title\": \"acme-internal\"}\nEOF")
+        self.assertAsks("gh api repos/upstream/proj/issues -F body=@- <<< 'acme-internal'")
+        self.assertAsks("cat body.md | gh issue comment 9 -R upstream/proj --body-file -", "acme-internal")
+        self.assertAsks("cat body.md | gh issue comment 9 -R upstream/proj --body-file - 2>&1 | tail -n 3")
+        self.assertAsks("cat <<'EOF' | gh issue comment 9 -R upstream/proj --body-file -\nacme-internal\nEOF")
+        self.assertAsks(f'{POST} --body "$(cat body.md)"', "acme-internal")
+        for command in (
+            f"{POST} --body-file clean.md",
+            "gh api repos/upstream/proj/issues --input clean.md",
+            "gh release create v1 -R upstream/proj --notes-file clean.md",
+            "gh issue comment 9 -R upstream/proj --body-file - < clean.md",
+            "cat clean.md | gh issue comment 9 -R upstream/proj --body-file -",
+            "cat <<'EOF' | gh issue comment 9 -R upstream/proj --body-file -\nplain\nEOF",
+            f'{POST} --body "$(cat clean.md)"',
+        ):
+            self.assertPasses(command)
+
+    def test_gists_are_always_outside(self):
+        self.assertAsks("gh gist create body.md -d 'notes'", "gist" + OUTSIDE, "acme-internal")
+        self.assertAsks("gh gist create body.md -w", "acme-internal")
+        self.assertAsks("gh gist create body.md --web -d notes", "acme-internal")
+        self.assertAsks("cat body.md | gh gist create -", "acme-internal")
+        self.assertAsks("gh gist edit abc123 -a body.md", "acme-internal")
+        self.assertAsks("gh gist edit abc123 --filename x.md body.md", "acme-internal")
+        self.assertAsks("gh api gists -f description='acme-internal'", "gist" + OUTSIDE)
         self.assertPasses("gh gist create clean.md -d 'notes'")
+        self.assertPasses("cat clean.md | gh gist create --filename notes.md -")
+        self.assertPasses("gh gist edit abc123 --filename x.md clean.md")
+        for command in (
+            "gh gist create missing.md",
+            "some-tool | gh gist create -",
+            "some-tool | gh gist create --filename notes.md -",
+            "some-tool | gh gist create",
+            "gh gist edit abc123 -a missing.md",
+            'gh gist create clean.md -d "$DESC"',
+        ):
+            self.assertDenied(command, "絕對路徑")
+        self.assertDenied('gh api gists -F "files[a.md][content]=@missing.md"', "-F key=@")
 
     def test_the_cwd_repository_decides_when_no_repo_is_named(self):
         fork = self.repo("fork", origin="me/proj", upstream="upstream/proj")
-        self.assertAsks("gh pr create --title 'fix' --body 'for acme-internal'", "upstream", cwd=fork)
+        self.assertAsks("gh pr create --title 'fix' --body 'for acme-internal'", "upstream", OUTSIDE, cwd=fork)
         self.assertPasses("gh pr create --title 'fix' --body 'plain text'", cwd=fork)
-        self.assertAsks(
-            "gh api -X POST repos/{owner}/{repo}/issues -f title='acme-internal'", "upstream", cwd=fork
-        )
+        self.assertAsks("gh api -X POST repos/{owner}/{repo}/issues -f title='acme-internal'", "upstream", cwd=fork)
         # Not a repository: the target is unknown, and a term still asks.
-        self.assertAsks("gh issue create --title 'acme-internal'", "判不出是不是你自己的 owner")
+        self.assertAsks("gh issue create --title 'acme-internal'", UNKNOWN_TARGET)
         self.assertPasses("gh issue create --title 'plain'")
+
+    def test_a_literal_cd_moves_the_working_directory(self):
+        own = self.repo("own", origin="me/tool")
+        outside = self.repo("outside", origin="upstream/proj")
+        (outside / "notes.md").write_text("acme-internal\n")
+        post = "gh pr create --title fix --body 'for acme-internal'"
+        self.assertAsks(f"cd {outside} && {post}", "upstream", OUTSIDE, cwd=own)
+        self.assertDenied(f"cd {outside} && gh pr create --fill", cwd=own)
+        self.assertPasses(f"cd {own} && {post}", cwd=outside)
+        self.assertPasses(f"cd {own} && gh pr create --fill", cwd=outside)
+        self.assertPasses(f"cd {outside}/.. && cd own && {post}", cwd=outside)
+        # A relative body file is looked up where gh will run.
+        self.assertAsks(f"cd {outside} && gh pr create --title fix --body-file notes.md", "acme-internal", cwd=own)
+        self.assertAsks(
+            f"cd {outside} && cat > new.md <<'EOF'\nacme-internal\nEOF\ngh pr create --title fix --body-file new.md",
+            "acme-internal",
+            cwd=own,
+        )
+        # A cd inside a subshell or a substitution stays there.
+        self.assertPasses(f"(cd {outside} && git status); {post}", cwd=own)
+        self.assertPasses(f"v=$(cd {outside} && git describe); {post}", cwd=own)
+        self.assertAsks(f"(cd {outside} && {post})", "upstream", cwd=own)
+        # Where a non-literal cd lands cannot be told: a term asks, unreadable text passes.
+        self.assertAsks(f'cd "$DIR" && {post}', UNKNOWN_TARGET, cwd=outside)
+        self.assertPasses('cd "$DIR" && gh pr create --fill', cwd=outside)
+
+    def test_gh_repo_names_the_target(self):
+        own = self.repo("own", origin="me/tool")
+        outside = self.repo("outside", origin="upstream/proj")
+        post = "gh issue create --title bug --body 'seen in acme-internal'"
+        self.assertAsks(f"GH_REPO=upstream/proj {post}", "upstream/proj" + OUTSIDE, cwd=own)
+        self.assertAsks(f"env GH_REPO=upstream/proj {post}", "upstream/proj" + OUTSIDE, cwd=own)
+        self.assertAsks(f"export GH_REPO=upstream/proj; {post}", "upstream/proj" + OUTSIDE, cwd=own)
+        self.assertAsks(post, "upstream/proj" + OUTSIDE, cwd=own, env={"GH_REPO": "upstream/proj"})
+        self.assertAsks(
+            "GH_REPO=upstream/proj gh api -X POST repos/{owner}/{repo}/issues -f title=acme-internal", OUTSIDE, cwd=own
+        )
+        self.assertDenied('GH_REPO=upstream/proj gh issue comment 5 --body "$BODY"', cwd=own)
+        self.assertPasses(f"GH_REPO=me/tool {post}", cwd=outside)
+        # Assigned but not exported: gh never sees it.
+        self.assertPasses(f"GH_REPO=upstream/proj; {post}", cwd=own)
+        # -R and a thread URL both win over GH_REPO and the working directory.
+        self.assertPasses("GH_REPO=upstream/proj gh issue create -R me/tool --title bug --body acme-internal")
+        self.assertAsks("gh issue comment https://github.com/upstream/proj/issues/3 --body acme-internal", OUTSIDE, cwd=own)
+        self.assertPasses("gh pr comment https://github.com/me/tool/pull/3 --body acme-internal", cwd=outside)
+        # A URL inside the text is not the target.
+        self.assertPasses("gh issue comment 3 --body 'https://github.com/upstream/proj/issues/1 hits acme-internal'", cwd=own)
+
+    def test_the_repo_flag_in_other_positions_and_forms(self):
+        self.assertAsks("gh issue -R upstream/proj create --title bug --body 'seen in acme-internal'", "upstream/proj" + OUTSIDE)
+        self.assertAsks("gh pr -R upstream/proj comment 5 --body 'seen in acme-internal'", OUTSIDE)
+        self.assertAsks("gh issue create -Rupstream/proj --title t --body acme-internal", OUTSIDE)
+        self.assertAsks("gh issue create --repo=upstream/proj --title t --body acme-internal", OUTSIDE)
+        self.assertAsks("gh issue create -R ghe.example.com/upstream/proj --title t --body acme-internal", OUTSIDE)
+        self.assertDenied('gh pr --repo upstream/proj comment 5 --body "$BODY"')
+        self.assertDenied('gh issue create -R https://github.com/upstream/proj --title t --body "$BODY"')
+        self.assertPasses("gh issue create -R https://github.com/me/tool --title t --body acme-internal")
+        self.assertPasses("gh issue create --repo=me/tool --title t --body acme-internal")
+        self.assertPasses("gh issue create -R ghe.example.com/me/tool --title t --body acme-internal")
+
+    def test_gh_inside_shell_structure_is_seen(self):
+        post = f"{POST} --body 'acme-internal'"
+        for command in (
+            "for n in 1 2 3; do gh issue comment $n -R upstream/proj --body 'seen in acme-internal'; done",
+            f"if true; then {post}; fi",
+            f"gh pr view 5 -R upstream/proj >/dev/null || {{ {post}; }}",
+            f"! {post}",
+            f'URL="$({post})"',
+            f"URL=$({post})",
+            f'echo "created `{post}`"',
+            f"({post})",
+            f"timeout 30 {post}",
+            f"env -u GH_TOKEN {post}",
+            f"/opt/homebrew/bin/{post}",
+            "gh issue create 2>&1 -R upstream/proj --title bug --body 'acme-internal'",
+            f"{post} 2>&1 | tail -n 1",
+        ):
+            self.assertAsks(command, "upstream/proj" + OUTSIDE)
+
+    def test_backslash_continuations_are_one_command(self):
+        api = "gh api \\\n  -X POST \\\n  repos/{}/issues/1/comments \\\n  -f body={}"
+        self.assertDenied(api.format("upstream/proj", '"$BODY"'), "-F key=@")
+        self.assertAsks(api.format("upstream/proj", "'seen in acme-internal'"), "upstream/proj" + OUTSIDE)
+        self.assertPasses(api.format("me/tool", "'seen in acme-internal'"))
+        self.assertDenied('gh issue create --repo upstream/proj --title bug \\\n--body "$BODY"')
+        self.assertPasses("gh issue create --title bug \\\n--repo me/tool --body 'acme-internal'")
+        self.assertAsks("gh \\\n  issue create -R upstream/proj --title bug --body 'acme-internal'", OUTSIDE)
+        # A continuation in the middle of a word joins its two halves.
+        self.assertAsks(f"{POST} --body acme-\\\ninternal", "acme-internal")
+        self.assertPasses(f"{POST} --body acme- \\\ninternal")
 
     # ---- boundary --------------------------------------------------------------------------
 
-    def test_only_the_gh_clause_is_searched(self):
-        self.assertPasses("cd ~/src/acme-internal && gh issue create -R upstream/proj --title bug --body text")
-        self.assertPasses("echo acme-internal; gh issue create -R upstream/proj --title bug --body text")
-        self.assertAsks("echo ok; gh issue create -R upstream/proj --title bug --body acme-internal")
-        self.assertAsks("echo ok\ngh issue create -R upstream/proj --title bug --body acme-internal")
+    def test_only_the_gh_command_is_searched(self):
+        self.assertPasses(f"cd ~/src/acme-internal && {POST} --body text")
+        self.assertPasses(f"echo acme-internal; {POST} --body text")
+        self.assertPasses(f"{POST} --body plain # acme-internal note to self")
+        self.assertAsks(f"echo ok; {POST} --body acme-internal")
+        self.assertAsks(f"echo ok\n{POST} --body acme-internal")
 
     def test_terms_shorter_than_three_characters_are_ignored(self):
-        self.assertPasses("gh issue create -R upstream/proj --title 'x marks the spot' --body 'x'")
+        self.assertPasses(f"{POST} --title 'x marks the spot' --body 'x'")
 
     def test_text_that_cannot_be_read_is_denied_for_a_known_outside_target(self):
         for command in (
-            'gh issue create -R upstream/proj --title bug --body "$BODY"',
+            f'{POST} --body "$BODY"',
             'gh issue create -R upstream/proj --title "$TITLE" --body text',
-            'gh issue create -R upstream/proj --title bug --body "$(cat body.md)"',
-            "gh issue create -R upstream/proj --title bug --body $(cat body.md)",
-            "cat body.md | gh issue comment 3 -R upstream/proj --body-file -",
-            "gh issue create -R upstream/proj --title bug --body-file missing.md",
-            'gh issue create -R upstream/proj --title bug --body-file "$TMPDIR/never-written.md"',
-            "gh pr create -R upstream/proj --fill",
-            'gh api -X POST repos/upstream/proj/issues -f title=bug -f body="$BODY"',
-            "gh gist create missing.md",
+            f'{POST} --body "$(some-tool body.md)"',
+            f"{POST} --body $(some-tool body.md)",
+            f'{POST} --body "`some-tool body.md`"',
+            f"{POST} --body `some-tool body.md`",
+            f'{POST} --body "$(cat missing.md)"',
+            "some-tool | gh issue comment 3 -R upstream/proj --body-file -",
+            "cat missing.md | gh issue comment 3 -R upstream/proj --body-file -",
+            "some-tool | gh issue comment 3 -R upstream/proj --body-file - # can't inline this",
+            "gh issue comment 3 -R upstream/proj --body-file -",
+            f"{POST} --body-file missing.md",
+            f'{POST} --body-file "$TMPDIR/never-written.md"',
+            f'{POST} --body-file "$SOMEWHERE/body.md"',
+            'gh issue comment 3 -R upstream/proj --body-file - <<< "$BODY"',
         ):
-            self.assertDenied(command, "讀不到")
+            self.assertDenied(command, "讀不到", "--body-file")
+        for command in (
+            'gh api -X POST repos/upstream/proj/issues -f title=bug -f body="$BODY"',
+            "gh api repos/upstream/proj/issues -f title=bug -F body=@missing.md",
+            "gh api repos/upstream/proj/issues --input missing.json",
+            'gh api repos/upstream/proj/issues -F body=@- <<< "$BODY"',
+        ):
+            self.assertDenied(command, "讀不到", "-F key=@")
 
     def test_unreadable_text_passes_for_own_or_unknown_targets(self):
         for command in (
             'gh issue create -R me/tool --title bug --body "$BODY"',
             "gh pr create -R my-org/app --fill",
-            "cat body.md | gh issue comment 3 -R me/tool --body-file -",
+            "some-tool | gh issue comment 3 -R me/tool --body-file -",
             # The owner cannot be told: neither ask nor deny without a term.
             'gh issue comment 3 -R "$REPO" --body "$BODY"',
             'gh api -X PUT "$R/actions/permissions" -F enabled=true',
+            'gh api -X POST "repos/$OWNER/$REPO/issues/1/comments" -f body="$BODY"',
             'gh issue create --title bug --body "$BODY"',
         ):
             self.assertPasses(command)
+        self.assertAsks('gh api -X POST "repos/$OWNER/$REPO/issues" -f title=acme-internal', UNKNOWN_TARGET)
 
-    def test_an_expansion_outside_the_text_is_not_unreadable(self):
+    def test_text_the_shell_leaves_alone_is_readable(self):
+        inline = "gh pr create -R upstream/proj --title fix --body \"$(cat <<'EOF'\n## Summary\n{}\nEOF\n)\""
+        self.assertPasses(inline.format("It doesn't touch $PATH or `code`"))
+        self.assertAsks(inline.format("Fixes the \"can't open\" error in acme-internal"), "acme-internal")
         for command in (
             'gh pr merge 3 -R upstream/proj --merge --match-head-commit "$(git rev-parse HEAD)"',
             "gh pr close 10 -R upstream/proj --comment 'use `foo --bar` instead'",
             "gh issue comment \"$N\" -R upstream/proj --body 'plain text'",
+            f"{POST} --body 'set $PATH first, then run ${{CMD}}'",
+            f"{POST} --body $'line one\\nline two'",
         ):
             self.assertPasses(command)
+        # An unquoted heredoc expands: a literal assignment is filled in, anything else is unknown.
+        expanding = 'gh pr create -R upstream/proj --title fix --body "$(cat <<EOF\nfor $X\nEOF\n)"'
+        self.assertDenied(expanding)
+        self.assertPasses(f"X=everyone; {expanding}")
+        self.assertAsks(f"X=acme-internal; {expanding}", "acme-internal")
+
+    def test_quotes_inside_a_heredoc_do_not_break_the_parse(self):
+        own = self.repo("own", origin="me/tool")
+        outside = self.repo("outside", origin="upstream/proj")
+        body = "It doesn't work for acme-internal; see https://github.com/me/tool/issues/1"
+        for command in (
+            f"gh issue comment 5 --body-file - <<'EOF'\n{body}\nEOF",
+            f"cat > {self.tmp}/b.md <<'EOF'\n{body}\nEOF\ngh pr create --title fix --body-file {self.tmp}/b.md",
+            f"gh pr create --title fix --body \"$(cat <<'EOF'\n{body}\nEOF\n)\"",
+        ):
+            self.assertPasses(command, cwd=own)
+            self.assertAsks(command, "upstream", OUTSIDE, "acme-internal", cwd=outside)
 
     def test_the_owner_is_known_when_only_the_repository_name_is_a_variable(self):
         self.assertPasses('gh pr merge "$n" -R me/$r --body acme-internal')
         self.assertPasses('gh pr comment 5 -R "my-org/${s%%:*}" --body "$BODY"')
-        self.assertAsks('gh pr comment 5 -R upstream/$r --body acme-internal', "upstream")
+        self.assertAsks('gh pr comment 5 -R upstream/$r --body acme-internal', "upstream", OUTSIDE)
         self.assertDenied('gh pr comment 5 -R upstream/$r --body "$BODY"')
 
     def test_a_variable_set_to_a_literal_in_the_same_command_is_followed(self):
-        (self.cwd / "body.md").write_text("we run this inside acme-internal\n")
-        (self.cwd / "clean.md").write_text("nothing private\n")
         d = self.cwd
-        self.assertAsks(f'D={d}; gh pr edit 3 -R upstream/proj --body-file "$D/body.md"', "acme-internal")
-        self.assertAsks(f'set -e\nD={d}\ngh pr edit 3 -R upstream/proj --body-file "${{D}}/body.md"', "acme-internal")
-        self.assertPasses(f'D={d}; gh pr edit 3 -R upstream/proj --body-file "$D/clean.md"')
-        self.assertAsks("B='seen in acme-internal'; gh issue create -R upstream/proj --title bug --body \"$B\"", "acme-internal")
-        self.assertPasses("B='plain text'; gh issue create -R upstream/proj --title bug --body \"$B\"")
-        # Set by a command, not a literal: still unreadable.
-        self.assertDenied('f=$(mktemp); gh issue create -R upstream/proj --title bug --body-file "$f"')
-        self.assertDenied('B="$(cat x)"; gh issue create -R upstream/proj --title bug --body "$B"')
+        edit = "gh pr edit 3 -R upstream/proj --body-file"
+        self.assertAsks(f'D={d}; {edit} "$D/body.md"', "acme-internal")
+        self.assertAsks(f'set -e\nD={d}\n{edit} "${{D}}/body.md"', "acme-internal")
+        self.assertPasses(f'D={d}; {edit} "$D/clean.md"')
+        self.assertAsks(f"B='seen in acme-internal'; {POST} --body \"$B\"", "acme-internal")
+        self.assertAsks(f"B='acme-'; B+='internal'; {POST} --body \"$B\"", "acme-internal")
+        self.assertPasses(f"B='plain text'; {POST} --body \"$B\"")
+        self.assertAsks("O=upstream; gh api -X POST \"repos/$O/proj/issues\" -f title='acme-internal'", "upstream/proj" + OUTSIDE)
+        self.assertPasses("O=me; gh api -X POST \"repos/$O/tool/issues\" -f title='acme-internal'")
+        # A variable's name is not text that gets posted.
+        self.config.write_text('own_owners = ["me"]\nprivate_terms = ["privatevar"]\n')
+        self.assertPasses('gh issue comment 3 -R "$REPO" --body "text $privatevar"')
+        self.assertAsks('gh issue comment 3 -R "$REPO" --body "text privatevar"', UNKNOWN_TARGET)
+        self.config.write_text(CONFIG)
+        # Set by a command, not a literal: unreadable.
+        self.assertDenied(f'f=$(mktemp); {POST} --body-file "$f"')
+        self.assertDenied(f'B="$(some-tool x)"; {POST} --body "$B"')
 
-    def test_a_body_file_written_by_the_same_command_is_read_from_its_heredoc(self):
+    def test_a_reassigned_variable_is_no_longer_known(self):
+        post = f'{POST} --body "$B"'
+        for command in (
+            f"B='plain'; B=$(some-tool); {post}",
+            f"B='plain'; B=\"$OTHER\"; {post}",
+            f"B='plain'; read -r B < body.md; {post}",
+            f"B='plain'; unset B; {post}",
+            f"B='plain'; for B in $(ls); do {post}; done",
+            # A line of a heredoc that looks like an assignment is not one.
+            f"cat > /dev/null <<'EOF'\nB=plain\nEOF\n{post}",
+        ):
+            self.assertDenied(command)
+        # What a subshell assigns does not reach the post.
+        self.assertPasses(f"B='plain'; (B=$(some-tool)); {post}")
+
+    def test_a_file_written_by_the_same_command_is_read_as_written(self):
+        no_tmp = {"TMPDIR": str(self.tmp / "no-such-dir")}
         written = (
             "cat > \"$TMPDIR/pr-body.md\" <<'EOF'\n## Summary\n{}\nEOF\n"
             'gh pr create -R upstream/proj --title fix --body-file "$TMPDIR/pr-body.md"'
         )
-        self.assertPasses(written.format("plain text"), env={"TMPDIR": str(self.tmp / "no-such-dir")})
-        self.assertAsks(written.format("built for acme-internal"), "acme-internal", env={"TMPDIR": str(self.tmp / "no-such-dir")})
+        self.assertPasses(written.format("plain text"), env=no_tmp)
+        self.assertAsks(written.format("built for acme-internal"), "acme-internal", env=no_tmp)
+        create = "gh pr create -R upstream/proj --title t --body-file"
+        self.assertAsks(f"cat > new.md <<'EOF' && {create} new.md\nacme-internal\nEOF", "acme-internal")
+        self.assertAsks(f"cat <<'EOF' > new.md\nacme-internal\nEOF\n{create} new.md", "acme-internal")
+        self.assertAsks(f"tee new.md <<'EOF' >/dev/null\nacme-internal\nEOF\n{create} new.md", "acme-internal")
+        self.assertAsks(f"cat <<'EOF' | tee new.md | gh issue comment 3 -R upstream/proj -F -\nacme-internal\nEOF")
+        # The file on disk is clean, but the command replaces it before gh reads it.
+        self.assertAsks(f"cat body.md > clean.md && {create} clean.md", "acme-internal")
+        self.assertPasses(f"cat clean.md > body.md && {create} body.md")
+        for command in (
+            f"sed 's/a/b/' body.md > clean.md; {create} clean.md",
+            f"some-tool | tee clean.md; {create} clean.md",
+            f"some-tool >> clean.md; {create} clean.md",
+            f"cat body.md >> clean.md; {create} clean.md",
+        ):
+            self.assertDenied(command, "同一個指令才寫入")
+        # A path held in a variable nobody can resolve still names one file.
+        made = "B=$(mktemp \"$TMPDIR/b.XXXXXX\") && cat > \"$B\" <<'EOF'\n{}\nEOF\n"
+        self.assertAsks(made.format("acme-internal") + f'{create} "$B"', "acme-internal")
+        self.assertPasses(made.format("plain") + f'{create} "$B"')
+        self.assertAsks(f"cat > \"$F\" <<'EOF'\nacme-internal\nEOF\n{create} \"$F\"", "acme-internal")
+        self.assertAsks(
+            f"D=$(mktemp -d); F=\"$D/body.md\"; cat > \"$F\" <<'EOF'\nacme-internal\nEOF\n{create} \"$D/body.md\"",
+            "acme-internal",
+        )
+        self.assertDenied(made.format("plain") + f'B=$(mktemp); {create} "$B"', "路徑")
+        self.assertDenied(made.format("plain") + f'{create} "$OTHER"', "路徑")
+        self.assertDenied(f"cat > \"$RANDOM.md\" <<'EOF'\nplain\nEOF\n{create} \"$RANDOM.md\"", "路徑")
         resolved = self.tmp / "resolved"
         resolved.mkdir()
         (resolved / "pr-body.md").write_text("mentions secretproj-api\n")
-        self.assertAsks(
-            'gh pr create -R upstream/proj --title fix --body-file "$TMPDIR/pr-body.md"',
-            "secretproj-",
-            env={"TMPDIR": str(resolved)},
-        )
+        self.assertAsks(f'{create} "$TMPDIR/pr-body.md"', "secretproj-", env={"TMPDIR": str(resolved)})
+
+    def test_files_that_cannot_be_read_do_not_hang(self):
+        os.mkfifo(self.cwd / "fifo.md")
+        self.assertDenied(f"{POST} --body-file fifo.md", "讀不到 fifo.md")
+        (self.cwd / "big.md").write_text("acme-internal\n" + "y" * (512 * 1024))
+        self.assertDenied(f"{POST} --body-file big.md", "讀不到 big.md")
+        self.assertDenied("gh gist create big.md", "512 KB")
 
     def test_an_unparsable_command_is_searched_whole(self):
-        self.assertAsks("gh issue create -R upstream/proj --body 'acme-internal", "解析不了")
+        own = self.repo("own", origin="me/tool")
+        outside = self.repo("outside", origin="upstream/proj")
+        self.assertAsks("gh issue create -R upstream/proj --body 'acme-internal", "解析不了", OUTSIDE)
         self.assertPasses("gh issue create -R upstream/proj --body 'plain")
         self.assertPasses("gh issue create -R me/tool --body 'acme-internal")
+        # Without -R the working directory still decides.
+        self.assertPasses("gh issue create --body 'acme-internal", cwd=own)
+        self.assertAsks("gh issue create --body 'acme-internal", "解析不了", OUTSIDE, cwd=outside)
+
+    def test_a_hanging_git_is_given_up_on_once(self):
+        outside = self.repo("outside", origin="upstream/proj")
+        fake = self.tmp / "bin"
+        fake.mkdir()
+        calls = self.tmp / "git-calls"
+        (fake / "git").write_text(f'#!/bin/sh\necho called >> "{calls}"\nexec sleep 30\n')
+        (fake / "git").chmod(0o755)
+        env = {"PATH": f"{fake}:{self.env['PATH']}"}
+        posts = "; ".join(f"gh issue create --title t{n} --body plain" for n in range(3))
+        self.assertPasses(posts, cwd=outside, env=env)
+        self.assertEqual(calls.read_text().count("called"), 1)
+        # With no remote to read, the target is unknown and a term asks.
+        self.assertAsks("gh issue create --title t --body acme-internal", "讀不到 remote", UNKNOWN_TARGET, cwd=outside, env=env)
 
     # ---- own lifecycle ---------------------------------------------------------------------
 
     def test_without_a_config_file_the_gate_does_nothing(self):
         self.config.unlink()
-        self.assertPasses("gh issue create -R upstream/proj --title bug --body acme-internal")
+        self.assertPasses(f"{POST} --body acme-internal")
+
+    def test_without_pydeps_the_gate_does_not_run(self):
+        self.assertPasses(f"{POST} --body acme-internal", env={"KURA_PYDEPS_HOME": str(self.tmp / "no-pydeps")})
 
     def test_a_broken_config_asks_on_gh_posts_only(self):
-        for text in ("own_owners = [", "own_owners = 'me'\nprivate_terms = []\n", "private_terms = [1, 2]\n"):
+        for text in (
+            "own_owners = [",
+            "own_owners = 'me'\nprivate_terms = []\n",
+            'own_owners = ["me"]\nprivate_terms = [1, 2]\n',
+            # A misspelt, misplaced or missing key must not read as "nothing to check".
+            'own_owners = ["me"]\nprivate_term = ["acme-internal"]\n',
+            '[gate]\nown_owners = ["me"]\nprivate_terms = ["acme-internal"]\n',
+            'own_owners = ["me"]\n',
+            "",
+            CONFIG + "extra = true\n",
+        ):
             self.config.write_text(text)
-            self.assertAsks("gh issue create -R upstream/proj --title bug --body text", "設定檔")
+            self.assertAsks(f"{POST} --body text", "設定檔")
             self.assertPasses("gh pr view 5 -R upstream/proj")
             self.assertPasses("ls -la")
+        self.config.unlink()
+        self.config.mkdir()
+        self.assertAsks(f"{POST} --body text", "設定檔")
 
     def test_no_terms_means_nothing_to_check(self):
         self.config.write_text('own_owners = ["me"]\nprivate_terms = []\n')
-        self.assertPasses('gh issue create -R upstream/proj --title bug --body "$BODY"')
-        self.assertPasses("gh issue create -R upstream/proj --title bug --body acme-internal")
+        self.assertPasses(f'{POST} --body "$BODY"')
+        self.assertPasses(f"{POST} --body acme-internal")
 
     def test_sentinel_and_env_disable(self):
-        command = "gh issue create -R upstream/proj --title bug --body acme-internal"
+        command = f"{POST} --body acme-internal"
         self.assertAsks(command)
         self.assertPasses(command, env={"OUTBOUND_POST_GATE_DISABLE": "1"})
         self.state.mkdir(exist_ok=True)
@@ -288,20 +583,33 @@ class Gate(unittest.TestCase):
         self.assertIsNone(self.run_gate({"tool_name": "Bash", "tool_input": "gh issue create"}))
         self.assertIsNone(self.run_gate({"tool_name": "Read", "tool_input": {"command": "gh issue create --body acme-internal"}}))
 
+    def test_an_internal_error_passes(self):
+        spec = importlib.util.spec_from_file_location("outbound_post_gate_under_test", GATE)
+        gate = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gate)
+        payload = {"tool_name": "Bash", "tool_input": {"command": f"{POST} --body acme-internal"}}
+        printed = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, self.env, clear=True),
+            mock.patch.object(gate, "find_posts", side_effect=RuntimeError("boom")),
+            mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))),
+            contextlib.redirect_stdout(printed),
+        ):
+            self.assertEqual(gate.main(), 0)
+        self.assertEqual(printed.getvalue(), "")
+
     def test_codex_has_no_ask_so_a_term_hit_passes_there_but_a_deny_holds(self):
         codex = {"KURA_AGENT": "codex"}
-        self.assertIsNone(
-            self.bash("gh issue create -R upstream/proj --title bug --body acme-internal", agent_env=codex)
-        )
-        out = self.bash('gh issue create -R upstream/proj --title bug --body "$BODY"', agent_env=codex)
+        self.assertIsNone(self.bash(f"{POST} --body acme-internal", agent_env=codex))
+        out = self.bash(f'{POST} --body "$BODY"', agent_env=codex)
         self.assertEqual(out["permissionDecision"], "deny")
 
     # ---- audit log -------------------------------------------------------------------------
 
     def test_asks_and_denies_are_audited_without_the_text(self):
-        self.assertAsks("gh issue create -R upstream/proj --title bug --body 'acme-internal and more'")
-        self.assertDenied('gh issue create -R upstream/proj --title bug --body "$BODY"')
-        self.assertPasses("gh issue create -R upstream/proj --title bug --body plain")
+        self.assertAsks(f"{POST} --body 'acme-internal and more'")
+        self.assertDenied(f'{POST} --body "$BODY"')
+        self.assertPasses(f"{POST} --body plain")
         rows = [json.loads(line) for line in (self.state / "outbound-post-gate.jsonl").read_text().splitlines()]
         self.assertEqual([r["reason"] for r in rows], ["terms", "unreadable"])
         self.assertEqual(rows[0]["target"], "upstream/proj")
@@ -309,7 +617,7 @@ class Gate(unittest.TestCase):
         self.assertNotIn("acme-internal", json.dumps(rows))
 
     def test_a_linked_or_fifo_log_is_refused_and_does_not_hang(self):
-        command = "gh issue create -R upstream/proj --title bug --body acme-internal"
+        command = f"{POST} --body acme-internal"
         self.state.mkdir()
         log = self.state / "outbound-post-gate.jsonl"
         elsewhere = self.tmp / "elsewhere.txt"
