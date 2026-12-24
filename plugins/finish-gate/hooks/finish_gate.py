@@ -649,8 +649,9 @@ _VALUE = (
     r"|`[^`" + _NOT_TEXT + r"]{0,200}`|[\"'`]?" + _ASCII_RUN + ")"
 )
 # 名稱與等號、冒號之間可有粗體、行內程式碼或引號的標記（**password**: x、"token": x）。冒號後面
-# 的標記組至少要有一個記號：兩段可空的空白緊鄰時，一長串空白會讓比對回溯成平方時間。
-_KEY_END = r"[*_`'\"]{0,3}\s*[=:：]\s*(?:[*_]{1,3}\s*)?"
+# 的標記組至少要有一個記號：兩段可空的空白緊鄰時，一長串空白會讓比對回溯成平方時間。標記組也
+# 不能只吃前一條留下的 *** 的一部分，否則同一個值會再遮一次，變成 *****。
+_KEY_END = r"[*_`'\"]{0,3}\s*[=:：]\s*(?:[*_]{1,3}(?![*_])\s*)?"
 _SECRETS = (
     (
         re.compile(r"\b(\w+://)[^" + _NOT_ASCII + r"/:@'\"]+(?::[^" + _NOT_ASCII + r"/@'\"]*)?@", re.ASCII),
@@ -660,6 +661,13 @@ _SECRETS = (
     # Authorization: <scheme> <credential>；scheme 由下一條遮
     (
         re.compile(r"(authorization" + _KEY_END + r"['\"]?(?:[A-Za-z][\w.-]*\s+)?)" + _ASCII_RUN, re.ASCII | re.I),
+        r"\1***",
+    ),
+    # Cookie: a=1; b=2、Set-Cookie: sid=x; Path=/：分號隔開的每一組都遮，下一條只會遮到第一個分號
+    (
+        re.compile(
+            r"(cookie[\w-]{0,40}" + _KEY_END + ")" + _ASCII_RUN + r"(?:;\s*" + _ASCII_RUN + ")*", re.ASCII | re.I
+        ),
         r"\1***",
     ),
     (re.compile(r"(" + _SECRET_KEY + r"[\w-]{0,40}" + _KEY_END + ")" + _VALUE, re.ASCII | re.I), r"\1***"),
