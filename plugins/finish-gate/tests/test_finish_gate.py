@@ -768,6 +768,7 @@ class Detection(unittest.TestCase):
             ("negations before a label", "無或" * (size // 2 - 8) + "未驗證。"),
         ]
         replies = [(name, "\n".join(f"{i:05d}{line}"[:size] for i in range(finish_gate.MAX_TEXT // size))) for name, line in lines]
+        keys = ["token", "password", "authorization"] * 4
         replies += [
             ("rule lines of spaces", ("| 未驗證 |\n" + " " * 1990 + "---" + " " * 1990 + "x\n") * 2),
             ("numbered headings", "\n".join(f"{i}. 推論" for i in range(1, 22000))),
@@ -776,12 +777,21 @@ class Detection(unittest.TestCase):
             ("headings that are also excused items", "\n".join(f"- 甲：等你。{i} 未驗證" for i in range(13000))),
             # the line after a bare heading is checked for a "none": here it is a long run of spaces
             ("headings over lines of spaces", "\n".join(f"{i} 未驗證\n- " + " " * 3990 + "x" for i in range(48))),
+            # spaces after a key and no value: 0.36 s a logged sentence before the fix in _KEY_END
+            ("spaces after a key", "\n".join(f"{i}這點我還沒驗證，{k}:{' ' * 3900}甲。" for i, k in enumerate(keys))),
         ]
         for name, reply in replies:
             with self.subTest(name=name):
                 started = time.monotonic()
-                finish_gate.scan(reply)
+                found = finish_gate.scan(reply)
                 self.assertLess(time.monotonic() - started, 5.0)
+                # main() writes up to MAX_ITEMS listed and MAX_ITEMS excused sentences to the log
+                logged = [f for f in found if not f["excused"]][: finish_gate.MAX_ITEMS]
+                logged += [f for f in found if f["excused"]][: finish_gate.MAX_ITEMS]
+                started = time.monotonic()
+                for f in logged:
+                    finish_gate._excerpt(f["sent"], f["at"], hide=True)
+                self.assertLess(time.monotonic() - started, 1.0)
         # a line stripped of its quote characters is still read
         self.assertEqual(kinds("「" * 300 + BAD), [("label", False)])
         # only the first MAX_MATCHES matches of a pattern are examined
