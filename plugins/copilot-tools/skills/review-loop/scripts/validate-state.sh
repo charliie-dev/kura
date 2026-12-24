@@ -589,13 +589,12 @@ def CHALLENGER_KEYS: ["commit","failure_scenario","notes","verdict"];
     ( ( [ $ledger[] | select(is_object) | ((.commits // []) | as_array | .[])
           | select(is_sha_short) ] ) as $ledger_shas
       | ( [ $extra[] | select(is_object) | .sha | select(is_full_oid) ] ) as $extra_shas
-      | ( $ledger_shas - ($ledger_shas - $extra_shas) ) as $exact
       # A ledger sha may legally be an ABBREVIATION (schema: 4-64), and an extra_commits sha passes
       # the format check at 40 or 64 characters (record-extra-commit.sh resolves before writing).
       # In a SHA-256 repository a 40-character value is a prefix of a 64-character id, so either
       # side can be the shorter one. Exact string equality misses `abcd` vs `abcdef...` naming one
       # commit in either direction, so a value that starts the other one is a collision, whichever
-      # side it is on (same_ref); equal lengths are already covered by $exact. Matched by prefix,
+      # side it is on (same_ref, which also matches two equal values). Matched by prefix,
       # textually: the jq program resolves nothing against a checkout, so an abbreviation that is
       # ambiguous in the real repo is neither resolved nor disambiguated here. Safe direction: a
       # false positive is a loud STATE_INVALID, never a silent pass.
@@ -603,7 +602,7 @@ def CHALLENGER_KEYS: ["commit","failure_scenario","notes","verdict"];
             | $extra_shas[]
             | select(same_ref(.; $l))
             | $l ] ) as $prefixed
-      | ( ($exact + $prefixed) | unique ) as $collisions
+      | ( $prefixed | unique ) as $collisions
       | if ($collisions | length) > 0
         then "sha(s) present in BOTH a ledger row's commits and extra_commits (disjointness invariant, issue #90), checked in both directions: " + ($collisions | joined_values)
         else empty end )
