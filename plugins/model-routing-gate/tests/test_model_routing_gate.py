@@ -246,6 +246,18 @@ const p = `template ${'agent("x")'} text`
                 self.assertNotIn("updatedInput", out)
                 self.assertIn(needle, out["permissionDecisionReason"])
 
+    def test_fable_deny_names_the_standing_allowance(self):
+        workflow = self.workflow("await agent('a', { model: 'fable' })\n")
+        for reason in (self.agent(model="fable")["permissionDecisionReason"],
+                       workflow["permissionDecisionReason"]):
+            with self.subTest(reason=reason[:40]):
+                self.assertIn("CLAUDE.md 有規則要求時才允許", reason)
+                self.assertIn("<fable-ok: 理由>", reason)
+                self.assertIn("opus 或 sonnet", reason)
+                self.assertIn("只在使用者要求或 CLAUDE.md 規則要求時用", reason)
+                self.assertNotIn("先問使用者", reason)
+                self.assertNotIn("使用者同意", reason)
+
     def test_fork_and_fable_need_a_reason(self):
         self.assertIn(
             "fork", self.agent(subagent_type="fork")["permissionDecisionReason"]

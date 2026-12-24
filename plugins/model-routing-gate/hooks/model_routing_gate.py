@@ -45,7 +45,7 @@ recovery＝sentinel 或 env（agent-guard 對 sentinel 寫入會 ask），或停
    `<fable-ok>`；Workflow 的 model 用變數傳入 → 不承諾（第 2 條）。
 2. 改派 fork 繼承主模型 → 要 `<fork-ok: 理由>`，理由短於 8 字元仍擋。
 3. Workflow 用變數傳 opts → 不承諾（第 2 條）。
-4. 塞空洞的 `<fable-ok: xxxxxxxx>` → 不承諾語意；deny 訊息要求先問使用者。
+4. 塞空洞的 `<fable-ok: xxxxxxxx>` → 不承諾語意；deny 訊息只說「使用者要求或 CLAUDE.md 規則要求時才寫」，靠自律。
 5. 漏寫 model 被補成 sonnet → 判斷類工作會悄悄降到 sonnet；只靠 additionalContext 提醒，不承諾。
 """
 
@@ -69,7 +69,7 @@ IDENT_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ012345678
 
 RULE = (
     "選模型：判斷類（架構決策、審查、驗證、綜合多方結果）用 opus；實作、多檔修改、搜尋與整理用 sonnet；"
-    "純格式轉換、翻譯、大量機械性分段用 haiku。fable 最貴，只在 opus 做不好且使用者同意時用，"
+    "純格式轉換、翻譯、大量機械性分段用 haiku。fable 最貴，只在使用者要求或 CLAUDE.md 規則要求時用，"
     "並在 description 加 `<fable-ok: 理由>`。"
 )
 
@@ -143,8 +143,9 @@ def agent_decision(ti: dict) -> tuple[str, str] | None:
         why = marker_reason(desc, "fable-ok")
         if why is None or len(why) < MIN_REASON:
             return "fable", (
-                "[model-routing-gate] model 是 fable。先問使用者同意，再在 description 寫 "
-                "`<fable-ok: 理由>`（至少 8 字元）；否則改用 opus。" + RULE
+                "[model-routing-gate] model 是 fable。使用者要求用 fable，或 CLAUDE.md 有規則要求時才允許；"
+                "符合時重送並在 description 寫 `<fable-ok: 理由>`（至少 8 字元），"
+                "否則改用 opus 或 sonnet。" + RULE
             )
     if kind != "general-purpose":
         return None
@@ -413,9 +414,9 @@ def workflow_decision(ti: dict, cwd: str | None) -> tuple[str, str] | None:
         lines = ", ".join(str(n) for n in fable[:10])
         more = f"（另 {len(fable) - 10} 處）" if len(fable) > 10 else ""
         return "workflow-fable", (
-            "[model-routing-gate] 這支 workflow 有 agent() 的 model 是 fable。先問使用者同意，"
-            "再在該 agent() 呼叫的行內（或 Workflow 的 description）寫 `<fable-ok: 理由>`"
-            "（至少 8 字元）；否則改用 opus。"
+            "[model-routing-gate] 這支 workflow 有 agent() 的 model 是 fable。使用者要求用 fable，"
+            "或 CLAUDE.md 有規則要求時才允許；符合時在該 agent() 呼叫的行內（或 Workflow 的 description）"
+            "寫 `<fable-ok: 理由>`（至少 8 字元）再送，否則改用 opus 或 sonnet。"
             + RULE
             + f"來源：{origin}；行號：{lines}{more}"
         )
