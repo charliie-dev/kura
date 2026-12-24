@@ -53,10 +53,10 @@ argument-hint: "The tool to retire, and what replaces it if anything"
 ## 4. 掃一遍殘留
 
 ```sh
-rg -i --hidden -L -l '<tool>' <宣告式設定 repo> <各 agent 的設定目錄>
+rg -i --hidden --no-ignore -L -l -g '!.git' '<tool>' <宣告式設定 repo> <各 agent 的設定目錄>
 ```
 
-`-L` 讓它跟著 symlink 走，用 symlink 掛進設定目錄的 skill 與設定檔才掃得到。對話紀錄與備份裡的命中是歷史，不用處理；設定、文件、記憶裡的命中要處理或說明為什麼留著。再跑一次第 1 步的 `command -v` 與 MCP 清單，確認它們回報找不到。
+`-L` 讓它跟著 symlink 走，用 symlink 掛進設定目錄的 skill 與設定檔才掃得到；`--no-ignore` 讓被 ignore 規則排除的本機設定檔（例如 `settings.local.json`）也掃得到；`-g '!.git'` 跳過版本庫內部，那裡的命中是 commit 歷史。對話紀錄與備份裡的命中是歷史，不用處理；設定、文件、記憶裡的命中要處理或說明為什麼留著。再跑一次第 1 步的 `command -v` 與 MCP 清單，確認它們回報找不到。
 
 ## 5. 回報
 
