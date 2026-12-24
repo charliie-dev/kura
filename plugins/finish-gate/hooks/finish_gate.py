@@ -445,15 +445,21 @@ def _fence_step(fence: tuple[str, int] | None, line: str) -> tuple[tuple[str, in
 
 
 def prose_lines(text: str) -> list[str]:
-    """The non-empty lines outside fenced code of the reply's last MAX_TEXT characters, each cut to MAX_LINE."""
+    """Non-empty lines outside fenced code among the whole lines of the last MAX_TEXT characters, cut to MAX_LINE."""
     out: list[str] = []
     fence: tuple[str, int] | None = None
     tail = text
     if len(text) > MAX_TEXT:
-        cut = text.find("\n", len(text) - MAX_TEXT)  # whole lines only
-        head, tail = (text, "") if cut < 0 else (text[:cut], text[cut + 1 :])
-        for line in head.split("\n"):  # read only to know whether the tail starts in fenced code
-            fence, _ = _fence_step(fence, _CONTROL.sub("", line[:MAX_LINE]))
+        # the newline before the window's first character, or the one that ends the line it falls in
+        cut = text.find("\n", len(text) - MAX_TEXT - 1)
+        cut = len(text) if cut < 0 else cut
+        start = 0
+        while start < cut:  # the dropped head is read a line at a time, only for its fence state
+            end = text.find("\n", start, cut)
+            end = cut if end < 0 else end
+            fence, _ = _fence_step(fence, _CONTROL.sub("", text[start : min(end, start + MAX_LINE)]))
+            start = end + 1
+        tail = text[cut + 1 :]
     for line in tail.split("\n"):
         line = _CONTROL.sub("", line[:MAX_LINE])  # invisible to the reader, so not part of the words
         fence, fenced = _fence_step(fence, line)

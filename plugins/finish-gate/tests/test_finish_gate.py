@@ -719,6 +719,9 @@ class Detection(unittest.TestCase):
         self.assertEqual(kinds("甲" * finish_gate.MAX_LINE + BAD), [])
         # a fence opened before the tail still frames it: the line that closes it is no opener
         self.assertEqual(kinds("```\n" + "x\n" * finish_gate.MAX_TEXT + "```\n" + BAD), [("label", False)])
+        # a line that starts at the window's first character is whole, so it is read
+        filler = "z" * (finish_gate.MAX_TEXT - len(BAD) - 31)
+        self.assertEqual(kinds("y" * 50 + "\n" + BAD + "\n" + "好。\n" * 10 + filler), [("label", False)])
 
     def test_pathological_replies_stay_fast(self):
         # Whole replies of MAX_TEXT characters. Lines carry a number because a flagged sentence is read
