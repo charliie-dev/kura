@@ -698,6 +698,15 @@ PY
   [[ "${output}" == *"issue #90"* ]]
   [[ "${output}" == *"${full}"* ]]
 
+  # A malformed extra_commits sha gets its format violation only, not a collision as well.
+  jq -n --arg l "${full}" '{schema:4, owner:"o", repo:"r", pr:1, baseline:0, round:1, phase:"watching",
+    ledger:[{comment_id:1, round:1, source:"copilot", verdict:"accept", commits:[$l]}],
+    extra_commits:[{sha:"e", round:1, reason:"x"}]}' > "${BATS_TEST_TMPDIR}/m.json"
+  run bash "${SCRIPT}" "${BATS_TEST_TMPDIR}/m.json"
+  [ "${status}" -eq 1 ] || { echo "${output}"; false; }
+  [[ "${output}" == *"must be a full-length"* ]] || { echo "${output}"; false; }
+  [[ "${output}" != *"issue #90"* ]] || { echo "${output}"; false; }
+
   # Control: a 40-character extra_commits sha that does NOT start the ledger sha is disjoint.
   jq -n --arg l "${full}" --arg x "$(printf 'f%.0s' {1..40})" '{schema:4, owner:"o", repo:"r", pr:1, baseline:0, round:1, phase:"watching",
     ledger:[{comment_id:1, round:1, source:"copilot", verdict:"accept", commits:[$l]}],

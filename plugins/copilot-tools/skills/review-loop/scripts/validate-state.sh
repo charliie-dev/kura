@@ -600,9 +600,12 @@ def CHALLENGER_KEYS: ["commit","failure_scenario","notes","verdict"];
       # reports a bad one as a violation and leaves it in the list.
       # The empty string is excluded too: `startswith("")` is true of everything, so `commits:[""]`
       # would otherwise be reported as colliding with every extra_commits sha.
+      # Only a full-length extra_commits sha is prefix-matched: a malformed one already has its own
+      # violation above, and the supersedes check gates on is_full_oid for the same reason.
       | ( [ $ledger_shas[]
             | select((type == "string") and (length > 0)) as $l
             | $extra_shas[]
+            | select(is_full_oid)
             | select(same_ref(.; $l))
             | $l ] ) as $prefixed
       | ( ($exact + $prefixed) | unique ) as $collisions
