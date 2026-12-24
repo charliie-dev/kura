@@ -244,6 +244,24 @@
       "category": "security"
     },
     {
+      "name": "finish-gate",
+      "source": "./plugins/finish-gate",
+      "version": "0.1.0",
+      "description": "Stop hook that logs final replies labelling their own claims as unverified or inferred, or leaving task leftovers; with FINISH_GATE_MODE=block it sends those sentences back once",
+      "author": {
+        "name": "charliie-dev"
+      },
+      "license": "MIT",
+      "keywords": [
+        "stop",
+        "verification",
+        "cleanup",
+        "nudge",
+        "hook"
+      ],
+      "category": "workflow"
+    },
+    {
       "name": "gate-authoring",
       "source": "./plugins/gate-authoring",
       "version": "0.1.0",

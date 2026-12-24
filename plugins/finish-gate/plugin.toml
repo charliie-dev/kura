@@ -1,0 +1,14 @@
+name = "finish-gate"
+version = "0.1.0"
+description = "Stop hook that logs final replies labelling their own claims as unverified or inferred, or leaving task leftovers; with FINISH_GATE_MODE=block it sends those sentences back once"
+category = "workflow"
+keywords = ["stop", "verification", "cleanup", "nudge", "hook"]
+license = "MIT"
+
+# Flags unverified or inferred labels and task leftovers in the final reply. Observe-only unless
+# FINISH_GATE_MODE=block. Claude Code only: last_assistant_message is its Stop payload field.
+[[hook]]
+event = "Stop"
+script = "finish_gate.py"
+agents = ["claude"]
+timeout = 10
