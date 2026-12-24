@@ -66,11 +66,11 @@
 #   * Every extra_commits entry: required sha/round/reason, sha is a full-length (40- or 64-char) hex sha, round is
 #     a positive integer.
 #   * Cross-field invariants no single field's type can express:
-#       - ledger/extra_commits sha disjointness, checked as one set-intersection test that catches
-#         a collision from EITHER direction (record-extra-commit.sh refuses only the
-#         extra-commits-written-second order; a state file that reaches the collision by having
-#         record-commits.sh write the ledger side second is caught only because this test is
-#         symmetric by construction).
+#       - ledger/extra_commits sha disjointness, checked by a textual prefix match in both
+#         directions (equal values included) that catches a collision from EITHER direction
+#         (record-extra-commit.sh refuses only the extra-commits-written-second order; a state file
+#         that reaches the collision by having record-commits.sh write the ledger side second is
+#         caught only because this check is symmetric).
 #       - every non-null extra_commits.supersedes prefix-matches exactly one distinct target in the
 #         same round, and that target appears earlier in the array. This checkout-free ordering
 #         rejects reverse links and makes self/multi-node cycles impossible while allowing forks.

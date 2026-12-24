@@ -706,7 +706,8 @@ PY
   [ "${status}" -eq 1 ] || { echo "${output}"; false; }
   [[ "${output}" == *"must be a full-length"* ]] || { echo "${output}"; false; }
   [[ "${output}" != *"issue #90"* ]] || { echo "${output}"; false; }
-  # The same holds for a malformed ledger value, and for an exact match of malformed values.
+  # The same holds for a malformed ledger value, and for equal values with a malformed
+  # extra_commits side.
   for pair in "${full}e:${full:0:40}" "abcd:abcd"; do
     jq -n --arg l "${pair%%:*}" --arg x "${pair##*:}" '{schema:4, owner:"o", repo:"r", pr:1, baseline:0, round:1, phase:"watching",
       ledger:[{comment_id:1, round:1, source:"copilot", verdict:"accept", commits:[$l]}],
