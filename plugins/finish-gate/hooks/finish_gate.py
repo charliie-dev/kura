@@ -76,7 +76,9 @@ agent 接著二選一：用現有工具與授權當場查證或收尾，或在�
    標題＝整句只有標記詞（可用「與／和／及／或／跟」、頓號或斜線並列，例如「推論與未驗證」），
    後面可以加「的」與「項目／事項／部分／地方／內容」。
    已交代卡點（EXCUSE）的句子不擋，記在 log 的 excused 欄。卡點要落在句型命中的範圍之外，
-   缺憑證的說法例外：「我沒有測試權限」的「我沒有測試」也被句型命中，那句照樣算缺權限。
+   缺憑證的說法例外：句型吃掉它的「沒有」時，憑證名詞收尾子句、而且是「權限」或接在「的」
+   後面，那句照樣算缺（我沒有測試權限、我沒有驗證新 token 的權限）；「我沒有驗證 token」
+   「我沒有確認權限設定」仍算沒查。
    算數的說法：
    - 「卡點：」；
    - 對使用者的請求或引述：需要你／要你／由你／請你／請在你／等你／麻煩你／照你的／依你的／
@@ -99,8 +101,7 @@ agent 接著二選一：用現有工具與授權當場查證或收尾，或在�
    - 不承諾完整語意，只認上面的繁體中文句型；英文回覆或換個說法不會命中，句型相近的其他意思
      （行首的「推論：1 GPU」、「輸入長度沒有驗證。」、轉述別人的「README 說測試還沒跑」、
      講工具行為的「CI 沒有跑 lint」「那個 job 沒跑」）仍可能命中。誤擋的代價是多一次續跑，
-     原樣再結束就放行。卡點也只看字面，「沒有去驗證新的 token」「我沒有驗證 token」是沒查，仍會
-     當成缺 token 放行。
+     原樣再結束就放行。卡點也只看字面，「沒有去驗證新的 token」是沒查，仍會當成缺 token 放行。
    - 也會攔到「談論」這些說法的文字（轉述別人的話、給 subagent 的交辦、草稿）。同一行內成對的
      引號（「」『』“”‘’""）與行內程式碼（單或雙反引號）、以及程式碼區塊裡的文字不拿來比對；
      程式碼區塊在它所在的引用或清單項目結束時也跟著結束。一行的引號字元超過 MAX_QUOTES 時
@@ -350,7 +351,11 @@ _LACK = (
     r"(?:沒有|缺|拿不到)" + _gap(0, 8, r"，,。；;") + _CRED
     + r"(?!\s*(?:是否|有沒有|能不能|會不會|有無|可不可以|問題|的))"
 )
-LACK = re.compile(_LACK, re.I)
+# 句型吃掉「沒有」時，只認名詞收尾子句、而且是「權限」或接在「的」後面的缺憑證說法：
+# 「我沒有測試權限」「我沒有驗證新 token 的權限」是缺；「我沒有驗證 token」「我沒有確認權限設定」是沒查
+LACK_WHOLE = re.compile(
+    r"(?:沒有|缺|拿不到)" + _gap(0, 8, r"，,。；;") + r"(?:權限|的\s*" + _CRED + r")" + _END, re.IGNORECASE
+)
 # 同一句已經交代卡點：不擋。只收指向使用者或外部事件的說法，主題詞（登入流程、憑證更新）不算。
 EXCUSE = re.compile(
     r"卡點[:：]"
@@ -604,12 +609,12 @@ def classify(sent: str, first: bool) -> dict | None:
     if not hit:
         return None
     # a blocker has to stand outside the words that made the sentence match, except a missing
-    # credential: a claim pattern can take its 沒有, as in 我沒有測試權限
+    # permission whose 沒有 a claim pattern takes, as in 我沒有測試權限 (LACK_WHOLE)
     rest = list(bare)
     for _, pattern, _ in LABELS + LEFTS:
         for m in itertools.islice(pattern.finditer(bare), MAX_MATCHES):
             rest[m.start() : m.end()] = " " * (m.end() - m.start())
-    for m in itertools.islice(LACK.finditer(bare), MAX_MATCHES):
+    for m in itertools.islice(LACK_WHOLE.finditer(bare), MAX_MATCHES):
         rest[m.start() : m.end()] = bare[m.start() : m.end()]
     # 「我沒有在本機實測」整句都被句型吃掉，前後沒有別的字，但它是說法，不是標題
     heading = bool(_HEADING.fullmatch(_LETTERS.sub("", bare.replace(MASK, "x"))))
