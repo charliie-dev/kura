@@ -1125,23 +1125,28 @@ class Blocks(Base):
         # a key and its separator inside inline code: the closing backtick does not start a value
         field = "密碼放在 `password:` 欄位，我還沒驗證。"
         cookie = "用 `curl -H 'Cookie: theme=light; sid=SESSION_VALUE'` 測過，我還沒驗證。"
+        # a ! or ? inside a single-quoted value does not end the sentence, so the key stays with it
+        quoted = "password='alpha! swordfish delta' 與 token='beta? gamma'，我還沒驗證。"
         # the 240-character cut starts inside the token: a mask applied after the cut misses its tail
         cut = "甲" * 300 + "，" + secret + "乙" * 45 + "，我還沒驗證，" + "丙" * 200 + "。"
         excused = f"用 https://bot:{secret}@github.com 推送這點還沒驗證，等你確認。"
-        out = self.stop(bad + flags + field + cookie + cut + excused)
+        out = self.stop(bad + flags + field + cookie + quoted + cut + excused)
         self.assertIn(f"- {bad}\n", out["reason"])
         self.assertEqual(
-            self.last()["items"][:4],
+            self.last()["items"][:5],
             [
                 "新的 token=*** 我還沒驗證。",
                 "用 `mysql --password *** -u bob:***` 連線，**api_key**: ***，我還沒驗證。",
                 field,
                 "用 `curl -H 'Cookie: ***'` 測過，我還沒驗證。",
+                "password=*** 與 token=***，我還沒驗證。",
             ],
         )
+        self.assertEqual(len(self.last()["items"]), 6)  # the cut sentence is logged too
+        self.assertEqual(finish_gate.sentences("It's done! I can't say."), ["It's done!", "I can't say."])
         self.assertEqual(self.last()["excused"], ["用 https://***@github.com 推送這點還沒驗證，等你確認。"])
         log = self.log.read_text(encoding="utf-8")
-        for value in ("a1B2", "hunter2", "pw9", "abc123", "SESSION_VALUE"):
+        for value in ("a1B2", "hunter2", "pw9", "abc123", "SESSION_VALUE", "swordfish", "gamma"):
             self.assertNotIn(value, log)
 
     def test_output_survives_a_lone_surrogate_and_a_c_locale(self):
