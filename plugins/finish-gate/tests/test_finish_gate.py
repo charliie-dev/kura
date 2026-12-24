@@ -1124,7 +1124,7 @@ class Blocks(Base):
         flags = "用 `mysql --password hunter2 -u bob:pw9` 連線，**api_key**: abc123，我還沒驗證。"
         # a key and its separator inside inline code: the closing backtick does not start a value
         field = "密碼放在 `password:` 欄位，我還沒驗證。"
-        cookie = "用 `curl -H 'Cookie: theme=light; sid=SESSION_VALUE'` 測過，我還沒驗證。"
+        cookie = "用 `curl -H 'Cookie: PREF=f1=5&tz=(8); sid=SESSION_VALUE'` 測過，我還沒驗證。"
         # a ! or ? inside a single-quoted value does not end the sentence, so the key stays with it
         quoted = "password='alpha! swordfish delta' 與 token='beta? gamma'，我還沒驗證。"
         # the 240-character cut starts inside the token: a mask applied after the cut misses its tail
@@ -1138,7 +1138,7 @@ class Blocks(Base):
                 "新的 token=*** 我還沒驗證。",
                 "用 `mysql --password *** -u bob:***` 連線，**api_key**: ***，我還沒驗證。",
                 field,
-                "用 `curl -H 'Cookie: ***'` 測過，我還沒驗證。",
+                "用 `curl -H 'Cookie: *** 測過，我還沒驗證。",
                 "password=*** 與 token=***，我還沒驗證。",
             ],
         )
