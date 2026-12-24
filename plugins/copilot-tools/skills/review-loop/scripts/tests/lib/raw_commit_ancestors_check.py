@@ -170,6 +170,49 @@ def signal_race_checks():
     assert calls == [(12345, signal.SIGTERM), (12345, signal.SIGTERM)]
 
 
+def oid_width_checks():
+    c40, c64 = "c" * 40, "c" * 64
+    t40, t64 = b"a" * 40, b"a" * 64
+    p40, p64 = "1" * 40, "1" * 64
+
+    def commit(tree, parents=()):
+        lines = [b"tree " + tree] + [b"parent " + parent.encode("ascii") for parent in parents]
+        return b"\n".join(lines) + b"\n\nmessage\n"
+
+    # Through the walker: each commit is parsed against its own id, in both directions.
+    for head, objects in (
+        (c40, {c40: commit(t64)}),
+        (c64, {c64: commit(t40)}),
+        (c40, {c40: commit(t40, (p64,))}),
+        (c64, {c64: commit(t64, (p40,))}),
+    ):
+        try:
+            MODULE.walk_ancestors(objects.__getitem__, head, MODULE.Limits(10, 20, 1024))
+        except MODULE.RawAncestryError as exc:
+            assert "length" in str(exc) and "commit id" in str(exc), exc
+            continue
+        raise AssertionError("walker accepted a header id of another length under a "
+                             "{}-character commit: {!r}".format(len(head), objects[head][:80]))
+
+    # Directly, with and without the commit id: matching lengths parse, mixed lengths do not.
+    assert MODULE.parse_commit(commit(t40, (p40,)), c40) == [p40]
+    assert MODULE.parse_commit(commit(t64, (p64,)), c64) == [p64]
+    assert MODULE.parse_commit(commit(t64, (p64,))) == [p64]
+    for raw, oid in (
+        (commit(t64), c40),
+        (commit(t40), c64),
+        (commit(t40, (p64,)), None),
+        (commit(t64, (p40,)), None),
+    ):
+        try:
+            MODULE.parse_commit(raw, oid)
+        except MODULE.RawAncestryError as exc:
+            reference = "commit id" if oid is not None else "tree id"
+            assert "length" in str(exc) and reference in str(exc), exc
+            continue
+        raise AssertionError("mixed-length commit header was accepted: {!r}".format(raw[:80]))
+
+
 def production_limit_checks():
     assert MODULE.PRODUCTION_LIMITS == MODULE.Limits(10000, 50000, 1024 * 1024)
     names = MODULE.CatFileSession.__init__.__code__.co_varnames[:4]
@@ -181,6 +224,7 @@ def main():
     walker_checks()
     range_checks()
     signal_race_checks()
+    oid_width_checks()
     production_limit_checks()
     print("raw ancestry-header checks: ok")
 

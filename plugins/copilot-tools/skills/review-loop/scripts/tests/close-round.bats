@@ -144,6 +144,63 @@ PY
   [ "$(jq -r '.phase' "${state}")" = ci-failed ]
 }
 
+# The head check reads the new head out of the head-moved token (BASH_REMATCH). A wrong capture
+# index turns a valid head move into CLOSE_ROUND_ERROR code=head-moved instead of a routable token.
+@test "a head move to a 40-character head returns the routable head-moved token, not code=head-moved" {
+  jq '.phase = "review-received" | .ledger = []' "${state}" >"${state}.new" && mv "${state}.new" "${state}"
+  moved=$(printf 'a%.0s' {1..40})
+  export FLOW_HEAD="${moved}"
+  run bash "${scripts}/close-round.sh" "${repo}" o r 7 "${state}" empty-verdict no-push
+  [ "${status}" -eq 1 ] || { echo "${output}"; false; }
+  [ "${lines[0]}" = "CI_CHECK_ERROR detail=head moved: expected ${head}, PR head is ${moved}" ] \
+    || { echo "${output}"; false; }
+  [[ "${output}" != *"CLOSE_ROUND_ERROR"* ]] || { echo "${output}"; false; }
+  [ "$(jq -r '.phase' "${state}")" = ci-failed ]
+}
+
+@test "a head move in a SHA-256 repository returns the routable head-moved token, not code=head-moved" {
+  repo="${BATS_TEST_TMPDIR}/repo256"
+  git init -q --object-format=sha256 "${repo}"
+  git -C "${repo}" -c user.name=Test -c user.email=test@example.com commit --allow-empty -qm base
+  head=$(git -C "${repo}" rev-parse HEAD)
+  [ "${#head}" -eq 64 ]
+  jq '.phase = "review-received" | .ledger = []' "${state}" >"${state}.new" && mv "${state}.new" "${state}"
+  moved=$(printf 'b%.0s' {1..64})
+  export FLOW_HEAD="${moved}"
+  run bash "${scripts}/close-round.sh" "${repo}" o r 7 "${state}" empty-verdict no-push
+  [ "${status}" -eq 1 ] || { echo "${output}"; false; }
+  [ "${lines[0]}" = "CI_CHECK_ERROR detail=head moved: expected ${head}, PR head is ${moved}" ] \
+    || { echo "${output}"; false; }
+  [[ "${output}" != *"CLOSE_ROUND_ERROR"* ]] || { echo "${output}"; false; }
+  [ "$(jq -r '.phase' "${state}")" = ci-failed ]
+}
+
+@test "a head that moves again after the head-moved token stops the close with code=head-moved" {
+  # Control for the two cases above: the head check must compare the live head with the head the
+  # token names, so a second move between the two reads is still refused.
+  jq '.phase = "review-received" | .ledger = []' "${state}" >"${state}.new" && mv "${state}.new" "${state}"
+  export FLOW_HEAD_FIRST=$(printf 'a%.0s' {1..40}) FLOW_HEAD_LATER=$(printf 'c%.0s' {1..40})
+  export HEAD_READS="${BATS_TEST_TMPDIR}/head_reads"
+  : >"${HEAD_READS}"
+  stub_bin gh-seq <<'SH'
+#!/usr/bin/env bash
+if [[ " $* " == *" .head.sha "* ]]; then
+  if [ -s "${HEAD_READS}" ]; then echo "${FLOW_HEAD_LATER}"; else echo "${FLOW_HEAD_FIRST}"; fi
+  printf . >>"${HEAD_READS}"
+  exit 0
+fi
+exec "$(dirname "$0")/gh" "$@"
+SH
+  export GH_BIN="${STUB_BIN}/gh-seq"
+  run bash "${scripts}/close-round.sh" "${repo}" o r 7 "${state}" empty-verdict no-push
+  [ "${status}" -eq 2 ] || { echo "${output}"; false; }
+  [ "${lines[0]}" = "CI_CHECK_ERROR detail=head moved: expected ${head}, PR head is ${FLOW_HEAD_FIRST}" ] \
+    || { echo "${output}"; false; }
+  [ "${lines[${#lines[@]}-1]}" = "CLOSE_ROUND_ERROR code=head-moved" ] || { echo "${output}"; false; }
+  [ "$(wc -c <"${HEAD_READS}")" -eq 2 ]
+  [ "$(jq -r '.phase' "${state}")" = review-received ]
+}
+
 @test "a sweep stop larger than a pipe buffer keeps its own SWEEP_INCOMPLETE line" {
   copy="${BATS_TEST_TMPDIR}/scripts"
   cp -R "${scripts}" "${copy}"

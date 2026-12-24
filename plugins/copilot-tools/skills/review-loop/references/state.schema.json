@@ -486,7 +486,7 @@
             "null"
           ],
           "pattern": "^[0-9a-f]{4,64}$",
-          "description": "The sha this challenger pass verdict applies to. `record-challenger.sh` -- the only writer of this container -- normalizes every sha to full-length form via `lib.sh`'s strict commit-object resolver before writing, so a freshly recorded entry is always full-length. The 4-64 `pattern` above is the tolerance floor for a hand-written or pre-normalization value, NOT a licence to write a new abbreviated one; do not tighten it to 40 without a migration for older entries. (The abbreviated-sha incident on PR #68 / issue #101 was in `ledger[].commits`, which is why THAT field's 4-64 pattern is correct; it does not establish short values here.) `null` only on a migrated legacy scalar `challenger` value ('unknown commit'), never on a freshly recorded entry."
+          "description": "The sha this challenger pass verdict applies to. `record-challenger.sh` -- the only writer of this container -- normalizes every sha to full-length form (40 or 64 characters) via `lib.sh`'s strict commit-object resolver before writing, so a freshly recorded entry is always full-length. The 4-64 `pattern` above is the tolerance floor for a hand-written or pre-normalization value, NOT a licence to write a new abbreviated one; do not tighten it to full length without a migration for older entries. `null` only on a migrated legacy scalar `challenger` value ('unknown commit'), never on a freshly recorded entry."
         },
         "verdict": {
           "type": "string",

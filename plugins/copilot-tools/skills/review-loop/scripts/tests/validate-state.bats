@@ -686,6 +686,45 @@ PY
   done
 }
 
+@test "STATE_INVALID: a 40-character extra_commits sha that starts a 64-character ledger sha collides" {
+  # The extra_commits format check accepts 40 characters in a SHA-256 repository too, so the
+  # ledger value can be the longer one. Both values name one commit.
+  full=$(printf 'e%.0s' {1..64})
+  jq -n --arg l "${full}" --arg x "${full:0:40}" '{schema:4, owner:"o", repo:"r", pr:1, baseline:0, round:1, phase:"watching",
+    ledger:[{comment_id:1, round:1, source:"copilot", verdict:"accept", commits:[$l]}],
+    extra_commits:[{sha:$x, round:1, reason:"x"}]}' > "${BATS_TEST_TMPDIR}/s.json"
+  run bash "${SCRIPT}" "${BATS_TEST_TMPDIR}/s.json"
+  [ "${status}" -eq 1 ] || { echo "${output}"; false; }
+  [[ "${output}" == *"issue #90"* ]]
+  [[ "${output}" == *"${full}"* ]]
+
+  # A malformed extra_commits sha gets its format violation only, not a collision as well.
+  jq -n --arg l "${full}" '{schema:4, owner:"o", repo:"r", pr:1, baseline:0, round:1, phase:"watching",
+    ledger:[{comment_id:1, round:1, source:"copilot", verdict:"accept", commits:[$l]}],
+    extra_commits:[{sha:"e", round:1, reason:"x"}]}' > "${BATS_TEST_TMPDIR}/m.json"
+  run bash "${SCRIPT}" "${BATS_TEST_TMPDIR}/m.json"
+  [ "${status}" -eq 1 ] || { echo "${output}"; false; }
+  [[ "${output}" == *"must be a full-length"* ]] || { echo "${output}"; false; }
+  [[ "${output}" != *"issue #90"* ]] || { echo "${output}"; false; }
+  # The same holds for a malformed ledger value, and for equal values with a malformed
+  # extra_commits side.
+  for pair in "${full}e:${full:0:40}" "abcd:abcd"; do
+    jq -n --arg l "${pair%%:*}" --arg x "${pair##*:}" '{schema:4, owner:"o", repo:"r", pr:1, baseline:0, round:1, phase:"watching",
+      ledger:[{comment_id:1, round:1, source:"copilot", verdict:"accept", commits:[$l]}],
+      extra_commits:[{sha:$x, round:1, reason:"x"}]}' > "${BATS_TEST_TMPDIR}/m.json"
+    run bash "${SCRIPT}" "${BATS_TEST_TMPDIR}/m.json"
+    [ "${status}" -eq 1 ] || { echo "${pair}: ${output}"; false; }
+    [[ "${output}" != *"issue #90"* ]] || { echo "${pair}: ${output}"; false; }
+  done
+
+  # Control: a 40-character extra_commits sha that does NOT start the ledger sha is disjoint.
+  jq -n --arg l "${full}" --arg x "$(printf 'f%.0s' {1..40})" '{schema:4, owner:"o", repo:"r", pr:1, baseline:0, round:1, phase:"watching",
+    ledger:[{comment_id:1, round:1, source:"copilot", verdict:"accept", commits:[$l]}],
+    extra_commits:[{sha:$x, round:1, reason:"x"}]}' > "${BATS_TEST_TMPDIR}/d.json"
+  run bash "${SCRIPT}" "${BATS_TEST_TMPDIR}/d.json"
+  [ "${status}" -eq 0 ] || { echo "${output}"; false; }
+}
+
 # --- the exit-code property, checked statically and by schema-derived enumeration ----------------
 # One property, stated once: NO CONTENT of a state file may ever produce exit 2. Exit 2 is reserved
 # for "could not attempt validation"; a schema-invalid value is exit 1 with every violation listed.
@@ -913,8 +952,8 @@ PY
 @test "a sha carrying a trailing newline is refused, not silently accepted" {
   # jq's Oniguruma `$` matches BEFORE a trailing newline, so every `$`-anchored sha pattern here
   # accepted `<40hex>\n` as valid and never reported it -- the worse half of the same newline class,
-  # because it is a silent pass rather than a formatting slip. record-challenger.sh already uses
-  # `\z`, because a newline-bearing sha causes a spurious PUSH_FAILED.
+  # because it is a silent pass rather than a formatting slip. record-challenger.sh's sha check
+  # uses `\z` for the same reason.
   sha="$(printf 'a%.0s' {1..40})"
 
   for f in head_sha loop_start_head session_head; do

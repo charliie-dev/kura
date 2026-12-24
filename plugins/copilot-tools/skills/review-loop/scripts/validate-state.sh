@@ -66,11 +66,11 @@
 #   * Every extra_commits entry: required sha/round/reason, sha is a full-length (40- or 64-char) hex sha, round is
 #     a positive integer.
 #   * Cross-field invariants no single field's type can express:
-#       - ledger/extra_commits sha disjointness, checked as one set-intersection test that catches
-#         a collision from EITHER direction (record-extra-commit.sh refuses only the
-#         extra-commits-written-second order; a state file that reaches the collision by having
-#         record-commits.sh write the ledger side second is caught only because this test is
-#         symmetric by construction).
+#       - ledger/extra_commits sha disjointness, checked by a textual prefix match in both
+#         directions (equal values included) that catches a collision from EITHER direction
+#         (record-extra-commit.sh refuses only the extra-commits-written-second order; a state file
+#         that reaches the collision by having record-commits.sh write the ledger side second is
+#         caught only because this check is symmetric).
 #       - every non-null extra_commits.supersedes prefix-matches exactly one distinct target in the
 #         same round, and that target appears earlier in the array. This checkout-free ordering
 #         rejects reverse links and makes self/multi-node cycles impossible while allowing forks.
@@ -177,12 +177,12 @@ fi
 # not shared via lib.sh, since lib.sh's helpers are payload-shape predicates for the WRITER scripts'
 # own narrow inputs, not a general schema-walking toolkit.
 read -r -d '' JQ_PROGRAM <<'JQ' || true
-# `\z`, never `$`. In jq's Oniguruma `$` matches before a trailing newline, so `<40hex>\n` passed
-# every one of these as valid and was never reported -- the same value class the output boundary
-# below sanitizes, one level earlier and with worse consequences. record-challenger.sh:135 already
-# uses `\z` for exactly this reason, because a newline-bearing sha causes a spurious PUSH_FAILED
-# with `$`. Do not "simplify" these back to `$`.
-def is_sha40: (type == "string") and test("^[0-9a-f]{40}([0-9a-f]{24})?\\z");
+# `\z`, never `$`. In jq's Oniguruma `$` matches before a trailing newline, so with `$` a `<hex>\n`
+# value passes every one of these as valid and is never reported -- the same value class the
+# output boundary below sanitizes, one level earlier and with worse consequences.
+# record-challenger.sh's sha check uses `\z` for the same reason. Do not "simplify" these back to
+# `$`.
+def is_full_oid: (type == "string") and test("^[0-9a-f]{40}([0-9a-f]{24})?\\z");
 def is_sha_short: (type == "string") and test("^[0-9a-f]{4,64}\\z");
 def is_nonempty_string: (type == "string") and (length > 0);
 def is_pos_int: (type == "number") and (. == floor) and (. > 0);
@@ -255,9 +255,10 @@ def joined_values: (map(tostring) | join(", "));
 # challengerEntry.commit: null is legal only on a migrated legacy scalar; otherwise 4-64 hex.
 def is_commit_ref: (. == null) or ((type == "string") and test("^[0-9a-f]{4,64}\\z"));
 def is_array_or_null: (. == null) or (type == "array");
-# Prefix-aware identity used only for cross-entry graph checks. No Git lookup is available here;
-# either side may be a historical abbreviation, so exact-one textual prefix matching is the
-# fail-loud boundary.
+# Prefix-aware identity for the cross-entry checks: the supersedes graph and the ledger /
+# extra_commits disjointness check. No Git lookup is available here; either side may be a
+# historical abbreviation, so textual prefix matching is the fail-loud boundary. The supersedes
+# caller also requires exactly one matching target.
 def same_ref($a; $b):
   ($a | type) == "string" and ($b | type) == "string"
   and ($a | length) > 0 and ($b | length) > 0
@@ -318,13 +319,13 @@ def CHALLENGER_KEYS: ["commit","failure_scenario","notes","verdict"];
     # `["string","null"]` -- absent before this loop's first push. The two below them do NOT: the
     # schema types them non-nullable, so an explicit null there is a violation, and skipping it was
     # how `loop_start_head: null` read as STATE_VALID.
-    (if ($s | has("head_sha")) and ($s.head_sha != null) and (($s.head_sha | is_sha40) | not)
+    (if ($s | has("head_sha")) and ($s.head_sha != null) and (($s.head_sha | is_full_oid) | not)
       then "top-level `head_sha`, when present and non-null, must be a full-length (40- or 64-char) hex sha" else empty end),
-    (if ($s | has("loop_start_head")) and (($s.loop_start_head | is_sha40) | not)
+    (if ($s | has("loop_start_head")) and (($s.loop_start_head | is_full_oid) | not)
       then "top-level `loop_start_head`, when present, must be a full-length (40- or 64-char) hex sha" else empty end),
-    (if ($s | has("session_head")) and (($s.session_head | is_sha40) | not)
+    (if ($s | has("session_head")) and (($s.session_head | is_full_oid) | not)
       then "top-level `session_head`, when present, must be a full-length (40- or 64-char) hex sha" else empty end),
-    (if ($s | has("push_base")) and ($s.push_base != null) and (($s.push_base | is_sha40) | not)
+    (if ($s | has("push_base")) and ($s.push_base != null) and (($s.push_base | is_full_oid) | not)
       then "top-level `push_base`, when present and non-null, must be a full-length (40- or 64-char) hex sha" else empty end),
     # The four that had no type check at all, so `updated_at: 7` read as STATE_VALID while the
     # header claimed timestamps get at least an is-this-a-string check. `run_id` tolerates an
@@ -363,7 +364,7 @@ def CHALLENGER_KEYS: ["commit","failure_scenario","notes","verdict"];
       then "top-level `push_stack`, when present, must be an array (got " + ($s.push_stack | type) + ")" else empty end),
     ( $pushstack
       | to_entries[]
-      | select((.value | is_sha40) | not)
+      | select((.value | is_full_oid) | not)
       | "push_stack[" + (.key | tostring) + "] must be a full-length (40- or 64-char) hex sha, got: " + (.value | tostring) ),
 
     # -- processed_reviews entries ------------------------------------------------------------
@@ -507,7 +508,7 @@ def CHALLENGER_KEYS: ["commit","failure_scenario","notes","verdict"];
       | .key as $i | .value as $e
       | ( if ($e | is_object) then empty else "extra_commits[" + ($i|tostring) + "] must be an object (got " + ($e|type) + ")" end ),
         ( select($e | is_object)
-        | ( if ($e.sha? | is_sha40) then empty else "extra_commits[" + ($i|tostring) + "].sha must be a full-length (40- or 64-char) hex sha, got: " + ($e.sha? | tostring) end ),
+        | ( if ($e.sha? | is_full_oid) then empty else "extra_commits[" + ($i|tostring) + "].sha must be a full-length (40- or 64-char) hex sha, got: " + ($e.sha? | tostring) end ),
         ( if ($e.round? | is_pos_int) then empty else "extra_commits[" + ($i|tostring) + "].round must be a positive integer" end ),
         ( if ($e.round? | is_pos_int) and ($e.round > ($s.round // 0))
           then "extra_commits[" + ($i|tostring) + "].round (" + ($e.round|tostring) + ") is greater than the state file's current round (" + (($s.round // 0)|tostring) + ")"
@@ -547,12 +548,12 @@ def CHALLENGER_KEYS: ["commit","failure_scenario","notes","verdict"];
       | to_entries[]
       | .key as $source_i | .value as $source
       | select(($source | is_object)
-               and ($source.sha? | is_sha40)
+               and ($source.sha? | is_full_oid)
                and ($source.round? | is_pos_int)
                and ($source.supersedes? | is_sha_short))
       | [ $extra
           | to_entries[]
-          | select((.value | is_object) and (.value.sha? | is_sha40))
+          | select((.value | is_object) and (.value.sha? | is_full_oid))
           | select(same_ref(.value.sha; $source.supersedes)) ] as $targets
       | if ($targets | length) == 0 then
           "extra_commits[" + ($source_i|tostring) + "] sha " + $source.sha
@@ -580,29 +581,28 @@ def CHALLENGER_KEYS: ["commit","failure_scenario","notes","verdict"];
         end ),
 
     # -- cross-field: ledger/extra_commits sha disjointness, BOTH directions -------
-    ( ( [ $ledger[] | select(is_object) | ((.commits // []) | as_array | .[]) ] ) as $ledger_shas
-      | ( [ $extra[] | select(is_object) | .sha ] ) as $extra_shas
-      | ( $ledger_shas - ($ledger_shas - $extra_shas) ) as $exact
-      # A ledger sha may legally be an ABBREVIATION (schema: 4-64) while the extra_commits side is
-      # always full length, 40 or 64 (schema, and record-extra-commit.sh resolves before writing).
-      # So exact string equality misses `abcd` vs `abcdef...` naming one commit. A ledger value
-      # shorter than the extra_commits sha it starts is a prefix match, whatever the object
-      # format; equal lengths are already covered by $exact. Matched by prefix, textually: this
-      # script resolves nothing against a checkout (it takes no <repo-path> by design), so an
-      # abbreviation that is ambiguous in the real repo is neither resolved nor disambiguated here.
-      # Safe direction: a false positive is a loud STATE_INVALID, never a silent pass.
-      # Both sides are type-guarded before `startswith`, which throws on a non-string. An unguarded
-      # call on a `commits` item aborts the whole collector, the same abort this script's item
-      # guards exist to stop. A `commits` item is not known to be a string here: the clause above
-      # reports a bad one as a violation and leaves it in the list.
-      # The empty string is excluded too: `startswith("")` is true of everything, so `commits:[""]`
-      # would otherwise be reported as colliding with every extra_commits sha.
-      | ( [ $ledger_shas[]
-            | select((type == "string") and (length > 0)) as $l
+    # Only well-formed values take part (4-64 hex on the ledger side, full length on the
+    # extra_commits side): a malformed one already has its own violation above, and the supersedes
+    # check gates on is_full_oid for the same reason. The gates also keep out non-strings, on which
+    # `startswith` throws and aborts the collector, and the empty string, which `startswith` treats
+    # as a prefix of everything.
+    ( ( [ $ledger[] | select(is_object) | ((.commits // []) | as_array | .[])
+          | select(is_sha_short) ] ) as $ledger_shas
+      | ( [ $extra[] | select(is_object) | .sha | select(is_full_oid) ] ) as $extra_shas
+      # A ledger sha may legally be an ABBREVIATION (schema: 4-64), and an extra_commits sha passes
+      # the format check at 40 or 64 characters (record-extra-commit.sh resolves before writing).
+      # In a SHA-256 repository a 40-character value is a prefix of a 64-character id, so either
+      # side can be the shorter one. Exact string equality misses `abcd` vs `abcdef...` naming one
+      # commit in either direction, so a value that starts the other one is a collision, whichever
+      # side it is on (same_ref, which also matches two equal values). Matched by prefix,
+      # textually: the jq program resolves nothing against a checkout, so an abbreviation that is
+      # ambiguous in the real repo is neither resolved nor disambiguated here. Safe direction: a
+      # false positive is a loud STATE_INVALID, never a silent pass.
+      | ( [ $ledger_shas[] as $l
             | $extra_shas[]
-            | select((type == "string") and (length > ($l | length)) and startswith($l))
+            | select(same_ref(.; $l))
             | $l ] ) as $prefixed
-      | ( ($exact + $prefixed) | unique ) as $collisions
+      | ( $prefixed | unique ) as $collisions
       | if ($collisions | length) > 0
         then "sha(s) present in BOTH a ledger row's commits and extra_commits (disjointness invariant, issue #90), checked in both directions: " + ($collisions | joined_values)
         else empty end )
