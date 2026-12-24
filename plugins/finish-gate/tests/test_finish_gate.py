@@ -1381,6 +1381,12 @@ class PathologicalLog(Base):
         finally:
             os.close(reader)
 
+    def test_an_existing_log_that_others_can_read_is_tightened(self):
+        self.log.write_text("")
+        os.chmod(self.log, 0o644)
+        self.assertEqual(self.stop(BAD)["decision"], "block")
+        self.assertEqual(os.stat(self.log).st_mode & 0o777, 0o600)
+
     def test_directory_log_is_skipped(self):
         self.log.mkdir()
         self.assertEqual(self.stop(BAD)["decision"], "block")

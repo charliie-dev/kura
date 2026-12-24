@@ -106,8 +106,9 @@ agent 接著二選一：用現有工具與授權當場查證或收尾，或在�
    狀態：<state>/finish-gate/<session>.json（本輪列過的句子鍵與擋的次數）。新一輪沒被擋就刪除，
    超過 STALE 秒沒動的狀態檔與寫到一半的暫存檔由之後的執行清掉。只觀察模式不存狀態，同一輪
    每次結束都各記一行 would-block。
-   log 只寫自己擁有的一般檔：不跟 symlink、不寫有其他 hard link 的檔、遇到 FIFO 不等。超過
-   LOG_LIMIT 時把它改名成 log.jsonl.1（只留這一代，原有的 log.jsonl.1 被取代）再從新檔寫起。
+   log 只寫自己擁有的一般檔：不跟 symlink、不寫有其他 hard link 的檔、遇到 FIFO 不等；已經存在
+   而權限寬於 0600 的 log 先收緊再寫。超過 LOG_LIMIT 時把它改名成 log.jsonl.1（只留這一代，
+   原有的 log.jsonl.1 被取代）再從新檔寫起。
    改名前先鎖住這個滿的檔，再確認它還在原位，所以兩個 session 同時遇到滿檔時只會改名一次；
    檔案系統不支援鎖時不上鎖直接改名，這時仍可能各改名一次。鎖等不到就這一行不寫：寫一行
    最多兩輪，每輪試 LOCK_TRIES 次、每次隔 LOCK_PAUSE 秒，合計約 1 秒。寫入時檔案還沒超過
@@ -685,6 +686,8 @@ def audit(rec: dict) -> None:
                 st = os.fstat(fd)
                 if not (stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == os.getuid()):
                     return
+                if stat.S_IMODE(st.st_mode) & 0o077:
+                    os.fchmod(fd, 0o600)  # the creation mode does not reach a log that already exists
                 if st.st_size <= LOG_LIMIT:
                     os.write(fd, line)
                     return
