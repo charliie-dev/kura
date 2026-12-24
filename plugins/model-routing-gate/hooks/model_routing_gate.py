@@ -2,7 +2,12 @@
 # (MIT, see LICENSE-gggodlin-cc-harness).
 """模型路由閘門（PreToolUse: Agent / Workflow）：派 subagent 要明寫模型，不默默繼承主模型。
 
-- Agent：general-purpose（未給 subagent_type 也算）沒有 `model` → deny。任何 subagent_type
+- Agent：general-purpose（未給 subagent_type 也算）沒有 `model` → 在 Claude Code 下用 updatedInput
+  補 `model: sonnet` 並以 additionalContext 提醒判斷類工作明寫 opus（這裡若維持 deny，會蓋掉別支
+  hook 的改寫，所以由本 gate 自己補）；Codex／Grok Build／pi 讀不懂 updatedInput，維持 deny。
+  auto mode 也維持 deny：Claude Code 的文件說 classifier 沒審過的 Agent 改寫可能被拒，連同一則回應裡
+  其他呼叫一起。description 出現 `fable-ok` 或 `fork-ok` 字樣（寫法不拘）卻沒寫 model 時不補：
+  補成 sonnet 會悄悄換掉對方要的模型或上下文，deny 並要求寫出 model 或 subagent_type。任何 subagent_type
   （fork 除外）的 `model` 是 fable 時，description 要有 `<fable-ok: 理由>`。fork 一律跑主模型
   （model 參數會被忽略），description 要有 `<fork-ok: 理由>` 說明為什麼需要繼承上下文。
   其他 subagent_type 沒寫 model 時用自己定義檔的模型，放行（定義檔本身寫 fable 不檢查）。
@@ -28,7 +33,7 @@
 |---|---|
 | Locked | 本檔（kura plugin 安裝目錄） |
 | Editable | Agent 的 model／description、workflow 腳本 |
-| Append-only | ~/.local/state/agent-hooks/model-routing-gate.jsonl（每次 deny） |
+| Append-only | ~/.local/state/agent-hooks/model-routing-gate.jsonl（每次 deny 與補值，補值的 rule 是 missing-model-filled） |
 | Human-controlled | 使用者對 plugin 的安裝與啟用、~/.local/state/agent-hooks/model-routing-gate.disabled、env MODEL_ROUTING_GATE_DISABLE=1 |
 
 Locked 面三路徑：bootstrap＝使用者從 kura marketplace 安裝並啟用 plugin；update＝PR 提交到 kura 後由使用者更新 plugin；
@@ -41,6 +46,7 @@ recovery＝sentinel 或 env（agent-guard 對 sentinel 寫入會 ask），或停
 2. 改派 fork 繼承主模型 → 要 `<fork-ok: 理由>`，理由短於 8 字元仍擋。
 3. Workflow 用變數傳 opts → 不承諾（第 2 條）。
 4. 塞空洞的 `<fable-ok: xxxxxxxx>` → 不承諾語意；deny 訊息要求先問使用者。
+5. 漏寫 model 被補成 sonnet → 判斷類工作會悄悄降到 sonnet；只靠 additionalContext 提醒，不承諾。
 """
 
 from __future__ import annotations
@@ -56,6 +62,9 @@ from pathlib import Path
 AGENT_TOOLS = frozenset({"Agent", "Task"})
 MIN_REASON = 8
 _MARKER = r"<{name}:\s*([^>]*)>"
+# A marker in any spelling (`<fable-ok>`, a full-width colon, no brackets, `fable ok`): enough
+# to tell that the caller did not want a silent sonnet.
+_MARKER_MENTION = {"fable-ok": r"fable[\W_]*ok", "fork-ok": r"fork[\W_]*ok"}
 IDENT_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$")
 
 RULE = (
@@ -94,8 +103,29 @@ def deny(reason: str) -> dict:
     }
 
 
+def is_claude_code() -> bool:
+    """Same env rules as lib/run.py detect_agent: only Claude Code reads updatedInput from this core."""
+    named = os.environ.get("KURA_AGENT", "").strip().lower()
+    if named in {"claude", "codex", "grok", "pi"}:
+        return named == "claude"
+    return not (os.environ.get("GROK_PLUGIN_ROOT") or os.environ.get("PLUGIN_ROOT"))
+
+
+def fill_model(ti: dict) -> dict:
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "updatedInput": {**ti, "model": "sonnet"},
+            "additionalContext": (
+                "[model-routing-gate] 這次派工沒寫 model，已自動補成 sonnet。"
+                "判斷類工作（審查、驗證、綜合多方結果）請明寫 model: opus。"
+            ),
+        }
+    }
+
+
 def agent_decision(ti: dict) -> tuple[str, str] | None:
-    """(rule id, message) when the Agent call should be denied."""
+    """(rule id, message) when the call breaks a rule; decide() turns missing-model into a fill or a deny."""
     kind = ti.get("subagent_type") or "general-purpose"
     desc = ti.get("description") if isinstance(ti.get("description"), str) else ""
     model = ti.get("model") if isinstance(ti.get("model"), str) else ""
@@ -119,6 +149,16 @@ def agent_decision(ti: dict) -> tuple[str, str] | None:
     if kind != "general-purpose":
         return None
     if not model.strip():
+        if re.search(_MARKER_MENTION["fable-ok"], desc, re.IGNORECASE):
+            return "fable-marker-without-model", (
+                "[model-routing-gate] description 有 `<fable-ok>` 卻沒寫 model，不會自動補。"
+                "要用 fable 就在 Agent 呼叫加上 model: fable 再送；不用就拿掉 marker 並寫出 model。" + RULE
+            )
+        if re.search(_MARKER_MENTION["fork-ok"], desc, re.IGNORECASE):
+            return "fork-marker-without-type", (
+                "[model-routing-gate] description 有 `<fork-ok>` 卻不是 fork 派工，不會自動補 model。"
+                "要繼承對話上下文就加上 subagent_type: fork 再送；不用就拿掉 marker 並寫出 model。" + RULE
+            )
         return "missing-model", (
             "[model-routing-gate] general-purpose subagent 沒寫 model，會繼承主模型計價。"
             "在 Agent 呼叫加上 model 再送。" + RULE
@@ -431,6 +471,9 @@ def decide(payload: dict) -> dict | None:
     if verdict is None:
         return None
     rule, message = verdict
+    if rule == "missing-model" and is_claude_code() and payload.get("permission_mode") != "auto":
+        audit({"session": payload.get("session_id"), "tool": tool, "rule": "missing-model-filled"})
+        return fill_model(ti)
     audit({"session": payload.get("session_id"), "tool": tool, "rule": rule})
     return deny(message)
 
@@ -439,7 +482,10 @@ def main() -> int:
     if disabled():
         return 0
     try:
-        payload = json.load(sys.stdin)
+        # Bytes decoded here, not text: a filled call echoes the input, and before Python 3.15 a
+        # non-UTF-8 locale would decode stdin as that locale and hand back mojibake. A stray
+        # non-UTF-8 byte becomes a lone surrogate, so the rules still see the call.
+        payload = json.loads(sys.stdin.buffer.read().decode("utf-8", "surrogateescape"))
     except (ValueError, OSError):
         return 0
     try:
@@ -447,7 +493,9 @@ def main() -> int:
     except Exception:  # noqa: BLE001 - 提示型偏嚴：判不出來就放行
         return 0
     if out:
-        print(json.dumps(out, ensure_ascii=False))
+        # ASCII only: a filled call echoes the caller's prompt, which may hold a lone surrogate or
+        # text the locale's stdout encoding cannot carry.
+        print(json.dumps(out))
     return 0
 
 
