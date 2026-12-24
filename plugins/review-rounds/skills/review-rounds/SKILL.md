@@ -1,6 +1,6 @@
 ---
 name: review-rounds
-description: "Run independent review rounds on a diff before opening or merging a pull request: a fresh reviewer subagent each round, given the diff and context but not your conclusions; fix what it finds and repeat until a round finds nothing or five rounds are used. Use when the user asks for review rounds, a Fable review, 審查輪, 送審到全過, or when a standing rule requires review before a PR. Do not use for GitHub Copilot's review of a PR (copilot-tools:review-loop), a multi-seat review report (pr-review), or reviewing an imp Contract (contract-review)."
+description: "Run independent review rounds on a diff before opening or merging a pull request: a fresh reviewer subagent each round, given the diff and context but not your conclusions; fix what it finds and repeat until a round finds nothing or five rounds are used. Use when the user asks for review rounds, a Fable review, 審查輪, 送審到全過, or when a standing rule requires review rounds before a PR. Do not use for GitHub Copilot's review of a PR (copilot-tools:review-loop), a multi-seat review report (pr-review), or reviewing an imp Contract (contract-review)."
 argument-hint: "What to review, e.g. \"main..HEAD\" or \"PR 12\"; optionally the reviewer model"
 ---
 
@@ -40,15 +40,17 @@ argument-hint: "What to review, e.g. \"main..HEAD\" or \"PR 12\"; optionally the
 
 2. **讀報告，逐條查證。** 每條發現先自己重現，再決定：
    - 屬實 → 修。修 bug 時補一個沒修就會失敗的測試。
-   - 不屬實 → 記下你重現的指令與結果，當作駁回的證據。不因為審查者說了就改。
-   - 屬實但超出這次範圍 → 記到專案的 issue，並在最後回報。
-3. **重跑本地檢查，commit。** 一輪的修正一個 commit（或依邏輯拆開），不 amend 前面已審過的 commit。
+   - 不屬實 → 記下你重現的指令與結果，當作駁回的證據。不因為審查者說了就改。程式碼看起來像有問題其實沒有時，補一行說明原因的註解或一個測試，讓下一位審查者在 diff 裡看得到原因。
+   - 屬實但超出這次範圍 → 記到專案的 issue，並在最後回報。下一輪的 brief 在「What the change is」加一句範圍說明（`<X> is out of scope here, tracked in <issue>`）；這是範圍，不算把前一輪的發現交給審查者。
+3. **重跑本地檢查，commit。** 一輪的修正一個 commit（或依邏輯拆開），不 amend 前面已審過的 commit。這一輪沒有任何修改就不 commit。
 4. **判斷要不要再一輪。** 這一輪 `FINDING_COUNT=0` 才算過；有 NIT 也不算過。沒過就回到第 1 步，派新的審查者看更新後的範圍。
 
 ## 停止條件
 
 - 某一輪 `FINDING_COUNT=0` → 通過，接著做開 PR 或合併的步驟。
 - 用完五輪仍有發現 → 停下來回報，不自行再加輪數。
+- 同一條發現在兩輪都被提出、兩次都被你駁回 → 停下來，把發現與你的證據交給使用者裁決。
+- 這一輪的發現全部被駁回或延後，範圍內沒有任何修改 → 不再送同樣的內容，回報並交給使用者決定。
 - 審查模型的額度用完 → 問使用者要等額度還是換模型，不自行換。
 - 審查者沒有交報告就停了 → 讀它的輸出檔或 transcript 找結果；找不到才重派，並算同一輪。
 
