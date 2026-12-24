@@ -50,7 +50,10 @@ gh run list -R <owner/repo> -b <branch> -w <workflow> -L 5
 
 1. 這次失敗和程式碼的行為有關嗎？帳務、額度、外部服務中斷造成的紅燈標成完成並註明原因。
 2. 有關的話，看它是否已經修好：同一分支後來的 run 是綠的，或有合併的修正。修好了就標成完成。
-3. 分支最後一次 run 仍是紅的時，先查分支還在不在：`gh api repos/<owner/repo>/git/ref/heads/<branch>` 回 404 表示已刪，這個分支不會再有後來的 run。用 `gh api -X GET repos/<owner/repo>/pulls -f state=all -f head=<owner>:<branch> --jq '.[] | [.number, .state, .merged_at] | @tsv'` 找它的 PR。這個清單端點沒有 `merged` 欄位，`merged_at` 有值才是已合併：關閉沒合併（`merged_at` 是空的），或沒有 PR 的，標成完成並註明；已合併的，改看預設分支上同一個 workflow 的最新 run，綠的就標成完成。
+3. 分支最後一次 run 仍是紅的時，先查分支還在不在：`gh api repos/<owner/repo>/git/ref/heads/<branch>` 回 404 表示這個 repo 裡沒有這個分支，可能是已經刪掉，也可能是分支在 fork 裡。再用 `gh pr list -R <owner/repo> --head <branch> --state all --json number,state,isCrossRepository` 找它的 PR；`--head` 只比對分支名，fork 來的 PR 也找得到。依 `state` 處理：
+   - `OPEN`：PR 還開著，分支還會有新的 run。走第 4 步，不標成完成。
+   - `MERGED`：改看預設分支上同一個 workflow 的最新 run，綠的就標成完成。
+   - `CLOSED`，或找不到 PR：標成完成並註明。
 4. 還沒修好的，提出要怎麼修，等使用者決定；不自己動手改別的 repo。
 
 ## 4. Release 通知：一次一個 app

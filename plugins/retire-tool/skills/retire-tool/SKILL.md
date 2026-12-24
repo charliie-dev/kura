@@ -44,7 +44,7 @@ argument-hint: "The tool to retire, and what replaces it if anything"
 
 1. 停掉正在跑的程序與背景服務，並取消它的排程（雲端排程照第 2 節等使用者點頭）。
 2. 要靠工具本身才能做的登出或撤銷，先把指令交給使用者做完再往下：工具自己的 logout 指令，以及遠端 MCP server 的 `claude mcp logout <name>`。`claude mcp remove` 只刪本機存的 token，不會向授權伺服器撤銷；工具移除後它的 logout 指令也不在了。
-3. 註銷 MCP server、skill、plugin；拿掉 agent 設定裡提到它的規則。
+3. 註銷 MCP server、skill、plugin；拿掉 agent 設定裡提到它的規則。local 範圍的 MCP 註冊要在註冊它的那個專案目錄裡執行 `claude mcp remove <name> -s local`（`.claude.json` 的 `projects` 底下，key 就是那個目錄）；在別的目錄執行會回報找不到。那個目錄已經不存在時交給使用者決定，不直接改 `.claude.json`。
 4. 從宣告式設定移除（模組、套件、alias、環境變數），照該 repo 的 commit 流程提交，再套用設定（例如 `home-manager switch`）。由宣告式設定管理的東西只改來源，不手動刪產物；套用要由使用者執行時把指令交給使用者，等套用完再做後面的驗證。
 5. 移除不是由宣告式設定管理的套件與執行檔。
 6. 資料與狀態目錄移到垃圾桶，不用 `rm`；逐一寫出字面路徑。用系統的垃圾桶指令（macOS 是 `trash <路徑>`）；機器上沒有垃圾桶指令時，`mv` 到一個帶日期的暫存目錄並回報路徑。
