@@ -580,6 +580,7 @@ class Detection(unittest.TestCase):
         self.assertEqual(kinds("| 驗證狀態 | 卡點 |\n|---|---|\n| 測試還沒跑 | 無 |"), [("label", False)])
         self.assertEqual(kinds("| 未驗證：CI 還沒跑 | 無 |"), [("label", False)])
         self.assertEqual(kinds("| 沒跑測試 | 無 |"), [("label", False)])
+        self.assertEqual(kinds("| 未驗證 | | 無 |"), [("label", False)])
         self.assertEqual(kinds("| 還留著 feat/x 的分支 | 無 |"), [("leftover", False)])
         self.assertEqual(kinds("| 這是從設定推論的內容 | 無 |"), [("label", False)])
         for row in (

@@ -545,7 +545,10 @@ def _names_a_column(cell: str) -> bool:
 def classify(sent: str, first: bool) -> dict | None:
     """{"kind", "excused", "heading"} when the sentence is an unverified label or a leftover, else None."""
     plain, bare = masked(sent)
-    cells = [c.strip() for c in re.split(r"[|｜]", bare) if c.strip()]
+    cells = [c.strip() for c in re.split(r"[|｜]", bare)]
+    # 外側的直線前後是空字串；中間的空格是一欄，「| 未驗證 | | 無 |」是三欄
+    cells = cells[1:] if cells and not cells[0] else cells
+    cells = cells[:-1] if cells and not cells[-1] else cells
     # 「| 未驗證 | 無 |」答的是第一格；第一格是完整的說法時（| 測試還沒跑 | 無 |），「無」答的是另一欄
     if len(cells) == 2 and _NONE_CELL.fullmatch(cells[1]) and _names_a_column(cells[0]):
         return None
