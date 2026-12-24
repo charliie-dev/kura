@@ -379,9 +379,8 @@ _NONE_LINE = re.compile(
     r"^[\s>]*(?:(?:[-*+]|\d+[.)])\s+)?(?:[*|｜（(]\s*)*" + _NONE + _NONE_END, re.I
 )  # 開頭只能是引用、清單、表格、括號與粗體記號；相鄰的重複不會吃同一段空白
 _LETTERS = re.compile(r"[\W\d_]+")
-# 標題：命中的前後只有並列的標記詞，後面可以加「的」與一個泛稱
-_HEAD_LEAD = re.compile(r"(?:" + _LW + r"[" + _AND + r"]?)*")
-_HEAD_TAIL = re.compile(r"(?:[" + _AND + r"]?" + _LW + r")*的?(?:項目|事項|部分|地方|內容)?")
+# 標題：整句只有並列的標記詞，後面可以加「的」與一個泛稱
+_HEADING = re.compile(r"(?:[" + _AND + r"]?" + _LW + r")*的?(?:項目|事項|部分|地方|內容)?")
 _LIST_ITEM = re.compile(r"^\s*(?:>\s*)*(?:[-*+]|\d+[.)])\s+")
 _TABLE_ROW = re.compile(r"^\s*(?:>\s*)*\|")
 _RULE_CELL = re.compile(r":?-+:?")
@@ -537,7 +536,7 @@ _CELL_PHRASE = re.compile(
 def _names_a_column(cell: str) -> bool:
     """The cell names what the none answers: label words alone, as a heading, or a 的 noun phrase."""
     return bool(
-        _HEAD_TAIL.fullmatch(_LETTERS.sub("", cell.replace(MASK, "x")))
+        _HEADING.fullmatch(_LETTERS.sub("", cell.replace(MASK, "x")))
         or _CELL_PHRASE.fullmatch(re.sub(r"[\s*_`]+", "", cell))
     )
 
@@ -584,9 +583,8 @@ def classify(sent: str, first: bool) -> dict | None:
     for _, pattern, _ in LABELS + LEFTS:
         for m in itertools.islice(pattern.finditer(bare), MAX_MATCHES):
             rest[m.start() : m.end()] = " " * (m.end() - m.start())
-    lead = _LETTERS.sub("", bare[: hit.start()].replace(MASK, "x"))
-    tail = _LETTERS.sub("", bare[hit.end() :].replace(MASK, "x"))
-    heading = bool(_HEAD_LEAD.fullmatch(lead) and _HEAD_TAIL.fullmatch(tail))
+    # 「我沒有在本機實測」整句都被句型吃掉，前後沒有別的字，但它是說法，不是標題
+    heading = bool(_HEADING.fullmatch(_LETTERS.sub("", bare.replace(MASK, "x"))))
     return {"kind": kind, "excused": bool(EXCUSE.search("".join(rest))), "heading": heading, "at": hit.start()}
 
 

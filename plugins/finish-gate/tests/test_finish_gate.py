@@ -650,6 +650,7 @@ class Detection(unittest.TestCase):
         # prose after the heading is not its list, and a heading inside a longer line is no heading
         self.assertEqual(kinds("## 未驗證\n正式環境的行為，卡點：需要 VPN。"), [("label", False)])
         self.assertEqual(kinds("未驗證的有兩項，細節見下。\n" + blocker), [("label", False)])
+        self.assertEqual(kinds("我沒有在本機實測。\n- 無。"), [("label", False)])
         # headings made of several label words
         self.assertEqual(kinds("## 推論與未驗證\n" + blocker), [("label", True)])
         self.assertEqual(kinds("## 未驗證、推論的部分\n" + blocker), [("label", True)])
