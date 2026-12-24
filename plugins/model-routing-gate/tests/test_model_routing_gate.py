@@ -1,7 +1,8 @@
 """Fixtures for hooks/model_routing_gate.py, run by `mise run test`.
 
 Moved from charliie-dev/dot.nix tests/lib/model_routing_gate_test.py. Every case runs the gate through
-hooks/_kura_run.py as Claude Code, in advisory gate mode as plugin.toml registers it.
+hooks/_kura_run.py in advisory gate mode as plugin.toml registers it, as Claude Code unless the case
+sets another agent's env.
 """
 
 from __future__ import annotations
@@ -119,13 +120,146 @@ const p = `template ${'agent("x")'} text`
 
     # ---- known-bad -------------------------------------------------------------------------
 
-    def test_agent_without_model_is_denied_with_the_rule(self):
-        for ti in ({"subagent_type": "general-purpose"}, {}, {"model": "  "}):
+    def test_agent_without_model_is_denied_outside_claude_code(self):
+        for agent_env in ({"KURA_AGENT": "codex"}, {"KURA_AGENT": "grok"}, {"KURA_AGENT": "pi"},
+                          {"GROK_PLUGIN_ROOT": "/x"}, {"PLUGIN_ROOT": "/x"}):
+            for ti in ({"subagent_type": "general-purpose"}, {}, {"model": "  "}):
+                with self.subTest(env=agent_env, ti=ti):
+                    out = self.run_gate(
+                        {"session_id": "s", "tool_name": "Agent", "tool_input": ti},
+                        env=agent_env,
+                    )
+                    self.assertTrue(self.denied(out))
+                    self.assertNotIn("updatedInput", out)
+                    self.assertIn("沒寫 model", out["permissionDecisionReason"])
+                    self.assertIn("haiku", out["permissionDecisionReason"])
+        rows = (self.state / "model-routing-gate.jsonl").read_text().splitlines()
+        self.assertEqual({json.loads(x)["rule"] for x in rows}, {"missing-model"})
+
+    def test_agent_detection_follows_the_runner(self):
+        payload = {"tool_name": "Agent", "tool_input": {}}
+        for agent_env, filled in (
+            ({"KURA_AGENT": "claude", "PLUGIN_ROOT": "/x"}, True),
+            ({"KURA_AGENT": "unknown"}, True),
+            ({"KURA_AGENT": " Codex "}, False),
+            ({"KURA_AGENT": "unknown", "PLUGIN_ROOT": "/x"}, False),
+            ({"KURA_AGENT": "unknown", "GROK_PLUGIN_ROOT": "/x"}, False),
+        ):
+            with self.subTest(env=agent_env):
+                self.assertEqual("updatedInput" in self.run_gate(payload, env=agent_env), filled)
+
+    def test_missing_model_is_filled_with_sonnet_under_claude_code(self):
+        for ti in ({"subagent_type": "general-purpose"}, {}, {"model": "  "}, {"model": ""}):
             with self.subTest(ti=ti):
-                out = self.agent(**ti)
+                out = self.agent(prompt="p", description="d", run_in_background=True, **ti)
+                self.assertEqual(out["hookEventName"], "PreToolUse")
+                self.assertNotIn("permissionDecision", out)
+                self.assertEqual(
+                    out["updatedInput"],
+                    {**ti, "prompt": "p", "description": "d", "run_in_background": True,
+                     "model": "sonnet"},
+                )
+                self.assertIn("sonnet", out["additionalContext"])
+                self.assertIn("opus", out["additionalContext"])
+        # Claude Code always sends permission_mode; every mode but auto fills.
+        for mode in ("bypassPermissions", "default", "acceptEdits"):
+            with self.subTest(mode=mode):
+                out = self.run_gate(
+                    {"tool_name": "Agent", "permission_mode": mode, "tool_input": {"prompt": "p"}}
+                )
+                self.assertEqual(out["updatedInput"], {"prompt": "p", "model": "sonnet"})
+        # Task is the same tool under its old name; an explicit KURA_AGENT=claude is Claude Code too.
+        out = self.run_gate(
+            {"tool_name": "Task", "tool_input": {"prompt": "p"}}, env={"KURA_AGENT": "claude"}
+        )
+        self.assertEqual(out["updatedInput"], {"prompt": "p", "model": "sonnet"})
+
+    def test_auto_mode_keeps_the_deny(self):
+        out = self.run_gate(
+            {"tool_name": "Agent", "permission_mode": "auto", "tool_input": {"prompt": "p"}}
+        )
+        self.assertTrue(self.denied(out))
+        self.assertNotIn("updatedInput", out)
+        rows = (self.state / "model-routing-gate.jsonl").read_text().splitlines()
+        self.assertEqual([json.loads(x)["rule"] for x in rows], ["missing-model"])
+
+    def test_a_stray_non_utf8_byte_does_not_switch_the_gate_off(self):
+        r = subprocess.run(
+            [sys.executable, "-IS", str(RUNNER), "--gate", "advisory", GATE.name],
+            input=b'{"tool_name":"Agent","tool_input":{"model":"fable","prompt":"\xff"}}',
+            capture_output=True,
+            env=self.env,
+            timeout=20,
+            check=False,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_fill_is_logged_apart_from_denies_and_respects_the_switches(self):
+        self.agent()
+        self.agent(subagent_type="fork")
+        rows = [
+            json.loads(x)
+            for x in (self.state / "model-routing-gate.jsonl").read_text().splitlines()
+        ]
+        self.assertEqual([r["rule"] for r in rows], ["missing-model-filled", "fork"])
+        self.assertIsNone(
+            self.run_gate({"tool_name": "Agent", "tool_input": {}},
+                          env={"MODEL_ROUTING_GATE_DISABLE": "1"})
+        )
+
+    def test_fill_keeps_text_the_stdout_encoding_cannot_carry(self):
+        out = self.run_gate('{"tool_name":"Agent","tool_input":{"prompt":"cut \\ud83d 檢查"}}')
+        self.assertEqual(out["updatedInput"], {"prompt": "cut \ud83d 檢查", "model": "sonnet"})
+
+    def test_fill_keeps_non_ascii_text_when_stdio_is_not_utf8(self):
+        ti = {"prompt": "請檢查 café"}
+        r = subprocess.run(
+            [sys.executable, "-IS", "-X", "utf8=0", str(RUNNER), "--gate", "advisory", GATE.name],
+            input=json.dumps({"tool_name": "Agent", "tool_input": ti}, ensure_ascii=False).encode(),
+            capture_output=True,
+            # LC_ALL, not LANG: Python turns a C locale from LANG alone into UTF-8.
+            env={**self.env, "LC_ALL": "C"},
+            timeout=20,
+            check=False,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(
+            json.loads(r.stdout)["hookSpecificOutput"]["updatedInput"], {**ti, "model": "sonnet"}
+        )
+
+    def test_a_marker_without_its_model_or_type_is_denied_not_filled(self):
+        for description, needle in (
+            ("<fable-ok: CLAUDE.md asks for a Fable review>", "model: fable"),
+            ("<fable-ok: x>", "model: fable"),
+            ("<Fable-OK：全形冒號>", "model: fable"),
+            ("<fable-ok>", "model: fable"),
+            ("<fork-ok: needs the whole thread>", "subagent_type: fork"),
+            ("< fork-ok no bracket", "subagent_type: fork"),
+            ("fable-ok: no brackets at all", "model: fable"),
+            ("[fable ok] 全形＜fable-ok：理由＞", "model: fable"),
+            ("fork_ok: needs the thread", "subagent_type: fork"),
+            ("<FORK-OK: needs the thread>", "subagent_type: fork"),
+            ("fork ok, needs the thread", "subagent_type: fork"),
+            ("fable_ok user asked", "model: fable"),
+        ):
+            with self.subTest(description=description):
+                out = self.agent(description=description)
                 self.assertTrue(self.denied(out))
-                self.assertIn("沒寫 model", out["permissionDecisionReason"])
-                self.assertIn("haiku", out["permissionDecisionReason"])
+                self.assertNotIn("updatedInput", out)
+                self.assertIn(needle, out["permissionDecisionReason"])
+
+    def test_fable_deny_names_the_standing_allowance(self):
+        workflow = self.workflow("await agent('a', { model: 'fable' })\n")
+        for reason in (self.agent(model="fable")["permissionDecisionReason"],
+                       workflow["permissionDecisionReason"]):
+            with self.subTest(reason=reason[:40]):
+                self.assertIn("CLAUDE.md 有規則要求時才允許", reason)
+                self.assertIn("<fable-ok: 理由>", reason)
+                self.assertIn("opus 或 sonnet", reason)
+                self.assertIn("只在使用者要求或 CLAUDE.md 規則要求時用", reason)
+                self.assertNotIn("先問使用者", reason)
+                self.assertNotIn("使用者同意", reason)
 
     def test_fork_and_fable_need_a_reason(self):
         self.assertIn(
@@ -147,6 +281,14 @@ const p = `template ${'agent("x")'} text`
                         description="<fable-ok: opus missed it twice>",
                     )
                 )
+
+    def test_a_fable_dispatch_still_needs_the_strict_marker(self):
+        # The loose spellings only stop a fill; they never let a fable dispatch through.
+        for description in ("fable-ok: user asked for it", "[fable ok] user asked", "<fable-ok: x>",
+                            "<Fable-OK：使用者要求用 fable>"):
+            with self.subTest(description=description):
+                self.assertTrue(self.denied(self.agent(model="fable", description=description)))
+        self.assertIsNone(self.agent(model="fable", description="<fable-ok: user asked for it>"))
 
     def test_workflow_fable_literal_needs_a_reason(self):
         bad = (
@@ -224,7 +366,7 @@ const p = `template ${'agent("x")'} text`
         self.assertIsNone(self.workflow(name="unknown"))
 
     def test_sentinel_and_env_disable(self):
-        self.assertTrue(self.denied(self.agent()))
+        self.assertTrue(self.denied(self.agent(subagent_type="fork")))
         self.assertIsNone(
             self.run_gate(
                 {"tool_name": "Agent", "tool_input": {}},
@@ -233,20 +375,20 @@ const p = `template ${'agent("x")'} text`
         )
         self.state.mkdir(parents=True, exist_ok=True)
         (self.state / "model-routing-gate.disabled").write_text("")
-        self.assertIsNone(self.agent())
+        self.assertIsNone(self.agent(subagent_type="fork"))
 
     def test_denies_are_audited_and_a_linked_log_is_refused(self):
-        self.agent()
+        self.agent(subagent_type="fork")
         rows = [
             json.loads(x)
             for x in (self.state / "model-routing-gate.jsonl").read_text().splitlines()
         ]
-        self.assertEqual(rows[-1]["rule"], "missing-model")
+        self.assertEqual(rows[-1]["rule"], "fork")
         victim = self.tmp / "victim"
         victim.write_text("keep")
         (self.state / "model-routing-gate.jsonl").unlink()
         (self.state / "model-routing-gate.jsonl").symlink_to(victim)
-        self.assertTrue(self.denied(self.agent()))
+        self.assertTrue(self.denied(self.agent(subagent_type="fork")))
         self.assertEqual(victim.read_text(), "keep")
 
 

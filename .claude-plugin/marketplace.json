@@ -315,8 +315,8 @@
     {
       "name": "model-routing-gate",
       "source": "./plugins/model-routing-gate",
-      "version": "0.1.0",
-      "description": "Advisory gate: subagent and Workflow agent() calls must name a model; fable and fork need an explicit reason marker in the description",
+      "version": "0.1.1",
+      "description": "Advisory gate: subagent and Workflow agent() calls must name a model, and under Claude Code a general-purpose Agent call without one is rewritten to sonnet; fable and fork need an explicit reason marker in the description",
       "author": {
         "name": "charliie-dev"
       },
