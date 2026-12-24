@@ -138,8 +138,8 @@ agent 接著二選一：用現有工具與授權當場查證或收尾，或在�
    涵蓋 agent-guard 的 mask_secrets：網址裡的帳密、Bearer／Basic／Digest 與 Authorization 後面
    的值、名稱含 token、password、secret、api_key、cookie 等字的 key=value 或 key: value（名稱
    可加粗或加引號）、--password x、["--token", "x"]、-u user:pass，以及 ghp_、github_pat_、
-   sk-、xoxb-、AKIA 這類前綴的金鑰。沒加引號的值只認 ASCII 字串；別的寫法照原文寫入。列回給
-   agent 的句子不遮，那是它剛寫在回覆裡的字。
+   sk-、xoxb-、AKIA 這類前綴的金鑰。值只認 ASCII，加了引號可含空白，但引號要在 200 字內
+   收尾；別的寫法照原文寫入。列回給 agent 的句子不遮，那是它剛寫在回覆裡的字。
    沒有 log 的情況：sentinel 停用、非 Stop 事件、內部錯誤、<state>/finish-gate 不是可用的目錄、
    log.jsonl 不是自己的一般檔、log 滿了而 log.jsonl.1 是目錄（無法改名）或鎖等不到。skip-* 不掃
    回覆，所以那幾行沒有句子。
@@ -640,9 +640,14 @@ _SECRET_KEY = (
     r"|credential|authorization|auth(?!or)|cookie|session[_-]?id)"
 )
 _NOT_ASCII = r"\x00-\x20\x7f-\U0010ffff"  # 放進 [^…]：空白、控制字元與非 ASCII 字元
+_NOT_TEXT = r"\x00-\x1f\x7f-\U0010ffff"  # 同上但留下空白：引號裡的值可含空白
 _ASCII_RUN = r"[^" + _NOT_ASCII + r"'\"`,;&|)}]+"
-# 引號沒收尾就遮到句末：每個命中都吃到下一個引號為止，不會回頭重掃
-_VALUE = r"(?:\"(?:\\.|[^\"\\])*\"?|'(?:\\.|[^'\\])*'?|`[^`]*`?|" + _ASCII_RUN + ")"
+# 引號裡的值要在 200 字內收尾而且只有 ASCII；沒收尾的引號只遮後面那串 ASCII。所以寫成行內程式碼
+# 的 `password:` 之後，收尾的反引號不會被當成值的開頭，把句子遮到句末。
+_VALUE = (
+    r"(?:\"(?:\\.|[^\"\\" + _NOT_TEXT + r"]){0,200}\"|'(?:\\.|[^'\\" + _NOT_TEXT + r"]){0,200}'"
+    r"|`[^`" + _NOT_TEXT + r"]{0,200}`|[\"'`]?" + _ASCII_RUN + ")"
+)
 # 名稱與等號、冒號之間可有粗體、行內程式碼或引號的標記（**password**: x、"token": x）
 _KEY_END = r"[*_`'\"]{0,3}\s*[=:：]\s*[*_]{0,3}\s*"
 _SECRETS = (
