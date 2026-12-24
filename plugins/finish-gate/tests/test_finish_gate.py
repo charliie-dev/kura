@@ -1124,12 +1124,10 @@ class Blocks(Base):
         flags = "用 `mysql --password hunter2 -u bob:pw9` 連線，**api_key**: abc123，我還沒驗證。"
         # a key and its separator inside inline code: the closing backtick does not start a value
         field = "密碼放在 `password:` 欄位，我還沒驗證。"
-        # the URL after the header is not hidden as a second value of the key
-        cookie = '用 `curl -H "Cookie: PREF=f1=5&tz=(8); sid=SESSION_VALUE" https://x` 測過，我還沒驗證。'
         # a *** written in the reply is bold, not a hidden value: the value after it is hidden
         literal = "secret: *** omega9，我還沒驗證。"
         excused = f"用 https://bot:{secret}@github.com 推送這點還沒驗證，等你確認。"
-        out = self.stop(bad + flags + field + cookie + literal + excused)
+        out = self.stop(bad + flags + field + literal + excused)
         self.assertIn(f"- {bad}\n", out["reason"])
         self.assertEqual(
             self.last()["items"],
@@ -1137,14 +1135,30 @@ class Blocks(Base):
                 "新的 token=*** 我還沒驗證。",
                 "用 `mysql --password *** -u bob:***` 連線，**api_key**: ***，我還沒驗證。",
                 field,
-                '用 `curl -H "Cookie: *** https://x` 測過，我還沒驗證。',
                 "secret: *** ***，我還沒驗證。",
             ],
         )
         self.assertEqual(self.last()["excused"], ["用 https://***@github.com 推送這點還沒驗證，等你確認。"])
         log = self.log.read_text(encoding="utf-8")
-        for value in ("a1B2", "hunter2", "pw9", "abc123", "SESSION_VALUE", "omega9"):
+        for value in ("a1B2", "hunter2", "pw9", "abc123", "omega9"):
             self.assertNotIn(value, log)
+
+    def test_log_hides_a_header_value_up_to_the_next_non_ascii_character(self):
+        quoted = 'authorization="alpha beta gamma"，甲案我還沒驗證。'
+        digest = 'Authorization: Digest username="alice", nonce="demo", response="0011aabb"，乙案我還沒驗證。'
+        spaced = "Cookie: theme=light ; sid=SESSION_VALUE，丙案我還沒驗證。"
+        # the words after a header in the same run of ASCII characters are hidden with it
+        curl = '用 `curl -H "Cookie: PREF=f1=5&tz=(8); sid=OTHER_VALUE" https://x` 測過，我還沒驗證。'
+        self.assertIsNone(self.stop(quoted + digest + spaced + curl, env={"FINISH_GATE_MODE": "log"}))
+        self.assertEqual(
+            self.last()["items"],
+            [
+                "authorization=***，甲案我還沒驗證。",
+                "Authorization: ***，乙案我還沒驗證。",
+                "Cookie: ***，丙案我還沒驗證。",
+                '用 `curl -H "Cookie: *** 測過，我還沒驗證。',
+            ],
+        )
 
     def test_log_hides_a_credential_that_the_split_or_the_cut_divides(self):
         secret = "ghp_" + "a1B2" * 9

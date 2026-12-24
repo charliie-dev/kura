@@ -137,11 +137,13 @@ agent 接著二選一：用現有工具與授權當場查證或收尾，或在�
    符號在比對與記錄之前就去掉，所以不會進到列回給 agent 的句子與 log。
    寫進 log 的句子先遮掉認得出的憑證。遮罩對原文的整行做，在斷句與截成 240 字之前，所以一個
    值被斷句或截斷切開時，log 不會留下其中一段（那一句只剩 ***，前面的名稱在另一句）。認得的寫法
-   涵蓋 agent-guard 的 mask_secrets：網址裡的帳密、Bearer／Basic／Digest 與 Authorization 後面
-   的值、名稱含 token、password、secret、api_key、cookie 等字的 key=value 或 key: value（名稱
-   可加粗或加引號）、--password x、["--token", "x"]、-u user:pass，以及 ghp_、github_pat_、
-   sk-、xoxb-、AKIA 這類前綴的金鑰。值只認 ASCII，加了引號可含空白，但引號要在 200 字內
-   收尾；別的寫法照原文寫入。列回給 agent 的句子不遮，那是它剛寫在回覆裡的字。
+   涵蓋 agent-guard 的 mask_secrets：網址裡的帳密、Bearer／Basic／Digest 後面的值、名稱含
+   token、password、secret、api_key 等字的 key=value 或 key: value（名稱可加粗或加引號）、
+   --password x、["--token", "x"]、-u user:pass，以及 ghp_、github_pat_、sk-、xoxb-、AKIA
+   這類前綴的金鑰。值只認 ASCII，加了引號可含空白，但引號要在 200 字內收尾。Authorization 與
+   Cookie（含 Set-Cookie）這類標頭的值不解析格式，從分隔符號遮到下一個非 ASCII 字元或行尾，同
+   一段裡標頭後面的英文（例如 curl 指令的網址）也一起遮掉。別的寫法照原文寫入。列回給 agent
+   的句子不遮，那是它剛寫在回覆裡的字。
    沒有 log 的情況：sentinel 停用、非 Stop 事件、內部錯誤、<state>/finish-gate 不是可用的目錄、
    log.jsonl 不是自己的一般檔、log 滿了而 log.jsonl.1 是目錄（無法改名）或鎖等不到。skip-* 不掃
    回覆，所以那幾行沒有句子。
@@ -666,22 +668,21 @@ _VALUE = (
 # 的標記組至少要有一個記號：兩段可空的空白緊鄰時，一長串空白會讓比對回溯成平方時間。
 _KEY_END = r"[*_`'\"]{0,3}\s*[=:：]\s*(?:[*_]{1,3}\s*)?"
 # 遮掉的字元先各換成一個它，寫 log 時才把連續的一段換成 ***。它不是 ASCII，所以後面的規則不會把
-# 前一條遮過的值當成值或粗體記號再遮一次：Authorization: abc 不會變成 *****，Cookie 後面的網址
-# 也不會被遮。一個字元換一個，遮完的行和原來一樣長，句子的位置照舊。
+# 前一條遮過的值當成值或粗體記號再遮一次（token: abc 不會變成 *****）。一個字元換一個，遮完的行
+# 和原來一樣長，句子的位置照舊。
 _HIDDEN = "\ue000"
 _HIDDEN_RUN = re.compile(_HIDDEN + "+")
 # 每條規則的第 1 組是留下的開頭（名稱與分隔符號），其餘比對到的字都遮掉
 _SECRETS = (
     re.compile(r"\b(\w+://)[^" + _NOT_ASCII + r"/:@'\"]+(?::[^" + _NOT_ASCII + r"/@'\"]*)?(?=@)", re.ASCII),
-    re.compile(r"\b((?:Bearer|Basic|Digest)\s+)[\w.~+/-]+=*", re.ASCII),
-    # Authorization: <scheme> <credential>；scheme 由下一條遮
-    re.compile(r"(authorization" + _KEY_END + r"['\"]?(?:[A-Za-z][\w.-]*\s+)?)" + _ASCII_RUN, re.ASCII | re.I),
-    # Cookie: a=1; b=2、Set-Cookie: sid=x; Path=/：分號隔開的每一組都遮，下一條只會遮到第一個分號。
-    # RFC 6265 的值可含 & ( ) | 與引號，所以每一組取到空白或分號為止，結尾的引號也一起遮掉。
+    # 標頭（Authorization、Cookie、Set-Cookie）的值不解析格式：Digest 的參數、多組 cookie 與加了引號的值
+    # 都有空白、逗號、分號或引號。從分隔符號遮到下一個非 ASCII 字元或行尾前最後一個看得見的字，同一段裡
+    # 標頭後面的字（例如 curl 的網址）也一起遮掉。
     re.compile(
-        r"(cookie[\w-]{0,40}" + _KEY_END + r")[^" + _NOT_ASCII + r";]+(?:;\s*[^" + _NOT_ASCII + r";]+)*",
+        r"((?:authorization|cookie)[\w-]{0,40}[*_`'\"]{0,3}\s*[=:：][\t ]*)[\x21-\x7e](?:[\t\x20-\x7e]*[\x21-\x7e])?",
         re.ASCII | re.I,
     ),
+    re.compile(r"\b((?:Bearer|Basic|Digest)\s+)[\w.~+/-]+=*", re.ASCII),
     re.compile(r"(" + _SECRET_KEY + r"[\w-]{0,40}" + _KEY_END + ")" + _VALUE, re.ASCII | re.I),
     # --password x
     re.compile(r"((?<![\w-])--[\w-]{0,40}?" + _SECRET_KEY + r"[\w-]{0,40}\s+)(?!-)" + _VALUE, re.ASCII | re.I),
