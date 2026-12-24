@@ -1,0 +1,296 @@
+"""Cases the gate used to ask about although nothing risky was in them (README rows git hooks,
+installers and package runners, imp-permit), each beside the neighbouring form that still asks.
+Everything is synthetic: neutral module names, scratch settings files under the fixture root.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from agent_guard_fixture import GIT, Fixture, setUpModule, tearDownModule  # noqa: E402,F401
+
+PASS, ASK = None, "ask"
+# The permit name is spelled in two halves: this file is read by tools that match the whole word.
+PERMIT = "imp" + "-permit"
+SHA = "0123456789abcdef0123456789abcdef01234567"
+
+
+class GitHooks(Fixture):
+    def setUp(self):
+        super().setUp()
+        # checkout and switch are judged by the snapshot rule outside a work tree.
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        subprocess.run([GIT, "init", "-q", str(self.repo)], check=True, capture_output=True)
+
+    def check(self, cases):
+        for command, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(self.decision(command, cwd=self.repo), expected)
+
+    def test_reading_git_config_passes(self):
+        self.check(
+            [
+                ("git config core.hooksPath", PASS),
+                ("git config --get core.hooksPath", PASS),
+                ("git config --global core.hooksPath", PASS),
+                ("git config --local --show-origin core.hooksPath", PASS),
+                ("git config -l", PASS),
+                ("git config --list", PASS),
+                ("git config --get-regexp '^hook[.]'", PASS),
+                ("git config get core.hooksPath", PASS),
+                ("git config list", PASS),
+            ]
+        )
+
+    def test_writing_git_config_asks(self):
+        self.check(
+            [
+                ("git config core.hooksPath /tmp/hooks", ASK),
+                ("git config --global core.hooksPath /tmp/hooks", ASK),
+                ("git config --unset core.hooksPath", ASK),
+                ("git config --unset-all core.hooksPath", ASK),
+                ("git config --add core.hooksPath /tmp/hooks", ASK),
+                ("git config --replace-all hook.x.command y", ASK),
+                ("git config set core.hooksPath /tmp/hooks", ASK),
+                ("git config unset core.hooksPath", ASK),
+                ("git config -e core.hooksPath", ASK),
+                # A value-taking option shifts the operands: not a plain lookup.
+                ("git config --file cfg core.hooksPath", ASK),
+                ("git config --type=path core.hooksPath", ASK),
+            ]
+        )
+
+    def test_quiet_hooks_path_passes_on_subcommands_without_commit_or_push_hooks(self):
+        quiet = "git -c core.hooksPath=/dev/null"
+        self.check(
+            [
+                (f"{quiet} worktree add --detach /tmp/wt main", PASS),
+                (f"{quiet} switch --detach main", PASS),
+                (f"{quiet} checkout main", PASS),
+                (f"{quiet} clone https://example.com/o/r.git /tmp/r", PASS),
+                (f"{quiet} status", PASS),
+                (f"{quiet} log --oneline -3", PASS),
+                (f"{quiet} show HEAD", PASS),
+                (f"{quiet} diff HEAD~1", PASS),
+                (f"{quiet} rev-parse HEAD", PASS),
+                (f"{quiet} ls-files", PASS),
+                (f"git -C /tmp/wt {quiet.removeprefix('git ')} status", PASS),
+            ]
+        )
+
+    def test_hooks_path_on_other_subcommands_keeps_asking(self):
+        quiet = "git -c core.hooksPath=/dev/null"
+        self.check(
+            [
+                (f"{quiet} commit -m x", ASK),
+                (f"{quiet} push origin main", ASK),
+                (f"{quiet} merge topic", ASK),
+                (f"{quiet} rebase main", ASK),
+                (f"{quiet} am p.patch", ASK),
+                (f"{quiet} cherry-pick abc123", ASK),
+                (f"{quiet} pull", ASK),
+                (f"{quiet} worktree remove /tmp/wt", ASK),
+                ("git -c core.hooksPath=/tmp/h $SUB", ASK),
+                (f"{quiet} -c hook.x.command=y $SUB", ASK),
+            ]
+        )
+
+    def test_subcommand_known_only_at_run_time_passes_with_the_quiet_path_only(self):
+        quiet = "git -c core.hooksPath=/dev/null"
+        self.check(
+            [
+                (f"{quiet} $SUB", PASS),
+                (f'run() {{ {quiet} "$@"; }}; run status', PASS),
+                (f"{quiet}", PASS),
+            ]
+        )
+
+    def test_other_hooks_settings_keep_asking(self):
+        self.check(
+            [
+                # A real hooks directory would run its post-checkout.
+                ("git -c core.hooksPath=/tmp/evil checkout main", ASK),
+                ("git -c core.hooksPath=.githooks status", ASK),
+                ("git -c hook.post-checkout.command=x checkout main", ASK),
+                ("git -c core.hooksPath=/dev/null -c hook.x.command=y status", ASK),
+                ('git -c "$CFG" status', ASK),
+                ("git --config-env=core.hooksPath=VAR status", ASK),
+                ("git -c core.hooksPath=/dev/null commit --no-verify -m x", ASK),
+            ]
+        )
+
+
+class VersionAndHelp(Fixture):
+    def test_version_and_help_only_pass(self):
+        self.check(
+            [
+                ("uvx --version", PASS),
+                ("npx --help", PASS),
+                ("uv --version", PASS),
+                ("npx -h", PASS),
+                ("bunx -V", PASS),
+            ]
+        )
+
+    def test_version_flag_does_not_cover_a_launched_command(self):
+        self.check(
+            [
+                ('uvx "$TOOL" --version', ASK),
+                ("pnpm add left-pad", ASK),
+                ("npm install -g left-pad", ASK),
+                ("brew install jq", ASK),
+                ("uv pip install requests", ASK),
+            ]
+        )
+
+    def test_version_passes_even_without_the_claude_sandbox(self):
+        self.assertEqual(self.decision("uvx --version", extra_env={"KURA_AGENT": "pi"}), PASS)
+
+
+class GoRunPinned(Fixture):
+    def test_exact_version_passes(self):
+        self.check(
+            [
+                ("go run example.com/o/tool/cmd/tool@v2.30.0 -terse ./...", PASS),
+                (f"go run example.com/o/tool/cmd/tool@{SHA} ./...", PASS),
+                ("go run example.com/o/tool/cmd/tool@v2.30.0-rc.1 ./...", PASS),
+                ("go run -tags integration example.com/o/tool/v2@v2.30.0 ./...", PASS),
+            ]
+        )
+
+    def test_moving_or_missing_version_asks(self):
+        self.check(
+            [
+                ("go run example.com/o/tool/cmd/tool@latest ./...", ASK),
+                ("go run example.com/o/tool/cmd/tool@main ./...", ASK),
+                ("go run example.com/o/tool/cmd/tool@v2 ./...", ASK),
+                ("go run example.com/o/tool/cmd/tool@v2.30 ./...", ASK),
+                ("go run example.com/o/tool/cmd/tool@0123abc ./...", ASK),
+                ("go run example.com/o/tool/cmd/tool@ ./...", ASK),
+                ("go run -exec ./wrap example.com/o/tool/cmd/tool@v2.30.0", ASK),
+                ("go run ./cmd/tool example.com/o/other@v1.0.0", ASK),
+                ("go install example.com/o/tool/cmd/tool@v2.30.0", ASK),
+            ]
+        )
+
+    def test_pinned_go_run_keeps_the_runner_conditions(self):
+        command = "go run example.com/o/tool/cmd/tool@v2.30.0 ./..."
+        self.assertEqual(self.decision(command, extra_env={"KURA_AGENT": "pi"}), ASK)
+        payload = {
+            "tool_name": "Bash",
+            "cwd": str(self.root),
+            "tool_input": {"command": command, "dangerouslyDisableSandbox": True},
+        }
+        self.assertEqual(self.decision(None, payload=payload), ASK)
+
+    def test_what_a_pinned_module_launches_is_checked(self):
+        self.assertEqual(self.decision("go run example.com/o/sudo@v1.0.0 id"), ASK)
+        self.assertEqual(self.decision("go run example.com/o/terraform@v1.5.7 apply -auto-approve"), ASK)
+
+
+class SandboxSwitchedOff(Fixture):
+    COMMAND = "npx -y left-pad"
+
+    def settings(self, content):
+        folder = self.root / "claude-config"
+        folder.mkdir(exist_ok=True)
+        (folder / "settings.json").write_text(content)
+        return {"CLAUDE_CONFIG_DIR": str(folder)}
+
+    def flagged(self, extra_env=None, flag=True):
+        payload = {
+            "tool_name": "Bash",
+            "cwd": str(self.root),
+            "tool_input": {"command": self.COMMAND, "dangerouslyDisableSandbox": flag},
+        }
+        return self.decision(None, payload=payload, extra_env=extra_env)
+
+    def test_flag_is_ignored_when_the_sandbox_is_off(self):
+        for content in ('{"sandbox": {"enabled": false}}', '{"sandbox": {}}', "{}", '{"sandbox": "on"}'):
+            with self.subTest(content=content):
+                self.assertEqual(self.flagged(self.settings(content)), PASS)
+
+    def test_flag_counts_when_the_sandbox_is_on_or_unknown(self):
+        self.assertEqual(self.flagged(self.settings('{"sandbox": {"enabled": true}}')), ASK)
+        self.assertEqual(self.flagged(self.settings("{not json")), ASK)
+        self.assertEqual(self.flagged(self.settings("[]")), ASK)
+        self.assertEqual(self.flagged({"CLAUDE_CONFIG_DIR": str(self.root / "missing")}), ASK)
+        # No CLAUDE_CONFIG_DIR and no ~/.claude/settings.json under the scratch HOME.
+        self.assertEqual(self.flagged(), ASK)
+
+    def test_home_settings_file_is_the_fallback(self):
+        (self.home / ".claude").mkdir()
+        (self.home / ".claude" / "settings.json").write_text('{"sandbox": {"enabled": false}}')
+        self.assertEqual(self.flagged(), PASS)
+
+    def test_off_sandbox_does_not_lift_other_conditions(self):
+        env = {**self.settings('{"sandbox": {"enabled": false}}'), "KURA_AGENT": "pi"}
+        self.assertEqual(self.flagged(env), ASK)
+        for command in ("pnpm add left-pad", "brew install jq", 'npx -c "$X"', "npx -y left-pad"):
+            payload = {
+                "tool_name": "Bash",
+                "cwd": str(self.root),
+                "tool_input": {"command": command, "dangerouslyDisableSandbox": True},
+            }
+            expected = PASS if command == "npx -y left-pad" else ASK
+            with self.subTest(command=command):
+                self.assertEqual(self.decision(None, payload=payload, extra_env=self.settings("{}")), expected)
+
+    def test_unflagged_call_is_unchanged(self):
+        self.assertEqual(self.decision(self.COMMAND), PASS)
+
+
+class PermitNameWithCommand(Fixture):
+    def test_command_read_tool_counts_as_that_tool(self):
+        self.check(
+            [
+                (f"command grep -r {PERMIT} docs/", PASS),
+                (f"command rg -n {PERMIT} .", PASS),
+                (f"command cat ~/.local/state/agent-hooks/{PERMIT}s/k.json", PASS),
+                (f"command ls {PERMIT}*", PASS),
+                (f"command -v {PERMIT}", PASS),
+                (f"command -V {PERMIT}", PASS),
+                (f"command -pv {PERMIT}", PASS),
+            ]
+        )
+
+    def test_command_elsewhere_does_not_taint_a_read(self):
+        self.check(
+            [
+                (f"command grep -r todo docs/; ls {PERMIT}*", PASS),
+                (f"command -v rg; rg -n {PERMIT} .", PASS),
+                (f"command grep -r {PERMIT} . | command head -n 3", PASS),
+                (f"set -o pipefail; command grep -rn {PERMIT} . | head -n 5", PASS),
+            ]
+        )
+
+    def test_everything_else_keeps_asking(self):
+        self.check(
+            [
+                (f"command python3 {PERMIT}", ASK),
+                (f"command cp {PERMIT} /tmp/x", ASK),
+                (f"command -p grep {PERMIT} .", ASK),
+                (f"command eval 'x'; ls {PERMIT}*", ASK),
+                (f"command exec ls {PERMIT}*", ASK),
+                (f"command source {PERMIT}", ASK),
+                (f"command grep -r x . ; python3 {PERMIT}", ASK),
+                (f"command grep -r {PERMIT} . > copy.txt", ASK),
+                (f"command grep -r {PERMIT} . | python3 -", ASK),
+                (f"command -v {PERMIT} > copy.txt", ASK),
+                (f"command find . -name x -exec python3 {PERMIT} ;", ASK),
+                (f"PATH=. command grep -r {PERMIT} .", ASK),
+                (f"grep() {{ python3 \"$@\"; }}; command grep -r {PERMIT} .", ASK),
+                (f"command ./grep {PERMIT}", ASK),
+                (f"{PERMIT} --issue", ASK),
+                (f"python3 {PERMIT}.py", ASK),
+            ]
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

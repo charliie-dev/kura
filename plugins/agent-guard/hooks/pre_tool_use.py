@@ -67,8 +67,9 @@ position. A permit holds no secret (its file name hashes session, repo and targe
 reading one or the imp_permit.py source grants nothing; issuing or writing one does. The
 name or glob passes only as an argument of a read or list tool
 (READ_TOOLS: ls, tree, stat, file, du, wc, cat, head, tail, grep/egrep/fgrep, rg, fd,
-find) named bare (not `./cat`, not behind an assignment or wrapper such as `PATH=. cat`
-or `env … cat`), that uses no run-a-program option (find -exec/-ok, fd -x/-X, rg
+find) named bare or as `command <tool>` (not `./cat`, not behind an assignment or wrapper
+such as `PATH=. cat` or `env … cat`; `command -v|-V NAME` is a lookup whose names are
+read-only too), that uses no run-a-program option (find -exec/-ok, fd -x/-X, rg
 --pre), sits in no $(…) or <(…) and holds none in that argument (`ls $(imp-p????t …)`
 runs it), writes to no file but /dev/null, duplicates onto no fd but 1 and 2, and pipes
 only into READ_TOOLS or text filters (sort without -o, uniq with at most one operand,
@@ -87,7 +88,8 @@ runs set or shopt beyond a safe form (set -e/-u/-x/-v/-C clusters and -o errexit
 pipefail, xtrace, verbose, noclobber; shopt -s/-u nullglob, failglob, globstar, dotglob,
 nocaseglob, extglob; set -k and history expansion are not), runs a builtin
 that rebinds or runs code that may (exec, alias, unalias, hash, enable, builtin, export,
-declare, typeset, local, readonly, unset, eval, trap, source, ., command, zsh noglob) or a
+declare, typeset, local, readonly, unset, eval, trap, source, ., command followed by
+anything but a READ_TOOLS name or -v/-V, zsh noglob) or a
 command named at run time, uses an assigning expansion (`${f:=x}`, `${a[0]:=x}`) or `$_`
 in any form (`${_}`, `${_%.py}`), or holds a backslash-newline inside a word (tree-sitter
 splits the word there; one at the end of a line is fine). `set -euo pipefail` and plain
@@ -384,6 +386,58 @@ GIT_CONFIG_ENV = (
     "GIT_CONFIG_PARAMETERS",
 )
 HOOKED = {"push", "commit", "merge", "rebase", "am"}
+# Subcommands that run no commit-side or push-side hook (worktree add is checked apart).
+HOOK_FREE = {
+    "switch",
+    "checkout",
+    "clone",
+    "status",
+    "log",
+    "show",
+    "diff",
+    "rev-parse",
+    "ls-files",
+}
+# git config: flags and first operands that only print settings, or that write them, and
+# the flags that leave `git config KEY` a plain lookup.
+GIT_CONFIG_READS = {
+    "get",
+    "get-all",
+    "get-regexp",
+    "list",
+    "--get",
+    "--get-all",
+    "--get-regexp",
+    "--list",
+    "-l",
+}
+GIT_CONFIG_WRITES = {
+    "set",
+    "unset",
+    "edit",
+    "rename-section",
+    "remove-section",
+    "--add",
+    "--replace-all",
+    "--unset",
+    "--unset-all",
+    "--edit",
+    "-e",
+    "--rename-section",
+    "--remove-section",
+}
+GIT_CONFIG_PLAIN_FLAGS = {
+    "--global",
+    "--local",
+    "--system",
+    "--worktree",
+    "--show-origin",
+    "--show-scope",
+    "-z",
+    "--null",
+    "--includes",
+    "--no-includes",
+}
 # Name tokens that mark an MCP tool as changing state even after a read verb
 # (find_and_replace, getOrCreateUser).
 MCP_WRITE_TOKENS = {
@@ -1431,7 +1485,9 @@ class Shell:
         has no read-only positions at all: a function definition (`cat() { python3 "$@";
         }`), any variable assignment (`PATH=.`, `export PATH=…`, `| PATH=. sort`), a
         builtin that rebinds names or output (exec, alias, hash, enable, …), an
-        assigning expansion (`${f:=x}`) or `$_`."""
+        assigning expansion (`${f:=x}`) or `$_`. `command <read tool> …` and `command
+        -v|-V NAME` rebind nothing (the builtin skips functions and aliases); any other
+        `command`, bare `command` included, does."""
         spans = set()
         if self.rebinds(root, data):
             return spans
@@ -1492,7 +1548,10 @@ class Shell:
                 # `exec > f` redirects everything after it.
                 name = node.child_by_field_name("name")
                 word = self.literal(name, data) if name is not None else None
-                if word is None or posixpath.basename(word) in REBINDING_BUILTINS:
+                if word is None or (
+                    posixpath.basename(word) in REBINDING_BUILTINS
+                    and not self.command_reads(node, data)
+                ):
                     return True
                 if word in {"set", "shopt"}:
                     _, args, _, _ = self.command_parts(node, data)
@@ -1543,15 +1602,42 @@ class Shell:
         name, args = unwrap(words)
         if name is None:
             return None, [], [], inner
+        if words[0] == "command" and len(words) - len(args) == 2 and name in READ_TOOLS:
+            # `command grep -r x`: the builtin skips functions and aliases, so it runs
+            # the tool itself, as the bare word would.
+            return name, args, nodes[2:], inner
         if "/" in name or len(words) - len(args) > 1:
             # `./cat` or `/tmp/x/ls` may be a script the agent wrote, and a wrapper such
             # as `env PATH=. cat` may pick one: no base, so no tool set matches it.
             return None, args, nodes[len(words) - len(args) :], inner
         return posixpath.basename(name), args, nodes[len(words) - len(args) :], inner
 
+    def command_reads(self, node, data):
+        """Whether a `command` word only looks a name up (`command -v NAME`) or runs a
+        READ_TOOLS tool directly (`command grep …`): the cases that rebind nothing.
+        Returns the words after `command`'s own, or None."""
+        words, nodes = [], []
+        for index, child in enumerate(node.children):
+            if node.field_name_for_child(index) in {"name", "argument"}:
+                words.append(self.literal(child, data))
+                nodes.append(child)
+        if len(words) < 2 or words[0] != "command" or words[1] is None:
+            return None
+        if words[1] in READ_TOOLS:
+            return nodes[2:]
+        if SHORT_LOOKUP.fullmatch(words[1]):
+            return nodes[2:]
+        return None
+
     def readonly_command(self, node, data):
         """The argument nodes of a READ_TOOLS command that runs nothing, else []."""
         base, args, nodes, inner = self.command_parts(node, data)
+        lookup = self.command_reads(node, data)
+        if base is None and lookup is not None and not self.keeps_output(inner, data):
+            # `command -v NAME` looks the names up and runs nothing.
+            if not any(c.type == "variable_assignment" for c in node.children):
+                return [n for n in lookup if not has_substitution(n)]
+            return []
         if base not in READ_TOOLS or self.keeps_output(inner, data):
             return []
         if any(c.type == "variable_assignment" for c in node.children):
@@ -1933,6 +2019,9 @@ class Shell:
     def git(self, args, elsewhere=False, replaced=False):
         repo, sub, rest = git_parts(args, self.cwd)
         if sub is None:
+            # A subcommand that cannot be told may be one that runs the hooks; only
+            # core.hooksPath=/dev/null passes then, as it did before the hook check.
+            self.git_hooks(args, None, [], set())
             return
         if elsewhere:
             repo = None
@@ -1974,26 +2063,45 @@ class Shell:
         if sub == "commit" and any(short_cluster(a, "n") for a in rest):
             self.decisions.ask("git commit -n skips the git hooks")
             return
-        options = []
+        options, from_env = [], set()
         for index, value in enumerate(args):
             if value == sub:
                 break
             if value == "-c" and index + 1 < len(args):
                 options.append(args[index + 1])
             elif value is not None and value.startswith("--config-env="):
+                from_env.add(len(options))
                 options.append(value.removeprefix("--config-env="))
             elif value == "--config-env" and index + 1 < len(args):
+                from_env.add(len(options))
                 options.append(args[index + 1])
         keys = [o.split("=", 1)[0].lower() for o in options if o is not None]
         if any(o is None for o in options) or any(
             k.startswith(HOOK_KEYS) for k in keys
         ):
-            self.decisions.ask("git -c changes which git hooks run")
-            return
+            # core.hooksPath=/dev/null on a subcommand that runs no commit-side or
+            # push-side hook only keeps the owner's hooks from firing a second time on
+            # a scratch checkout. Any other value may point at hooks of its own (the
+            # post-checkout of switch/checkout/clone/worktree add would run them).
+            quiet = (
+                sub is None or sub in HOOK_FREE or (sub == "worktree" and rest[:1] == ["add"])
+            ) and all(
+                o is not None and i not in from_env and o.lower() == "core.hookspath=/dev/null"
+                for i, o in enumerate(options)
+                if o is None or o.split("=", 1)[0].lower().startswith(HOOK_KEYS)
+            )
+            if not quiet:
+                self.decisions.ask("git -c changes which git hooks run")
+                return
         if sub == "config":
             operands = [a for a in rest if a is not None and not a.startswith("-")]
-            reads = {"get", "get-all", "list", "--get", "--get-all", "--list", "-l"}
-            if not (reads & flags or reads & set(operands[:1])) and any(
+            writes = GIT_CONFIG_WRITES & (flags | set(operands[:1]))
+            reads = GIT_CONFIG_READS & (flags | set(operands[:1]))
+            # `git config core.hooksPath` (one key, no value, no value-taking option)
+            # prints the setting; with a value it sets it.
+            dashed = {a for a in flags if a.startswith("-")}
+            lookup = len(operands) == 1 and not (dashed - GIT_CONFIG_PLAIN_FLAGS)
+            if (writes or not (reads or lookup)) and any(
                 o.lower().startswith(HOOK_KEYS) for o in operands
             ):
                 self.decisions.ask("git config changes which git hooks run")
@@ -2239,6 +2347,10 @@ class Shell:
     def installers(self, base, args, words_seen, redirects=(), data=b""):
         # The subcommand after global options and their values (`pnpm --filter web add
         # x`, `npm --prefix web install x`, `uv --directory svc add x`).
+        if args and all(a in INFO_FLAGS for a in args):
+            # `uvx --version`, `npx --help`: the tool prints its version or usage and
+            # exits; no package is fetched and nothing is launched.
+            return
         start = subcommand_index(base, args)
         operands = [a for a in args[start:] if a is None or not a.startswith("-")]
         sub = operands[0] if operands else None
@@ -2356,6 +2468,9 @@ class Shell:
             or (sub == "run" and any(a and "@" in a for a in operands[1:]))
         ):
             reason = f"go {sub} downloads and builds a module"
+            if sub == "run":
+                # An exact version builds the same code every time: a one-shot runner.
+                launched = go_run_launch(args_after(args, "run"))
         elif base == "gem" and sub == "install":
             reason = "gem install installs a gem"
         elif base == "nix" and sub in {"shell", "run"}:
@@ -3096,6 +3211,7 @@ def has_substitution(node):
 
 # Builtins that rebind a command name, a variable or the shell's own output, or run code
 # that may (eval 'cat() …', trap '…' DEBUG, source a file, command exec, zsh noglob exec).
+# `command <read tool>` and `command -v|-V` are exempt (see Shell.command_reads).
 # set and shopt stay out: `set -euo pipefail` rebinds nothing.
 REBINDING_BUILTINS = {
     "exec",
@@ -3268,6 +3384,58 @@ def static_tail(text):
 
 
 NOT_EPHEMERAL = object()
+# Arguments that make an installer or runner print its version or usage and exit.
+INFO_FLAGS = {"--version", "-V", "--help", "-h"}
+# go run flags that take a value, so the word after them is not the package.
+GO_VALUE_FLAGS = {
+    "-C",
+    "-tags",
+    "-ldflags",
+    "-gcflags",
+    "-asmflags",
+    "-gccgoflags",
+    "-p",
+    "-mod",
+    "-modfile",
+    "-overlay",
+    "-pkgdir",
+    "-installsuffix",
+    "-compiler",
+}
+# go run flags that hand the built binary to another program.
+GO_EXEC_FLAGS = {"-exec", "-toolexec"}
+EXACT_VERSION = re.compile(
+    r"v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?|[0-9a-f]{40}"
+)
+
+
+def go_run_launch(args):
+    """What `go run PKG@VERSION args` launches, like runner_launch: [binary, *args] when
+    PKG carries an exact version (a semver tag or a full 40-hex commit), NOT_EPHEMERAL for
+    @latest, a branch, no version or a package that is not the first operand, None when
+    -exec/-toolexec hands the binary to another program or the package is a run-time
+    word."""
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg is None:
+            return None
+        if arg.split("=", 1)[0] in GO_EXEC_FLAGS:
+            return None
+        if arg.startswith("-"):
+            index += 2 if arg in GO_VALUE_FLAGS else 1
+            continue
+        package, _, version = arg.partition("@")
+        if not EXACT_VERSION.fullmatch(version) or not package:
+            return NOT_EPHEMERAL
+        parts = [p for p in package.split("/") if p]
+        # example.com/x/tool/v2 builds tool: a trailing major-version element is no name.
+        if len(parts) > 1 and re.fullmatch(r"v\d+", parts[-1]):
+            parts.pop()
+        return [parts[-1], *args[index + 1 :]]
+    return NOT_EPHEMERAL
+
+
 # Runner options that take a value, so the word after them is not the package.
 RUNNER_VALUE_OPTIONS = {
     "-p",
@@ -3418,9 +3586,11 @@ def sandboxed_claude(tool_input):
     """True when Claude Code runs this Bash call inside its own sandbox: the hook runs
     under Claude Code (runner rule: KURA_AGENT, else no GROK_PLUGIN_ROOT/PLUGIN_ROOT) and
     the call leaves dangerouslyDisableSandbox unset or false. Codex, Grok Build and pi
-    payloads carry no such flag, so their calls count as unsandboxed. Assumes the
-    sandbox is enabled in settings (the deployed setup); with it switched off the flag
-    is absent and this still says True."""
+    payloads carry no such flag, so their calls count as unsandboxed. The flag only
+    matters while the sandbox is on: when the user settings file says sandbox.enabled is
+    not true the flag changes nothing and is ignored (the call counts as sandboxed, as
+    it always did without the flag); when the file cannot be read or parsed, or says
+    true, the flag counts."""
     named = os.environ.get("KURA_AGENT", "").strip().lower()
     if named:
         claude = named == "claude"
@@ -3433,7 +3603,26 @@ def sandboxed_claude(tool_input):
     # Identity, not equality: 0 == False, but `"dangerouslyDisableSandbox": 0` is not the
     # boolean Claude Code sends, so it counts as unsandboxed.
     flag = tool_input.get("dangerouslyDisableSandbox")
-    return flag is None or flag is False
+    return flag is None or flag is False or sandbox_switched_off()
+
+
+def sandbox_switched_off():
+    """True only when the user settings file ($CLAUDE_CONFIG_DIR/settings.json, else
+    ~/.claude/settings.json) parses and sandbox.enabled is not true. Anything unreadable
+    leaves the sandbox assumed on."""
+    folder = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(
+        os.path.expanduser("~"), ".claude"
+    )
+    try:
+        with open(os.path.join(folder, "settings.json"), encoding="utf-8") as handle:
+            settings = json.load(handle)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(settings, dict):
+        return False
+    sandbox = settings.get("sandbox")
+    enabled = sandbox.get("enabled") if isinstance(sandbox, dict) else None
+    return enabled is not True
 
 
 def args_after(args, word):
