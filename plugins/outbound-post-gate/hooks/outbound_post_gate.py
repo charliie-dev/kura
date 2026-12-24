@@ -11,22 +11,27 @@ gist、`gh api` 寫入），而那段文字含使用者設定檔列出的私有�
   字樣命中時 ask，由使用者決定；讀不到內文時 deny，由 agent 改寫重送。
 - 用 tree-sitter-bash 解析指令（與 bashka、agent-guard 同一份 pydeps），讀出每個 `gh` 指令的引數、
   引號種類、heredoc 內文、同一個指令裡的 `cd` 與字面變數指派。仍只認常見入口，不承諾完整的 shell
-  語意：別名、函式呼叫、`eval`、`bash -c '…'`、`xargs gh`、script 檔裡的 `gh` 都看不到；迴圈只照
-  原始碼順序看一遍。
+  語意：使用者自訂的別名、函式呼叫、`eval`、`bash -c '…'`、`xargs gh`、script 檔裡的 `gh` 都看
+  不到；合併寫的短旗標（`-ab`、`-df`）不拆開看；迴圈只照原始碼順序看一遍。if／case／迴圈的本體
+  與 `||` 右側可能沒執行，裡面指派的變數、寫入的檔案與 `cd`，離開後一律當成不知道；`a && b`
+  當成依序執行。
 - 只比對貼文自己的文字（gh 的引數、餵給它的 heredoc 或 here-string、它指到的檔案）；同一個指令其他
-  子句出現字樣不算。解析失敗時退回整段指令比對，這時文件或測試資料裡一行長得像 gh 貼文的文字也會被
+  子句出現字樣不算，body 檔的路徑也不算（gist 的檔名會公開，照樣比對）。解析失敗時退回整段指令比對，這時文件或測試資料裡一行長得像 gh 貼文的文字也會被
   當成指令；遇到這種情況，內容改走 Write／Edit 落檔。
 - 明文不承諾：
   1. 不看 `gh` 以外的出口：`git push` 的 commit message、`curl` 打 GitHub API、GitHub MCP 工具。
      `gh release` 上傳的 asset 檔案也不讀。
-  2. 只用本機資訊判斷目標：指令裡的 GitHub URL、`-R/--repo`、`GH_REPO`（同一個指令裡的前置指派或
+  2. 只用本機資訊判斷目標：當引數給的 issue／PR URL、`-R/--repo`、`GH_REPO`（同一個指令裡的前置指派或
      `export`，或 hook 自己的環境變數）、`gh api` 的路徑、執行時工作目錄（payload 的 cwd 加上指令裡
      的字面 `cd`）的 git remote。先前的 Bash 呼叫 export 的 `GH_REPO` 看不到。fork 的 clone 若沒有
      設 upstream remote，`gh pr create` 會經網路解析到上游，本 hook 會當成自己的 repo 放行。
   3. `gh api graphql` 不看：mutation 的目標是 node id，從指令判不出 owner。
   4. 同一個指令裡寫出的檔案只追蹤重導向（`>`、`>>`）與 `tee`；`cp`、`mv`、`sed -i` 或其他程式寫的
      檔案不追蹤，比對到的是磁碟上執行前的內容。
-  5. 不防主動規避：把字樣拆開、編碼、改寫設定檔或建立停用 sentinel 都擋不住（sentinel 路徑由
+  5. `$HOME`、`$TMPDIR`、`$PWD` 以 hook 自己的環境與工作目錄代入。指令若在 `$TMPDIR` 不同的
+     sandbox 裡執行，`"$TMPDIR/…"` 的檔案會讀不到，或讀到另一個目錄的同名檔；路徑寫絕對路徑就沒有
+     這個問題。
+  6. 不防主動規避：把字樣拆開、編碼、改寫設定檔或建立停用 sentinel 都擋不住（sentinel 路徑由
      agent-guard 對寫入 ask；設定檔不在它的保護範圍）。
 - 判不出來時的方向（提示型偏嚴）：
   - payload 壞掉、不是 Bash、沒有 `gh`、內部例外 → 放行。
@@ -38,6 +43,8 @@ gist、`gh api` 寫入），而那段文字含使用者設定檔列出的私有�
     → deny，訊息要 agent 改成讀得到的寫法重送；不問使用者。回放 2026-11-24 起一個月的真實 gh 指令
     時，這一格若用 ask 會問 59 次而字樣命中 0 次，所以改成由 agent 自己重寫。
   - 目標判不出來（變數、判不出的工作目錄）：有字樣 → ask；讀不到或沒有字樣 → 放行。
+  - 一個指令有多則貼文時整體判決：任何一則是外部且讀不到 → deny（先改成讀得到，字樣之後才問）；
+    否則把每一則命中的目標與字樣列在同一個 ask。
 - Codex 沒有 ask：runner 在提示型 gate 下會讓 ask 通過，所以字樣命中在 Codex 不會攔；deny 照常生效。
 
 1. Surface 四分表：
@@ -59,7 +66,7 @@ Locked 面三路徑：bootstrap＝使用者從 kura marketplace 安裝並啟用�
 1. 內文改走 `--body-file`、heredoc、here-string 或 `-F body=@file` → 檔案內容與 heredoc 內文一併
    比對；`"$(cat <<'EOF' … EOF)"`、`"$(cat file)"`、`cat file | gh … -F -` 讀它的 heredoc 或檔案；
    路徑或內文用同一個指令先前以字面值指派的變數時先代入再讀。
-2. 內文用查不出值的 `$VAR`、`$(…)`、反引號、pipe 的 stdin 或 `--fill` 帶入 → 目標確定不是自己的
+2. 內文用查不出值的 `$VAR`、`$(…)`、反引號、`"$@"` 或陣列、pipe 的 stdin 或 `--fill` 帶入 → 目標確定不是自己的
    owner 時視為讀不到，deny。同一個指令先寫入再貼出的檔案，除非內容是由 heredoc 或讀得到的檔案經
    `cat`／`tee` 寫入，也算讀不到，不拿磁碟上的舊內容代替。
 3. 不寫 `-R`，靠工作目錄決定目標，或先 `cd` 到別的 repository → 追蹤字面 `cd`，讀那個目錄的 git
@@ -92,6 +99,11 @@ GIT_SECONDS = 2.0
 UNKNOWN = "\x00\x01"
 UNKNOWN_PIECE = re.compile("\x00[^\x01]*\x01")
 CHANGING_VARIABLES = frozenset({"RANDOM", "SRANDOM", "SECONDS", "EPOCHSECONDS", "EPOCHREALTIME", "LINENO", "BASHPID"})
+# "$@", "$*", "${args[@]}": any number of words, flags among them.
+SPLAT = "\x00@\x01"
+SPLAT_EXPANSION = re.compile(r"\$\{(?:[A-Za-z_][A-Za-z0-9_]*\[[@*]\]|[@*])\}\Z")
+# Kept out of messages and the audit log: a target or file name is text the command supplies.
+CONTROL_BIDI = re.compile("[\x00-\x1f\x7f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 WRAPPERS = frozenset({"command", "builtin", "exec", "time", "nohup"})
 ENV_VALUE_FLAGS = frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"})
 TIMEOUT_VALUE_FLAGS = frozenset({"-k", "--kill-after", "-s", "--signal"})
@@ -105,6 +117,7 @@ POSTS = {
     "release": frozenset({"create", "edit"}),
     "gist": frozenset({"create", "edit"}),
 }
+TITLE = frozenset({"-t", "--title"})
 TITLE_BODY = frozenset({"-t", "--title", "-b", "--body"})
 BODY = frozenset({"-b", "--body"})
 COMMENT = frozenset({"-c", "--comment"})
@@ -146,6 +159,21 @@ FILE_FLAGS = {
 }
 # The post is written in the browser, so the command itself publishes nothing.
 WEB_ONLY = frozenset({("issue", "create"), ("issue", "comment"), ("pr", "create"), ("pr", "comment")})
+# Flags whose value may be an issue URL that is not where the post goes.
+LINK_FLAGS = frozenset(
+    {
+        "--parent",
+        "--duplicate-of",
+        "--blocked-by",
+        "--blocking",
+        "--add-blocked-by",
+        "--add-blocking",
+        "--add-sub-issue",
+        "--remove-blocked-by",
+        "--remove-blocking",
+        "--remove-sub-issue",
+    }
+)
 # Flags that take the text from local git history, which this hook does not read.
 LOCAL_TEXT_FLAGS = {
     ("pr", "create"): frozenset({"-f", "--fill", "--fill-first", "--fill-verbose"}),
@@ -160,8 +188,8 @@ API_VALUE_FLAGS = (
     | frozenset({"-X", "--method", "-H", "--header", "--input", "-q", "--jq", "-t", "--template", "--hostname", "--cache", "-p", "--preview"})
 )
 WRITE_METHODS = frozenset({"POST", "PATCH", "PUT"})
-GITHUB_REPO = re.compile(r"github\.com[:/]+([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9._-]+)", re.I)
-THREAD_URL = re.compile(r"https?://(?:www\.)?github\.com/([A-Za-z0-9][A-Za-z0-9-]*)/[A-Za-z0-9._-]+/(?:issues|pull|discussions|releases)\b", re.I)
+GITHUB_REPO = re.compile(r"github\.com(?::\d+)?[:/]+([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9._-]+)", re.I)
+THREAD_URL = re.compile(r"https?://[^/\s]+/([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9._-]+)/(?:issues|pull)/\d+", re.I)
 FALLBACK_GH = re.compile(r"(?:^|[\s;&|(])gh\s+(issue|pr|release|gist|api)\b")
 FALLBACK_REPO = re.compile(r"(?:\s-R|\s--repo)[\s=]+(?:[A-Za-z0-9.-]+/)?([A-Za-z0-9][A-Za-z0-9-]*)/[A-Za-z0-9._-]+(?=\s|$)")
 PLACEHOLDER = re.compile(r"^[{:]")
@@ -170,6 +198,8 @@ SUBSTITUTIONS = frozenset({"command_substitution", "process_substitution"})
 EXPANSIONS = SUBSTITUTIONS | frozenset({"simple_expansion", "expansion", "arithmetic_expansion"})
 OUTPUT_OPERATORS = frozenset({">", ">>", ">|", "&>", "&>>", ">&"})
 SETS_VARIABLES = frozenset({"read", "mapfile", "readarray", "getopts"})
+# Constructs whose body may run or not, so what it assigns or writes is uncertain afterwards.
+MAY_NOT_RUN = frozenset({"if_statement", "case_statement", "while_statement", "for_statement", "c_style_for_statement"})
 
 
 def state_dir() -> Path:
@@ -195,7 +225,7 @@ def load_config():
             data = tomllib.load(handle)
     except FileNotFoundError:
         return None
-    except (OSError, tomllib.TOMLDecodeError):
+    except (OSError, ValueError):  # ValueError: not TOML, or not UTF-8
         return "invalid"
     # A misspelt or misplaced key would otherwise read as "no terms" and switch the gate off quietly.
     if set(data) != CONFIG_KEYS:
@@ -239,7 +269,8 @@ def known(word: str) -> bool:
 
 
 def shown(word: str) -> str:
-    return UNKNOWN_PIECE.sub("$…", word)
+    """A word of the command as a message may print it."""
+    return CONTROL_BIDI.sub("", UNKNOWN_PIECE.sub("$…", word))
 
 
 def readable(text: str) -> str:
@@ -247,13 +278,23 @@ def readable(text: str) -> str:
     return UNKNOWN_PIECE.sub(" ", text)
 
 
-def flag_values(args: list[str], names: frozenset[str]) -> list[str]:
-    """Values of the named flags, written as `--flag value`, `--flag=value` or `-Xvalue`."""
-    values = []
+def flag_values(args: list[str], names: frozenset[str], value_flags: frozenset[str] = frozenset()) -> list[str]:
+    """Values of the named flags, written as `--flag value`, `--flag=value` or `-Xvalue`.
+
+    The word after one of value_flags is that flag's value and is not read as a flag itself.
+    """
+    values, skip = [], False
     for i, word in enumerate(args):
+        if skip:
+            skip = False
+            continue
         if word in names:
             if i + 1 < len(args):
                 values.append(args[i + 1])
+            skip = True
+            continue
+        if word in value_flags:
+            skip = True
             continue
         for name in names:
             if name.startswith("--") and word.startswith(name + "="):
@@ -263,14 +304,20 @@ def flag_values(args: list[str], names: frozenset[str]) -> list[str]:
     return values
 
 
-def without_flags(args: list[str], names: frozenset[str]) -> list[str]:
+def without_flags(args: list[str], names: frozenset[str], value_flags: frozenset[str] = frozenset()) -> list[str]:
     """The words left once the named flags and their values are taken out."""
-    out, skip = [], False
+    out, skip, keep = [], False, False
     for word in args:
         if skip:
             skip = False
+        elif keep:
+            keep = False
+            out.append(word)
         elif word in names:
             skip = True
+        elif word in value_flags:
+            keep = True
+            out.append(word)
         elif not any(
             word.startswith(name + "=") if name.startswith("--") else word.startswith(name) and not word.startswith("--")
             for name in names
@@ -289,6 +336,18 @@ def positionals(args: list[str], value_flags: frozenset[str] = frozenset()) -> l
             skip = True
         elif word == "-" or not word.startswith("-"):
             out.append(word)
+    return out
+
+
+def without_paths(words: list[str], paths: set[str]) -> list[str]:
+    """The words with these file paths cut out: the path of a body file is not posted."""
+    out = []
+    for word in words:
+        for path in paths:
+            if path and word.endswith(path) and (len(word) == len(path) or word[-len(path) - 1] in "=@"):
+                word = word[: len(word) - len(path)]
+                break
+        out.append(word)
     return out
 
 
@@ -363,13 +422,11 @@ class Scan:
         self.opaque[name] = f"\x00{name}#{self.serial}\x01"
 
     def heredoc(self, redirect) -> str:
-        """Text of a heredoc; with an unquoted delimiter its expansions are filled in or unknown."""
-        start = next((c for c in redirect.children if c.type == "heredoc_start"), None)
+        """Text of a heredoc. The grammar marks expansions only under an unquoted delimiter; each
+        is filled in or left unknown."""
         body = next((c for c in redirect.children if c.type == "heredoc_body"), None)
         if body is None:
             return ""
-        if start is not None and any(quote in self.raw(start) for quote in "'\"\\"):
-            return self.raw(body)
         out, at = [], body.start_byte
         for sub in self.top(body, EXPANSIONS):
             out += [self.between(at, sub.start_byte), self.value(sub)]
@@ -390,9 +447,13 @@ class Scan:
         if kind == "string_content":
             return re.sub(r'\\([$`"\\\n])', lambda m: "" if m.group(1) == "\n" else m.group(1), self.raw(node))
         if kind == "simple_expansion":
+            if self.raw(node) in ("$@", "$*"):
+                return SPLAT
             name = next((c for c in node.children if c.type == "variable_name"), None)
             return self.variable(self.raw(name)) if name is not None else UNKNOWN
         if kind == "expansion":
+            if SPLAT_EXPANSION.match(self.raw(node)):
+                return SPLAT
             parts = [c for c in node.children if c.type not in ("${", "}")]
             if len(parts) == 1 and parts[0].type == "variable_name":
                 return self.variable(self.raw(parts[0]))
@@ -449,6 +510,21 @@ class Scan:
             out = self.walk(part)
         self.cwd, self.assigned, self.opaque, self.exported = saved
         return out if len(parts) == 1 else UNKNOWN
+
+    def snapshot(self) -> tuple:
+        return self.cwd, dict(self.assigned), dict(self.opaque), dict(self.written)
+
+    def settle(self, before: tuple) -> None:
+        """After something that may not have run: whatever it changed is no longer known."""
+        cwd, assigned, opaque, written = before
+        for name in set(assigned) | set(self.assigned) | set(opaque) | set(self.opaque):
+            if assigned.get(name) != self.assigned.get(name) or opaque.get(name) != self.opaque.get(name):
+                self.forget(name)
+        for key in set(written) | set(self.written):
+            if written.get(key) != self.written.get(key):
+                self.written[key] = UNKNOWN
+        if self.cwd != cwd:
+            self.cwd = None
 
     def assign(self, node, export: bool = False) -> None:
         name = node.child_by_field_name("name")
@@ -519,9 +595,16 @@ class Scan:
             # list, if/for/while bodies, compound statements, program: a heredoc that follows such
             # a group feeds its last statement.
             children = [c for c in node.named_children if c.type != "comment"]
+            # `a || b` runs b only when a fails; `a && b` is read as the sequence it is meant to be.
+            alternative = kind == "list" and any(c.type == "||" for c in node.children)
+            before = self.snapshot() if kind in MAY_NOT_RUN else None
             for i, child in enumerate(children):
                 last = i == len(children) - 1
+                if alternative and last:
+                    before = self.snapshot()
                 self.walk(child, stdin if last else None, extra if last else ())
+            if before is not None:
+                self.settle(before)
         return UNKNOWN
 
     def redirected(self, node, stdin: str | None, extra: tuple[str, ...]) -> str:
@@ -642,11 +725,8 @@ class Scan:
                 if word.isidentifier():
                     self.forget(word)
         elif program == "cat":
-            names = args or ["-"]
-            if any(name.startswith("-") and name != "-" for name in names):
-                return UNKNOWN
             parts = []
-            for name in names:
+            for name in args or ["-"]:  # a flag is read as a file that is not there
                 content = stdin if name == "-" else self.file_text(name)[0]
                 parts.append(UNKNOWN if content is None else content)
             return "".join(parts)
@@ -682,28 +762,44 @@ class Scan:
     def gh(self, words: list[str], prefix: dict[str, str], stdin: str | None) -> Post | None:
         if "--help" in words or "-h" in words:
             return None
-        repos = flag_values(words, REPO_FLAGS)
-        args = without_flags(words, REPO_FLAGS)
-        plain = positionals(args)
+        # The group and the subcommand come first, with at most -R in front of or between them.
+        plain = positionals(without_flags(words, REPO_FLAGS))
         if not plain or (plain[0] != "api" and plain[0] not in POSTS):
             return None
-        group = plain[0]
-        args = args[args.index(group) + 1 :]
+        group, sub = plain[0], ""
+        at = words.index(group)
+        if group != "api":
+            sub = plain[1] if len(plain) > 1 else ""
+            if sub not in words[at + 1 :]:
+                return None
+            at = words.index(sub, at + 1)
+            sub = "create" if sub == "new" else sub  # gh's built-in alias
+            if sub not in POSTS[group]:
+                return None
+        key = (group, sub)
         post = Post(group)
+        text_flags, file_flags = TEXT_FLAGS.get(key, frozenset()), FILE_FLAGS.get(key, frozenset())
+        # The word after any of these is a value, whatever it looks like.
+        value_flags = REPO_FLAGS | text_flags | file_flags | LINK_FLAGS
+        value_flags |= API_VALUE_FLAGS if group == "api" else GIST_VALUE_FLAGS if group == "gist" else frozenset()
+        repos = flag_values(words[:at], REPO_FLAGS) + flag_values(words[at + 1 :], REPO_FLAGS, value_flags)
+        args = without_flags(words[at + 1 :], REPO_FLAGS, value_flags)
         texts: list[str] = []
         files: list[str] = []
+        published: list[str] = []  # files whose names are posted with them
         settled = False  # the command itself says where the post goes
 
         if group == "api":
-            typed = flag_values(args, API_TYPED_FLAGS)
-            raws = flag_values(args, API_RAW_FLAGS)
-            inputs = flag_values(args, frozenset({"--input"}))
-            methods = flag_values(args, frozenset({"-X", "--method"}))
+            typed = flag_values(args, API_TYPED_FLAGS, value_flags)
+            raws = flag_values(args, API_RAW_FLAGS, value_flags)
+            inputs = flag_values(args, frozenset({"--input"}), value_flags)
+            methods = flag_values(args, frozenset({"-X", "--method"}), value_flags)
             method = (methods[-1] if methods else ("POST" if typed or raws or inputs else "GET")).upper()
-            endpoint = (positionals(args, API_VALUE_FLAGS) or [""])[0]
-            if endpoint.rstrip("/").endswith("graphql") or method not in WRITE_METHODS:
+            endpoint = (positionals(args, value_flags) or [""])[0]
+            route = endpoint.split("github.com/", 1)[-1].strip("/")
+            if route == "graphql" or method not in WRITE_METHODS:
                 return None
-            parts = endpoint.split("github.com/", 1)[-1].lstrip("/").split("/")
+            parts = route.split("/")
             if parts[0] == "gists":
                 post.gist, post.where, settled = True, "gist", True
             elif parts[0] in ("repos", "orgs") and len(parts) > 1 and not PLACEHOLDER.match(parts[1]):
@@ -723,35 +819,37 @@ class Scan:
                     texts.append(content)
             files += inputs
         else:
-            subs = positionals(args)
-            if not subs or subs[0] not in POSTS[group]:
-                return None
-            key = (group, subs[0])
-            args = args[args.index(subs[0]) + 1 :]
+            # Nothing is posted when the browser takes over or the pull request is only printed.
             if key in WEB_ONLY and ("-w" in args or "--web" in args):
                 return None
-            texts += flag_values(args, TEXT_FLAGS.get(key, frozenset()))
-            files += flag_values(args, FILE_FLAGS.get(key, frozenset()))
+            if key == ("pr", "create") and "--dry-run" in args:
+                return None
+            texts += flag_values(args, text_flags, value_flags)
+            files += flag_values(args, file_flags, value_flags)
             local = sorted(LOCAL_TEXT_FLAGS.get(key, frozenset()).intersection(args))
-            if local:
+            # --fill supplies only what --title and --body leave out.
+            whole = flag_values(args, TITLE, value_flags) and (flag_values(args, BODY, value_flags) or files)
+            if local and not (key == ("pr", "create") and whole):
                 post.unreadable.append(f"{local[0]} 的文字取自本機的 commit 或 tag")
             if group == "gist":
                 post.gist, post.where, settled = True, "gist", True
-                names = positionals(args, GIST_VALUE_FLAGS)
+                names = positionals(args, value_flags)
                 # `gh gist create` with no file reads stdin; `gh gist edit <id> <file>` replaces a file.
-                files += (names or ["-"]) if key[1] == "create" else names[1:]
-            else:
-                value_flags = TEXT_FLAGS.get(key, frozenset()) | FILE_FLAGS.get(key, frozenset())
+                published = files + ((names or ["-"]) if sub == "create" else names[1:])
+                files = []
+            elif group in ("issue", "pr") and sub != "create":
+                # The issue or pull request may be given as a URL, which then names the repository.
                 for word in positionals(args, value_flags):
-                    if THREAD_URL.match(word):
-                        owner, name = GITHUB_REPO.search(word).groups()
-                        post.owners, post.where, settled = {owner.lower()}, f"{owner}/{name}", True
+                    found = THREAD_URL.match(word)
+                    if found:
+                        post.owners, settled = {found.group(1).lower()}, True
+                        post.where = f"{found.group(1)}/{found.group(2)}"
                         break
 
         if not settled:
             named = repos[-1] if repos else prefix.get("GH_REPO")
             if not named and "GH_REPO" in self.exported:
-                named = self.assigned.get("GH_REPO")
+                named = self.assigned.get("GH_REPO") or self.opaque.get("GH_REPO")
             named = named or os.environ.get("GH_REPO")
             if named:
                 owner = owner_of(named)
@@ -762,10 +860,12 @@ class Scan:
                 post.owners = self.remote_owners(self.cwd)
                 post.where = "工作目錄的 repository（" + ("、".join(sorted(post.owners)) or "讀不到 remote") + "）"
 
-        post.text.append(readable(" ".join(words)))
+        post.text.append(readable(" ".join(without_paths(words, set(files)))))
+        if any(SPLAT in word for word in words):
+            post.unreadable.append('引數來自 "$@" 或陣列，看不出裡面有沒有標題或內文')
         if any(not known(t) for t in texts):
             post.unreadable.append("標題或內文含查不出值的變數或命令替換")
-        for name in files:
+        for name in files + published:
             if name == "-":
                 if stdin is None:
                     post.unreadable.append("內文來自 stdin，指令裡看不到")
@@ -876,30 +976,43 @@ def decide(payload: dict) -> dict | None:
     own, terms = config
     if not terms:
         return None
+    denied: list[Post] = []
+    asked: list[tuple[Post, list[str], str]] = []
     for post in posts:
         outside = sorted(o for o in post.owners if o not in own)
         if post.owners and not outside and not post.gist:
             continue
+        is_outside = bool(outside) or post.gist
         haystack = "\n".join(post.text).lower()
         hits = [t for t in terms if t in haystack]
-        is_outside = bool(outside) or post.gist
-        verdict = "（不是你自己的 owner）" if is_outside else "（判不出是不是你自己的 owner）"
-        if hits:
-            audit({"session": session, "target": post.where, "reason": "terms", "matched": len(hits)})
-            return answer(
-                "ask",
-                "[outbound-post-gate] 這個 gh 指令會在 " + post.where + verdict + "貼出文字，"
-                "內容含私有字樣：" + "、".join(hits) + "。先把草稿給使用者看並拿掉這些字樣；"
-                "使用者確認要照貼才同意。若這只是文件或測試資料提到該指令，內容改走 Write／Edit 落檔。",
-            )
+        # Unreadable text is rewritten first: once it can be read, a term in it asks.
         if post.unreadable and is_outside:
+            denied.append(post)
+        elif hits:
+            asked.append((post, hits, "（不是你自己的 owner）" if is_outside else "（判不出是不是你自己的 owner）"))
+    if denied:
+        for post in denied:
             audit({"session": session, "target": post.where, "reason": "unreadable"})
-            return answer(
-                "deny",
-                "[outbound-post-gate] 這個 gh 指令要在 " + post.where + verdict + "貼出文字，"
-                "但內文在執行前讀不到（" + "；".join(post.unreadable) + "），無法檢查私有字樣。原指令沒有執行。"
-                "改成讀得到的寫法再送一次：" + REWRITE.get(post.kind, REWRITE_DEFAULT),
+        return answer(
+            "deny",
+            "[outbound-post-gate] 這個指令的 gh 貼文在執行前讀不到內文，無法檢查私有字樣："
+            + "；".join(f"{post.where}（不是你自己的 owner）：{'、'.join(post.unreadable)}" for post in denied)
+            + "。原指令沒有執行。改成讀得到的寫法再送一次："
+            + "".join(dict.fromkeys(REWRITE.get(post.kind, REWRITE_DEFAULT) for post in denied)),
+        )
+    if asked:
+        for post, hits, _ in asked:
+            audit({"session": session, "target": post.where, "reason": "terms", "matched": len(hits)})
+        return answer(
+            "ask",
+            "[outbound-post-gate] 這個指令的 gh 貼文含私有字樣："
+            + "；".join(
+                f"{post.where}{verdict}：{'、'.join(hits)}" + ("（另有讀不到的內文）" if post.unreadable else "")
+                for post, hits, verdict in asked
             )
+            + "。先把草稿給使用者看並拿掉這些字樣；使用者確認要照貼才同意。"
+            "若這只是文件或測試資料提到該指令，內容改走 Write／Edit 落檔。",
+        )
     return None
 
 

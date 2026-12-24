@@ -44,35 +44,46 @@ keep: nothing in this plugin carries private names.
 | unknown | cannot be read | passes |
 | any | readable, no private term | passes |
 
+A command with several posts is judged as a whole: one unreadable post to an outside target
+denies it, and otherwise a single dialog lists every target with the terms found there.
+`--web`, `gh pr create --dry-run` and `--help` post nothing and pass.
+
 The target is the first of these that the command gives: the owner in the path of a `gh api` call
-(`repos/<owner>/…`, `orgs/<owner>/…`; `gists` is a gist); a GitHub issue or pull request URL given
-as an argument; `-R/--repo`; `GH_REPO` (set in front of the command, exported earlier in it, or in
+(`repos/<owner>/…`, `orgs/<owner>/…`; `gists` is a gist); an issue or pull request URL given as
+the argument of a subcommand other than `create`; `-R/--repo`; `GH_REPO` (set in front of the command, exported earlier in it, or in
 the environment); the git remotes of the directory gh runs in, which is the session's working
 directory moved by any literal `cd` in the command. A remote owned by someone else makes it an
 outside target; a `cd` to a path that is not literal, or a `gh api` path outside `repos/` and
 `orgs/`, makes it unknown.
 
-The text is the gh command's own words and whatever it is fed:
+The text is the gh command's own words, except the path of a body file, and whatever it is fed:
 
 - a heredoc or here-string on stdin, a file redirected to stdin, or `cat <files> | gh …`;
 - the files named by `--body-file`, `--notes-file`, `--input`, `-F key=@file`, `gh gist create`
   and `gh gist edit`;
 - `"$(cat <<'EOF' … EOF)"` and `"$(cat <file>)"` in a title or body;
-- a variable the same command sets to a literal (`D=/abs/dir`, `B='text'`);
+- a variable the same command sets to a literal (`D=/abs/dir`, `B='text'`), and `$HOME`,
+  `$TMPDIR` and `$PWD`, which are taken from the hook's own environment and directory;
 - a file the same command writes with `cat`/`tee` from a heredoc or from a readable file, also
   when its path is held in a variable such as `B=$(mktemp)`.
 
 Text cannot be read when it comes from another program's output (a pipe, `$(…)`, backticks), from
-a variable the command does not set to a literal, from `--fill` or `--notes-from-tag`, from a
-missing, oversized (over 512 KB) or non-regular file, or from a file the same command writes in
-any other way. Fetching a body, editing it and posting it back in one command is therefore denied
+any other variable, from `"$@"` or an array, from `--fill` (unless `--title` and a body are
+given too) or `--notes-from-tag`, from a missing, oversized (over 512 KB) or non-regular file, or
+from a file the same command writes in any other way. What an `if`, `case` or loop body or the
+right side of `||` assigns, writes or changes directory to counts as unknown after it. Fetching a body, editing it and posting it back in one command is therefore denied
 for an outside target: write the file in one command and post it in the next.
 
 ## Limits
 
 - Only `gh` in the command itself is seen: commit messages pushed with git, `curl` against the
-  API, GitHub MCP tools, and `gh` behind an alias, a function, `eval`, `bash -c`, `xargs` or a
-  script are not. Release assets are not read.
+  API, GitHub MCP tools, and `gh` behind an alias of your own, `eval`, `bash -c`, `xargs` or a
+  script are not. The body of a function defined in the command is read, but not with the
+  arguments it is called with. Release assets are not read.
+- Short flags written together (`-ab`, `-df`) are not taken apart.
+- If the command runs in a sandbox whose `$TMPDIR` differs from the hook's, a body file named
+  through `$TMPDIR` is not found (or a file of the same name elsewhere is read); name it by its
+  absolute path.
 - A command the parser cannot read is searched as a whole instead: a private term asks, nothing is
   denied, and a line of documentation that looks like a gh post counts as one.
 - `gh api graphql` is not checked: a mutation names its target by node id.
