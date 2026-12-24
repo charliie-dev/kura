@@ -933,8 +933,8 @@ PY
 @test "a sha carrying a trailing newline is refused, not silently accepted" {
   # jq's Oniguruma `$` matches BEFORE a trailing newline, so every `$`-anchored sha pattern here
   # accepted `<40hex>\n` as valid and never reported it -- the worse half of the same newline class,
-  # because it is a silent pass rather than a formatting slip. record-challenger.sh already uses
-  # `\z`, because a newline-bearing sha causes a spurious PUSH_FAILED.
+  # because it is a silent pass rather than a formatting slip. record-challenger.sh's sha check
+  # uses `\z` for the same reason.
   sha="$(printf 'a%.0s' {1..40})"
 
   for f in head_sha loop_start_head session_head; do
