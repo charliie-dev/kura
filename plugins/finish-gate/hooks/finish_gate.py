@@ -118,7 +118,8 @@ agent 接著二選一：用現有工具與授權當場查證或收尾，或在�
    對寫入該目錄一律 ask）：
    | Locked | 本檔與 tests（kura plugins/finish-gate，裝在 agent 的 plugin cache） |
    | Editable | agent 的回覆 |
-   | Append-only | <state>/finish-gate/log.jsonl：Stop 事件的判定各一行，含列出與被放過的句子 |
+   | Append-only | <state>/finish-gate/log.jsonl：Stop 事件的判定各一行，含列出與被放過的句子（認得出的
+   |             | 憑證已遮掉） |
    | Human-controlled | plugin 啟用設定、<state>/finish-gate.disabled、env FINISH_GATE_MODE、
    |                  | env FINISH_GATE_TOTAL_CAP（0 等於不擋） |
    狀態：<state>/finish-gate/<session>.json（本輪列過的句子鍵與擋的次數）。新一輪沒被擋就刪除，
@@ -133,6 +134,11 @@ agent 接著二選一：用現有工具與授權當場查證或收尾，或在�
    LOG_LIMIT 才寫，所以每個檔最多是 LOG_LIMIT 加上最後寫進去的幾行（同時結束的 session 各
    一行），兩個檔合計約 LOG_LIMIT 的兩倍。回覆與 session id 裡的控制字元、雙向文字、行分隔
    符號在比對與記錄之前就去掉，所以不會進到列回給 agent 的句子與 log。
+   寫進 log 的句子先遮掉認得出的憑證，遮完才截成 240 字，截斷處不會留下其中一段：網址裡的
+   帳密、Bearer／Basic／Digest 與 Authorization 後面的值、名稱含 token、password、secret、
+   api_key、cookie 等字的 key=value 或 key: value 的值（ASCII 字串，或引號裡的整段），以及
+   ghp_、github_pat_、sk-、xoxb-、AKIA 這類前綴的金鑰；別的寫法照原文寫入。列回給 agent 的
+   句子不遮，那是它剛寫在回覆裡的字。
    沒有 log 的情況：sentinel 停用、非 Stop 事件、內部錯誤、<state>/finish-gate 不是可用的目錄、
    log.jsonl 不是自己的一般檔、log 滿了而 log.jsonl.1 是目錄（無法改名）或鎖等不到。skip-* 不掃
    回覆，所以那幾行沒有句子。
@@ -625,9 +631,53 @@ def classify(sent: str, first: bool) -> dict | None:
     return {"kind": kind, "excused": bool(EXCUSE.search("".join(rest))), "heading": heading, "at": hit.start()}
 
 
-def _excerpt(sent: str, at: int) -> str:
-    """At most 240 characters of sent that hold the match starting at index at of the masked text."""
-    if len(sent) <= 240:
+# 改寫自 agent-guard 的 mask_secrets：plugin 各自安裝，不能跨 plugin import。中文句子裡值後面
+# 常直接接中文字或全形標點，所以值只取 ASCII。\b 與 {0,40} 讓一長串英數不在每個字元重試，
+# 比對維持線性。
+_SECRET_KEY = (
+    r"(?:pass(?:word|wd|phrase)?|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key"
+    r"|credential|authorization|auth(?!or)|cookie|session[_-]?id)"
+)
+_NOT_ASCII = r"\x00-\x20\x7f-\U0010ffff"  # 放進 [^…]：空白、控制字元與非 ASCII 字元
+_ASCII_RUN = r"[^" + _NOT_ASCII + r"'\",;&|)}]+"
+_SECRETS = (
+    (
+        re.compile(r"\b(\w+://)[^" + _NOT_ASCII + r"/:@'\"]+(?::[^" + _NOT_ASCII + r"/@'\"]*)?@", re.ASCII),
+        r"\1***@",
+    ),
+    (re.compile(r"\b((?:Bearer|Basic|Digest)\s+)[\w.~+/-]+=*", re.ASCII), r"\1***"),
+    # Authorization: <scheme> <credential>；scheme 由下一條遮
+    (
+        re.compile(r"(authorization['\"]?\s*[=:：]\s*['\"]?(?:[A-Za-z][\w.-]*\s+)?)" + _ASCII_RUN, re.ASCII | re.I),
+        r"\1***",
+    ),
+    # 引號沒收尾就遮到句末：每個命中都吃到下一個引號為止，不會回頭重掃
+    (
+        re.compile(
+            r"(" + _SECRET_KEY + r"[\w-]{0,40}['\"]?\s*[=:：]\s*)(?:\"[^\"]*\"?|'[^']*'?|" + _ASCII_RUN + ")",
+            re.ASCII | re.I,
+        ),
+        r"\1***",
+    ),
+    (
+        re.compile(
+            r"\b(?:(?:sk|pk|gh[pousr]|xox[abprs])[-_][\w-]{16,}|github_pat_\w{16,}|AKIA[0-9A-Z]{16}\b)", re.ASCII
+        ),
+        "***",
+    ),
+)
+
+
+def _hide_secrets(text: str) -> str:
+    for pattern, repl in _SECRETS:
+        text = pattern.sub(repl, text)
+    return text
+
+
+def _excerpt(sent: str, at: int, hide: bool = False) -> str:
+    """At most 240 characters of sent that hold the match starting at index at of the masked text;
+    with hide, credentials are hidden before the cut, so the cut cannot keep a part of one."""
+    if len(sent) <= 240 and not hide:
         return sent
     i, kept = 0, 0
     for i, ch in enumerate(sent):  # the masked text has no emphasis marks: map its index back to sent
@@ -635,6 +685,10 @@ def _excerpt(sent: str, at: int) -> str:
             if kept == at:
                 break
             kept += 1
+    if hide:
+        sent, i = _hide_secrets(sent), len(_hide_secrets(sent[:i]))
+        if len(sent) <= 240:
+            return sent
     start = max(0, min(i - 80, len(sent) - 240))
     return sent[:240] if start == 0 else "…" + sent[start + 1 : start + 240]
 
@@ -655,7 +709,7 @@ def _excused_runs(lines: list[str]) -> list[bool]:
 
 
 def scan(text: str) -> list[dict]:
-    """Flagged sentences: [{"kind": label|leftover, "text", "key", "excused"}]."""
+    """Flagged sentences: [{"kind": label|leftover, "text", "key", "excused", "sent", "at"}]."""
     out: list[dict] = []
     index: dict[str, int] = {}  # a sentence's entry in out; a repeat is judged again where it stands
     lines = prose_lines(text or "")
@@ -685,7 +739,7 @@ def scan(text: str) -> list[dict]:
             # digits, spaces and punctuation do not make a sentence new to an agent that saw it
             key = hashlib.sha256(re.sub(r"[\s\d\W_]+", "", sent).encode("utf-8", "replace")).hexdigest()[:12]
             at = found.pop("at")
-            out.append({**found, "text": _excerpt(sent, at), "key": key})
+            out.append({**found, "text": _excerpt(sent, at), "key": key, "sent": sent, "at": at})
     return out
 
 
@@ -877,9 +931,9 @@ def main() -> int:
                 "action": action,
                 "mode": mode,
                 "session": session,
-                "items": [f["text"] for f in res["items"]],
+                "items": [_excerpt(f["sent"], f["at"], hide=True) for f in res["items"]],
                 "more": res["more"],
-                "excused": [f["text"] for f in res["excused"]][:MAX_ITEMS],
+                "excused": [_excerpt(f["sent"], f["at"], hide=True) for f in res["excused"][:MAX_ITEMS]],
                 "ts": int(time.time()),
             }
         )

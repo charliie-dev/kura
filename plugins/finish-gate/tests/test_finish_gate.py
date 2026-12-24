@@ -1108,6 +1108,18 @@ class Blocks(Base):
         self.assertEqual(self.listed(out), ["這點我還沒驗證。"])
         self.assertEqual(self.last()["items"], ["這點我還沒驗證。"])
 
+    def test_credentials_reach_the_agent_but_not_the_log(self):
+        secret = "ghp_" + "a1B2" * 9
+        bad = f"新的 token={secret} 我還沒驗證。"
+        # the 240-character cut starts inside the token: a mask applied after the cut misses its tail
+        cut = "甲" * 300 + "，" + secret + "乙" * 45 + "，我還沒驗證，" + "丙" * 200 + "。"
+        excused = f"用 https://bot:{secret}@github.com 推送這點還沒驗證，等你確認。"
+        out = self.stop(bad + cut + excused)
+        self.assertIn(f"- {bad}\n", out["reason"])
+        self.assertEqual(self.last()["items"][0], "新的 token=*** 我還沒驗證。")
+        self.assertEqual(self.last()["excused"], ["用 https://***@github.com 推送這點還沒驗證，等你確認。"])
+        self.assertNotIn("a1B2", self.log.read_text(encoding="utf-8"))
+
     def test_output_survives_a_lone_surrogate_and_a_c_locale(self):
         raw = json.dumps({"session_id": "s1", "hook_event_name": "Stop", "last_assistant_message": "X" + BAD})
         raw = raw.replace("X", "\\ud83d")
