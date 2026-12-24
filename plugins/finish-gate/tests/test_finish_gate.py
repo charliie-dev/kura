@@ -689,6 +689,10 @@ class Detection(unittest.TestCase):
         self.assertEqual(len(one["text"]), 240)
         self.assertEqual(one["text"], two["text"])
         self.assertNotEqual(one["key"], two["key"])
+        # a match late in a long sentence is in what the agent is shown
+        late = finish_gate.scan("**甲**" * 100 + "，我還沒驗證。")[0]["text"]
+        self.assertIn("我還沒驗證", late)
+        self.assertLessEqual(len(late), 240)
 
     def test_control_and_bidi_characters_are_not_shown(self):
         found = finish_gate.scan("這點\u202e我還沒\x07驗證\u2066。")

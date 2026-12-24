@@ -134,7 +134,8 @@ agent 接著二選一：用現有工具與授權當場查證或收尾，或在�
 2. 放行綁狀態：每個沒被放過的句子去掉數字、空白與標點後取雜湊當鍵。同一輪裡擋過之後再次
    結束時，被標記的句子全都列過（agent 維持原說法）就放行（release-seen）；有沒列過的句子，
    未達上限才再擋，否則放行（release-cap）。上限 TOTAL_CAP 預設 1：一輪只擋一次。有上限，所以
-   型別只能是提示型。block 訊息一次最多列 MAX_ITEMS 句，只有列出的句子記為列過。
+   型別只能是提示型。block 訊息一次最多列 MAX_ITEMS 句，只有列出的句子記為列過。每句最多列
+   240 字，句子更長時列命中附近的一段。
    一輪＝stop_hook_active 為 false 的那次結束，到下一次 false 之前；同一輪的狀態在放行後保留，
    所以別的 Stop hook 讓這一輪繼續時，不會重擋、上限也不歸零。
    狀態寫不進去，或續跑時狀態檔在卻讀不回來，就不擋（release-nostate）：記不住自己擋過的 gate
@@ -556,7 +557,21 @@ def classify(sent: str, first: bool) -> dict | None:
     lead = _LETTERS.sub("", bare[: hit.start()].replace(MASK, "x"))
     tail = _LETTERS.sub("", bare[hit.end() :].replace(MASK, "x"))
     heading = bool(_HEAD_LEAD.fullmatch(lead) and _HEAD_TAIL.fullmatch(tail))
-    return {"kind": kind, "excused": bool(EXCUSE.search("".join(rest))), "heading": heading}
+    return {"kind": kind, "excused": bool(EXCUSE.search("".join(rest))), "heading": heading, "at": hit.start()}
+
+
+def _excerpt(sent: str, at: int) -> str:
+    """At most 240 characters of sent that hold the match starting at index at of the masked text."""
+    if len(sent) <= 240:
+        return sent
+    i, kept = 0, 0
+    for i, ch in enumerate(sent):  # the masked text has no emphasis marks: map its index back to sent
+        if ch != "*":
+            if kept == at:
+                break
+            kept += 1
+    start = max(0, min(i - 80, len(sent) - 240))
+    return sent[:240] if start == 0 else "…" + sent[start + 1 : start + 240]
 
 
 def _excused_runs(lines: list[str]) -> list[bool]:
@@ -604,7 +619,8 @@ def scan(text: str) -> list[dict]:
             index[sent] = len(out)
             # digits, spaces and punctuation do not make a sentence new to an agent that saw it
             key = hashlib.sha256(re.sub(r"[\s\d\W_]+", "", sent).encode("utf-8", "replace")).hexdigest()[:12]
-            out.append({**found, "text": sent[:240], "key": key})
+            at = found.pop("at")
+            out.append({**found, "text": _excerpt(sent, at), "key": key})
     return out
 
 
