@@ -1,0 +1,60 @@
+---
+name: retire-tool
+description: "Remove or replace a tool completely: inventory every place it lives (binary, MCP server entries, skills, agent settings, declarative config, data directories, background services, credentials, notes and memories), remove them in a safe order, then sweep for leftovers on each machine. Use when the user retires, uninstalls or replaces a CLI, app, MCP server or agent tool, or asks to clean up after one; 移除工具、換掉某個工具、把舊的清乾淨. Do not use for removing a dependency from a project (use its package manager), for turning a plugin off temporarily, or for deleting a single file."
+argument-hint: "The tool to retire, and what replaces it if anything"
+---
+
+# 移除或汰換工具
+
+工具裝的時候分散在很多地方，移除時最常漏掉的是資料目錄、MCP 註冊和背景服務。照下面的順序做：先盤點、再動手、最後掃一遍。
+
+## 1. 盤點它在哪裡
+
+逐類查，查到的列成一張表（位置、內容、是否由宣告式設定管理）。查不到的類別也寫「沒有」，不要略過。
+
+| 類別 | 去哪裡找 |
+|---|---|
+| 執行檔與套件 | `command -v <tool>`；mise、Homebrew、nix／home-manager、npm 或 uv 的全域安裝 |
+| MCP server | 每個 agent 的 MCP 清單與範圍，例如 `claude mcp list`、`claude mcp get <name>`；其他 agent 的設定檔 |
+| skill、plugin、agent 定義 | 各 agent 的 skills 目錄、plugin 清單、由套件管理器安裝的 skill |
+| agent 設定 | settings 檔裡提到它的 permissions、hooks、sandbox 允許清單、環境變數 |
+| 宣告式設定 | home-manager 或 dotfiles repo 裡的模組、套件清單、shell alias 與 function |
+| 資料與狀態 | `~/.<tool>`、`~/.config/<tool>`、`~/.local/share`、`~/.local/state`、`~/.cache`、`~/Library/Application Support`、`~/Library/Caches` |
+| 背景服務與排程 | launchd agent、systemd unit、cron、雲端排程 |
+| 憑證與登入 | keychain 項目、token 檔、該服務後台的「已登入裝置」 |
+| 文件與記憶 | CLAUDE.md、AGENTS.md、記憶檔、README 裡教人用它的段落 |
+| 其他機器 | 使用者有第二台機器時，同一張表在那台再查一次 |
+
+## 2. 給使用者看計畫
+
+把表和打算怎麼處理一起給使用者。下列項目要等使用者點頭：
+
+- 資料目錄與狀態：可能有未加密的資料或使用者還要的東西。
+- 憑證與登入：撤銷 token、登出裝置由使用者自己做，你提供確切步驟。
+- 宣告式設定以外、你不確定是誰建立的檔案。
+
+設定檔的修改、MCP 與 skill 的註銷、套件移除屬於可還原的步驟，使用者已經說要移除這個工具時直接做。
+
+## 3. 依序移除
+
+順序是為了不留下指向已不存在東西的設定：
+
+1. 停掉正在跑的程序與背景服務，並取消它的排程。
+2. 註銷 MCP server、skill、plugin；拿掉 agent 設定裡提到它的規則。
+3. 從宣告式設定移除（模組、套件、alias、環境變數），照該 repo 的 commit 流程提交。由宣告式設定管理的東西只改來源，不手動刪產物。
+4. 移除套件與執行檔。
+5. 資料與狀態目錄移到垃圾桶，不用 `rm`；逐一寫出字面路徑。
+6. 憑證：把要執行的指令或要點的頁面交給使用者。
+7. 有替代工具時，確認替代工具已經接上同樣的入口（MCP、skill、設定），再刪舊的文件段落。
+
+## 4. 掃一遍殘留
+
+```sh
+rg -i --hidden -l '<tool>' <宣告式設定 repo> <各 agent 的設定目錄>
+```
+
+對話紀錄與備份裡的命中是歷史，不用處理；設定、文件、記憶裡的命中要處理或說明為什麼留著。再跑一次第 1 步的 `command -v` 與 MCP 清單，確認它們回報找不到。
+
+## 5. 回報
+
+列出：移除了什麼、移到垃圾桶的路徑、交給使用者做的憑證步驟、刻意留下的項目與原因、另一台機器是否已做。記憶裡描述這個工具用法的條目，改寫成現況或刪除。

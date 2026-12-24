@@ -16,9 +16,12 @@
       "./plugins/copilot-tools/skills",
       "./plugins/dockerfile-builder/skills",
       "./plugins/gate-authoring/skills",
+      "./plugins/gh-notifications-triage/skills",
       "./plugins/handoff/skills",
       "./plugins/imp/skills",
       "./plugins/pr-review/skills",
+      "./plugins/retire-tool/skills",
+      "./plugins/review-rounds/skills",
       "./plugins/sharpen/skills"
     ]
   }

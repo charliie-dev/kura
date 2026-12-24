@@ -262,6 +262,23 @@
       "category": "development"
     },
     {
+      "name": "gh-notifications-triage",
+      "source": "./plugins/gh-notifications-triage",
+      "version": "0.1.0",
+      "description": "Work through the GitHub notification inbox: clear what is merged or closed, check whether CI failures still matter, explain releases one app at a time and say whether each affects your setup",
+      "author": {
+        "name": "charliie-dev"
+      },
+      "license": "MIT",
+      "keywords": [
+        "github",
+        "notifications",
+        "triage",
+        "skill"
+      ],
+      "category": "productivity"
+    },
+    {
       "name": "handoff",
       "source": "./plugins/handoff",
       "version": "0.1.0",
@@ -399,6 +416,40 @@
         "images",
         "transcript",
         "macos"
+      ],
+      "category": "development"
+    },
+    {
+      "name": "retire-tool",
+      "source": "./plugins/retire-tool",
+      "version": "0.1.0",
+      "description": "Checklist for removing or replacing a tool: find every place it lives (binary, MCP server, skill, settings, declarative config, data, credentials, notes), remove them in order, and sweep for leftovers",
+      "author": {
+        "name": "charliie-dev"
+      },
+      "license": "MIT",
+      "keywords": [
+        "cleanup",
+        "uninstall",
+        "migration",
+        "skill"
+      ],
+      "category": "productivity"
+    },
+    {
+      "name": "review-rounds",
+      "source": "./plugins/review-rounds",
+      "version": "0.1.0",
+      "description": "Independent review rounds on a diff before a PR: a fresh reviewer each round, fix what it finds, repeat until a round finds nothing or five rounds are used",
+      "author": {
+        "name": "charliie-dev"
+      },
+      "license": "MIT",
+      "keywords": [
+        "review",
+        "pull-request",
+        "subagents",
+        "skill"
       ],
       "category": "development"
     },

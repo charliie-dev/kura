@@ -1,0 +1,6 @@
+name = "review-rounds"
+version = "0.1.0"
+description = "Independent review rounds on a diff before a PR: a fresh reviewer each round, fix what it finds, repeat until a round finds nothing or five rounds are used"
+category = "development"
+keywords = ["review", "pull-request", "subagents", "skill"]
+license = "MIT"

@@ -1,0 +1,17 @@
+{
+  "name": "retire-tool",
+  "version": "0.1.0",
+  "description": "Checklist for removing or replacing a tool: find every place it lives (binary, MCP server, skill, settings, declarative config, data, credentials, notes), remove them in order, and sweep for leftovers",
+  "author": {
+    "name": "charliie-dev"
+  },
+  "homepage": "https://github.com/charliie-dev/kura/tree/main/plugins/retire-tool",
+  "repository": "https://github.com/charliie-dev/kura",
+  "license": "MIT",
+  "keywords": [
+    "cleanup",
+    "uninstall",
+    "migration",
+    "skill"
+  ]
+}

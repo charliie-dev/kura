@@ -1,0 +1,6 @@
+name = "gh-notifications-triage"
+version = "0.1.0"
+description = "Work through the GitHub notification inbox: clear what is merged or closed, check whether CI failures still matter, explain releases one app at a time and say whether each affects your setup"
+category = "productivity"
+keywords = ["github", "notifications", "triage", "skill"]
+license = "MIT"
