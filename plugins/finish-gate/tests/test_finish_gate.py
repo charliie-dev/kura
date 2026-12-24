@@ -597,6 +597,7 @@ class Detection(unittest.TestCase):
         self.assertEqual(kinds("| 驗證狀態 | 卡點 |\n|---|---|\n| 測試還沒跑 | 無 |"), [("label", False)])
         self.assertEqual(kinds("| 未驗證：CI 還沒跑 | 無 |"), [("label", False)])
         self.assertEqual(kinds("| 沒跑測試 | 無 |"), [("label", False)])
+        self.assertEqual(kinds("| 我還沒驗證 | 無 |"), [("label", False)])
         self.assertEqual(kinds("| 未驗證 | | 無 |"), [("label", False)])
         self.assertEqual(kinds("| 測試還沒跑 | 無 | |"), [("label", False)])
         self.assertEqual(kinds("| 測試還沒跑，還留著的分支 | 無 |"), [("label", False)])
@@ -615,6 +616,7 @@ class Detection(unittest.TestCase):
             "| 我還沒跑過的 e2e 測試 | 無 |",
             "| 還留著的分支、worktree、暫存檔 | 無 |",
             "| 還沒刪的 /tmp/demo | 無 |",
+            "| 尚未測試 | 無 |",
             "| 未驗證 | 無 | |",
         ):
             self.assertEqual(kinds(row), [])
@@ -678,6 +680,11 @@ class Detection(unittest.TestCase):
         self.assertEqual(kinds("## 未驗證\n正式環境的行為，卡點：需要 VPN。"), [("label", False)])
         self.assertEqual(kinds("未驗證的有兩項，細節見下。\n" + blocker), [("label", False)])
         self.assertEqual(kinds("我沒有在本機實測。\n- 無。"), [("label", False)])
+        self.assertEqual(kinds("我還沒驗證。\n- 無。"), [("label", False)])
+        # a heading can use any negation and verb of the status pattern, after a Chinese list number
+        for head in ("## 尚未測試", "## 仍未驗證", "## 沒測", "## 二、未驗證"):
+            self.assertEqual(kinds(head + "\n- 無"), [])
+        self.assertEqual(kinds("## 尚未測試\n" + blocker), [("label", True)])
         # headings made of several label words
         self.assertEqual(kinds("## 推論與未驗證\n" + blocker), [("label", True)])
         self.assertEqual(kinds("## 未驗證、推論的部分\n" + blocker), [("label", True)])
@@ -794,6 +801,7 @@ class Detection(unittest.TestCase):
             ("word runs", "branch-" * (size // 7)),
             ("negations before a label", "無或" * (size // 2 - 8) + "未驗證。"),
             # label words and cell nouns have one reading each: a long run that fails at its end is read once
+            ("heading words before other text", "未驗證" * (size // 3 - 8) + "甲未驗證。"),
             ("cell nouns before other text", "| 還沒刪的" + "測試檔" * (size // 3 - 12) + "甲 | 無 |"),
         ]
         replies = [(name, "\n".join(f"{i:05d}{line}"[:size] for i in range(finish_gate.MAX_TEXT // size))) for name, line in lines]
