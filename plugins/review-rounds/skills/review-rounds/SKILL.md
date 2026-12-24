@@ -10,7 +10,11 @@ argument-hint: "What to review, e.g. \"this branch against main\" or \"PR 12\"; 
 
 ## 開始前
 
-1. **定範圍。** 寫下 base 與 head（分支對它的 base、PR 的 base 與 head，或單一 commit）。diff 從 merge-base 取：`git diff <base>...HEAD`（三個點）；commit 清單用 `git log <base>..HEAD`（兩個點）；單一 commit 用 `git show <sha>`。不要給審查者 `git diff <base>..HEAD`：base 在分支建立後有新 commit 時，它會把那些 commit 反向列成這個分支刪掉的內容。工作樹要乾淨：沒 commit 的改動審查者看不到。
+1. **定範圍。** 寫下 base 與 head（分支對它的 base、PR 的 base 與 head，或單一 commit）。
+   - base 用這次改動要合併進去的那個分支的最新狀態：先 `git fetch`，寫成 `origin/<分支>`，不用可能落後的本地分支；本地分支落後時，merge-base 會退到舊的位置，別人已合併的 commit 就混進 diff。
+   - head 要是目前 checkout 的 `HEAD`。範圍是 PR 時，用 `gh pr view <n> --json baseRefName,headRefName` 取 base 與 head，再 `gh pr checkout <n>`。
+   - diff 從 merge-base 取：`git diff <base>...HEAD`（三個點）；commit 清單用 `git log <base>..HEAD`（兩個點）；單一 commit 用 `git show <sha>`。不要給審查者 `git diff <base>..HEAD`：base 在分支建立後有新 commit 時，它會把那些 commit 反向列成這個分支刪掉的內容。
+   - 工作樹要乾淨：沒 commit 的改動審查者看不到。
 2. **定審查模型。** 照使用者或專案規則指定的模型；規則寫 Fable 就用 Fable，不自行換成別的。Fable 要在 Agent 的 description 加 `<fable-ok: 理由>`。使用者沒指定、規則也沒寫時用 opus。
 3. **確認本地檢查是綠的。** 先跑專案自己的測試與 lint。審查輪用來找你沒想到的問題，不是代替測試。
 
@@ -20,9 +24,9 @@ argument-hint: "What to review, e.g. \"this branch against main\" or \"PR 12\"; 
 
    ```text
    You are an independent reviewer. Review a change in <absolute repo path> before it becomes a
-   pull request. The diff is `git diff <base>...HEAD` (three dots: from the merge base) and its
-   commits are `git log <base>..HEAD`. Do not modify anything in the repository; write only your
-   report file.
+   pull request. The diff is `git diff origin/<base branch>...HEAD` (three dots: from the merge
+   base) and its commits are `git log origin/<base branch>..HEAD`. Do not modify anything in the
+   repository; write only your report file.
 
    What the change is: <two or three sentences: what it adds or fixes, where its stated behaviour
    is written (docs, docstring, tests)>.
