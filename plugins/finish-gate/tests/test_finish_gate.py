@@ -573,6 +573,7 @@ class Detection(unittest.TestCase):
         self.assertEqual(kinds("這點我還沒驗證，已知副作用：無。"), [("label", False)])
         self.assertEqual(kinds("本機測試 exit code：0，但 CI 上還沒驗證。"), [("label", False)])
         self.assertEqual(kinds("已知問題：無，不過 CI 上還沒驗證。"), [("label", False)])
+        self.assertEqual(kinds("這點還沒驗證但已知問題：無。"), [("label", False)])
         self.assertEqual(kinds("破壞性變更：無，遷移：不需要，測試：尚未驗證。"), [("label", False)])
         self.assertEqual(kinds("分支還留著（PR：無）。"), [("leftover", False)])
         # the "none" has to come within ten units of the match
