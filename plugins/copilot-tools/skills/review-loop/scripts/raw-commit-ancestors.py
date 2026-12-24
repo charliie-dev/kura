@@ -62,7 +62,7 @@ def parse_commit(raw, oid=None):
         raise RawAncestryError("commit has invalid tree header")
     width = len(oid) if oid is not None else len(tree.group(1))
     if len(tree.group(1)) != width:
-        raise RawAncestryError("commit header id length does not match the commit id")
+        raise RawAncestryError("commit header ids differ in length")
 
     parents = []
     index = 1
@@ -71,7 +71,7 @@ def parse_commit(raw, oid=None):
         if match is None:
             break
         if len(match.group(1)) != width:
-            raise RawAncestryError("commit header id length does not match the commit id")
+            raise RawAncestryError("commit header ids differ in length")
         parents.append(match.group(1).decode("ascii"))
         index += 1
 
