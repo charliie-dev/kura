@@ -103,7 +103,8 @@ agent 接著二選一：用現有工具與授權當場查證或收尾，或在�
      當成缺 token 放行。
    - 也會攔到「談論」這些說法的文字（轉述別人的話、給 subagent 的交辦、草稿）。同一行內成對的
      引號（「」『』“”‘’""）與行內程式碼（單或雙反引號）、以及程式碼區塊裡的文字不拿來比對；
-     一行的引號字元超過 MAX_QUOTES 時不配對，引號裡的字照比。
+     程式碼區塊在它所在的引用或清單項目結束時也跟著結束。一行的引號字元超過 MAX_QUOTES 時
+     不配對，引號裡的字照比。
    - 不判斷 agent 做不做得到，那由 agent 自己回答；本 gate 只保證列出的句子被它看過一次。
    - 卡點只看說法，不看它是不是推論的內容：「我推論是 token 過期後…，這點未驗證」的「token
      過期」也算卡點，這種句子不擋。
@@ -403,6 +404,8 @@ _SENT = re.compile(
 )
 # 圍欄：前面可有引用符號與清單符號；反引號圍欄的說明文字裡不能再有反引號。
 _FENCE = re.compile(r"^(?:\s*>)*\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:(`{3,})([^`]*)|(~{3,})(.*))$")
+_QUOTE_MARKS = re.compile(r"(?:\s*>)*")
+_ITEM_MARK = re.compile(r"\s*(?:[-*+]|\d+[.)])\s+")
 
 REASON = (
     "finish-gate：最終回覆把下列句子標成未查證或推論，或留下沒收尾的狀態，卻沒有寫出卡點。"
@@ -438,22 +441,36 @@ def gate_dir() -> Path | None:
     return None
 
 
-def _fence_step(fence: tuple[str, int] | None, line: str) -> tuple[tuple[str, int] | None, bool]:
-    """The fence state after line, and whether line itself opens or closes a fence."""
+Fence = tuple[str, int, int, int]  # mark character, mark length, quote depth, list item indent
+
+
+def _fence_step(fence: Fence | None, line: str) -> tuple[Fence | None, bool]:
+    """The fence state after line, and whether line itself opens or closes a fence.
+
+    A fence also ends with the quote or list item it opened in: on a line with fewer quote marks,
+    or, for a fence on a list item's first line, on a non-blank line indented less than the item.
+    A bare fence line there closes it, as an unquoted closer always did, and opens nothing."""
+    q = _QUOTE_MARKS.match(line)
+    depth = q.group(0).count(">")
     m = _FENCE.match(line)
-    if m:
-        mark, info = (m.group(1), m.group(2)) if m.group(1) else (m.group(3), m.group(4))
-        if fence is None:
-            return (mark[0], len(mark)), True
-        if mark[0] == fence[0] and len(mark) >= fence[1] and not info.strip():
+    mark, info = ((m.group(1), m.group(2)) if m.group(1) else (m.group(3), m.group(4))) if m else ("", "")
+    if fence is not None:
+        if m and mark[0] == fence[0] and len(mark) >= fence[1] and not info.strip():
             return None, True
-    return fence, False
+        rest = line[q.end() :]
+        shallower = fence[3] and rest.strip() and len(rest) - len(rest.lstrip()) < fence[3]
+        if depth >= fence[2] and not shallower:
+            return fence, False
+    if m:
+        item = _ITEM_MARK.match(line, q.end())
+        return (mark[0], len(mark), depth, item.end() - q.end() if item else 0), True
+    return None, False
 
 
 def prose_lines(text: str) -> list[str]:
     """Non-empty lines outside fenced code among the whole lines of the last MAX_TEXT characters, cut to MAX_LINE."""
     out: list[str] = []
-    fence: tuple[str, int] | None = None
+    fence: Fence | None = None
     tail = text
     if len(text) > MAX_TEXT:
         # the newline before the window's first character, or the one that ends the line it falls in
