@@ -628,6 +628,7 @@ class Detection(unittest.TestCase):
         self.assertEqual(kinds("容器還沒移除是因為已確認還要用。"), [("leftover", False)])
         self.assertEqual(kinds("本機的 clone 還停在 feat/demo 就已刪 stash。"), [("leftover", False)])
         self.assertEqual(kinds("還留著的 worktree 已清理過的只有兩個。"), [("leftover", False)])
+        self.assertEqual(kinds("還留著的 worktree 已關聯到 PR。"), [("leftover", False)])
         # brackets and table bars end what a completion can speak of, and so does the enumeration comma
         self.assertEqual(kinds("還沒驗證的項目（其餘已驗證）。"), [("label", False)])
         self.assertEqual(kinds("| 還沒驗證的項目 | 其餘已驗證 |"), [("label", False)])
