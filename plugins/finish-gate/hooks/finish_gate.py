@@ -104,8 +104,8 @@ agent 接著二選一：用現有工具與授權當場查證或收尾，或在�
      原樣再結束就放行。卡點也只看字面，「沒有去驗證新的 token」是沒查，仍會當成缺 token 放行。
    - 也會攔到「談論」這些說法的文字（轉述別人的話、給 subagent 的交辦、草稿）。同一行內成對的
      引號（「」『』“”‘’""）與行內程式碼（單或雙反引號）、以及程式碼區塊裡的文字不拿來比對；
-     程式碼區塊在它所在的引用或清單項目結束時也跟著結束。一行的引號字元超過 MAX_QUOTES 時
-     不配對，引號裡的字照比。
+     程式碼區塊所在的引用或清單項目一結束，後面的文字就照樣比對；區塊仍等自己的收尾圍欄，
+     在那之前的圍欄行不開新的區塊。一行的引號字元超過 MAX_QUOTES 時不配對，引號裡的字照比。
    - 不判斷 agent 做不做得到，那由 agent 自己回答；本 gate 只保證列出的句子被它看過一次。
    - 卡點只看說法，不看它是不是推論的內容：「我推論是 token 過期後…，這點未驗證」的「token
      過期」也算卡點，這種句子不擋。
@@ -446,15 +446,17 @@ def gate_dir() -> Path | None:
     return None
 
 
-Fence = tuple[str, int, int, int]  # mark character, mark length, quote depth, list item indent
+# mark character, mark length, quote depth, list item indent, and whether it still hides its lines
+Fence = tuple[str, int, int, int, bool]
 
 
 def _fence_step(fence: Fence | None, line: str) -> tuple[Fence | None, bool]:
-    """The fence state after line, and whether line itself opens or closes a fence.
+    """The fence state after line, and whether line itself is a fence line, which is never prose.
 
-    A fence also ends with the quote or list item it opened in: on a line with fewer quote marks,
-    or, for a fence on a list item's first line, on a non-blank line indented less than the item.
-    A bare fence line there closes it, as an unquoted closer always did, and opens nothing."""
+    A fence stops hiding lines when the quote or list item it opened in ends: on a line with fewer
+    quote marks, or, for a fence on a list item's first line, on a non-blank line indented less
+    than the item. It still waits for its own closer, and until then a fence line opens nothing,
+    so every line it does not hide is one that a fence ended only by its closer hid too."""
     q = _QUOTE_MARKS.match(line)
     depth = q.group(0).count(">")
     m = _FENCE.match(line)
@@ -462,13 +464,15 @@ def _fence_step(fence: Fence | None, line: str) -> tuple[Fence | None, bool]:
     if fence is not None:
         if m and mark[0] == fence[0] and len(mark) >= fence[1] and not info.strip():
             return None, True
-        rest = line[q.end() :]
-        shallower = fence[3] and rest.strip() and len(rest) - len(rest.lstrip()) < fence[3]
-        if depth >= fence[2] and not shallower:
-            return fence, False
+        if fence[4]:
+            rest = line[q.end() :]
+            shallower = fence[3] and rest.strip() and len(rest) - len(rest.lstrip()) < fence[3]
+            if depth >= fence[2] and not shallower:
+                return fence, False
+        return (*fence[:4], False), bool(m)
     if m:
         item = _ITEM_MARK.match(line, q.end())
-        return (mark[0], len(mark), depth, item.end() - q.end() if item else 0), True
+        return (mark[0], len(mark), depth, item.end() - q.end() if item else 0, True), True
     return None, False
 
 
@@ -491,7 +495,7 @@ def prose_lines(text: str) -> list[str]:
     for line in tail.split("\n"):
         line = _CONTROL.sub("", line[:MAX_LINE])  # invisible to the reader, so not part of the words
         fence, fenced = _fence_step(fence, line)
-        if fenced or fence is not None or not line.strip():
+        if fenced or (fence is not None and fence[4]) or not line.strip():
             continue
         if sum(line.count(c) for c in _QUOTE_CHARS) > MAX_QUOTES:
             line = line.translate(_NO_QUOTES)  # too many to pair in linear time: read as plain words

@@ -688,6 +688,7 @@ class Detection(unittest.TestCase):
         self.assertEqual(kinds("```\n範例\n```\n這點我還沒驗證。"), [("label", False)])
         # a fence ends with the quote it opened in
         self.assertEqual(kinds("> ```\n> x\n\n這個專案用什麼授權，我還沒查。"), [("label", False)])
+        self.assertEqual(kinds("> ```\nx\n```\n這點我還沒驗證。"), [("label", False)])
         # inline code that happens to open a line is not a fence
         self.assertEqual(kinds("```foo``` 是行內程式碼。\n這點我還沒驗證。"), [("label", False)])
         # quoted text still stands where it stood: here it is the object of the verb
