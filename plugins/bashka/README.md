@@ -114,11 +114,12 @@ command that defines a `grep` function or runs code the hook does not see (`sour
 
 **Pipefail, a closed list.** A test, lint, type-check or build whose exit status is hidden by a pipe
 gets `set -o pipefail; ` in front only when hidden statuses are the sole issue, nothing at the top
-level runs code the hook does not see (`eval`, `source`, `.`, `trap`, `builtin`, or a compound
-command after `!` or `time`, which the parser misreads), the text does not mention the option itself
-(`pipefail`, `SHELLOPTS`, a bare `set -o`), the check itself is the first stage (alone in its group
-if it has one; a list, loop or branch may end with a guard's status, a background job always with
-0), no later stage has its input redirected, and either
+level runs code the hook does not see (`eval`, `source`, `.`, `trap`, `builtin`, `alias`, a function
+named `tail`, or a compound command after `!` or `time`, which the parser misreads), the text does
+not mention the option itself (`pipefail`, `SHELLOPTS`), no `set`, `setopt`, `unsetopt` or `shopt`
+lists the options or takes a word the hook cannot read, the check itself is the first stage (alone
+in its group if it has one; a list, loop or branch may end with a guard's status, a background job
+always with 0), no later stage has its input redirected, and either
 
 1. every pipeline of the command, substitutions included, is a check followed only by `tail` stages
    that take counts and no file (such a `tail` reads everything and returns 0, so the pipeline's
@@ -127,8 +128,8 @@ if it has one; a list, loop or branch may end with a guard's status, a backgroun
    such a `tail`), and it is the last thing the command does: only the program, `&&`/`||`
    lists and redirections above it, last in each, not in the background.
 
-Everything else keeps the deny, as on `main`. What the prefix does not do is the same as after a
-resend with pipefail:
+Everything else keeps the deny. What the prefix does not do is the same as after a resend with
+pipefail:
 
 - Without `set -e` a failing check does not stop later statements: `pytest | tail -3; git status`
   still ends with the status of `git status`.
@@ -140,10 +141,11 @@ The PreToolUse matcher is `Bash|Monitor`, so the hook also sees commands started
 tool (Claude Code applies `updatedInput` there when the matcher includes Monitor). This hook
 chooses not to rewrite a Monitor command: the pipefail case gets its deny, a grep is left alone,
 every other rule applies as for Bash, and a Monitor call without a `command` (a WebSocket watch)
-produces no output. Codex, Grok Build and pi (`KURA_AGENT`, `GROK_PLUGIN_ROOT`, `PLUGIN_ROOT`, same
-order as the runner) keep the pipefail deny and never see a grep rule. Hooks run in parallel and
-Claude Code keeps the rewrite of whichever hook finishes last when two hooks rewrite the same call,
-so no other hook should rewrite a Bash command; a deny from any hook beats a rewrite.
+produces no output.
+Codex, Grok Build and pi (`KURA_AGENT`, `GROK_PLUGIN_ROOT`, `PLUGIN_ROOT`, same order as the
+runner) keep the pipefail deny and never see a grep rule. Hooks run in parallel and Claude Code
+keeps the rewrite of whichever hook finishes last when two hooks rewrite the same call, so no other
+hook should rewrite a Bash command; a deny from any hook beats a rewrite.
 
 ## Sandbox compatibility
 

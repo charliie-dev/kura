@@ -118,6 +118,7 @@ class Rewrite(Fixture):
             "grep x -- -r",
             # Code out of sight may define a grep function.
             "source ./env.sh; grep -r x .",
+            "alias grep='echo x'\ngrep -r x .",
         ):
             with self.subTest(command=command):
                 self.passes(command)
@@ -184,6 +185,13 @@ class Rewrite(Fixture):
         self.denied("set -u; set -e; set +e; pytest; echo done", "overwritten by a later command")
         self.denied("set +o errexit; pytest; echo done", "overwritten by a later command")
         self.passes("set -u; set -o errexit; pytest; echo done")
+        for command in (
+            "set -u; set -- -e; pytest; echo done",
+            "set -u; set -e; shopt -u -o errexit; pytest; echo done",
+            "set -u; set -e; unsetopt errexit; pytest; echo done",
+        ):
+            with self.subTest(command=command):
+                self.denied(command, "overwritten by a later command")
         self.denied("pytest || true", "discarded with || true")
         self.passes("git push 2>&1 | tail -n 3")
 

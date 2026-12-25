@@ -97,6 +97,14 @@ DENIED = (
     "(set -o pipefail); pytest | tail",
     "set +oe pipefail; pytest | tail",
     "set -o pipefail; set +oe pipefail; pytest | tail",
+    "set -o > options.txt; pytest | tail",
+    '"set" -o; pytest | tail',
+    "set; pytest | tail",
+    "shopt -o; pytest | tail",
+    'opt=pipe; opt+=fail; shopt -u -o "$opt"; pytest | tail',
+    # another command under the name `tail`
+    "tail() { head -n 1; }; pytest -v | tail && act pass",
+    "alias tail='head -n 1'\npytest -v | tail && act pass",
     # code from elsewhere at the top level, and pipefail turned off
     'eval "$x"; pytest | tail',
     "source env.sh && pytest -q 2>&1 | tail -5",

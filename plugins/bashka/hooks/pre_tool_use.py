@@ -78,7 +78,7 @@ GIT_SPLIT = {"push", "fetch", "pull", "ls-remote", "clone"}
 GIT_OPTION_OPERANDS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}
 # Commands that run code in this shell which may hold pipelines of its own, and the grammar words
 # that show up as a command name when the parser misreads `! { …; }` or `time for …; do …; done`.
-UNSEEN_CODE = {"eval", "source", ".", "trap", "builtin"} | set(
+UNSEEN_CODE = {"eval", "source", ".", "trap", "builtin", "alias"} | set(
     "! { } if then elif else fi for while until do done select function".split()
 )
 # Commits and tags must stay signed; a signing failure is reported, never bypassed.
@@ -158,17 +158,17 @@ PYTHON_MODULES = {"pytest": True, "unittest": True, "mypy": False, "ruff": False
 # Launchers whose next non-option word is the real command; RUNNERS need `run` first.
 LAUNCHERS = {"time", "timeout", "npx", "bunx", "pnpx", "aubx"}
 RUNNERS = {"uv", "poetry", "pipenv"}
+TIME_OPTION = re.compile(r"-(?:[plhavq]+|[plhavq]*[of](.*))", re.DOTALL)
 PAGERS = {"tail", "head", "grep", "rg"}
 # The arguments of a tail that reads all of its input and no file: counts only.
 TAIL_COUNTS = re.compile(
     r"(?:(?:-[nc] ?[+-]?[1-9]\d*|-[1-9]\d*|--(?:lines|bytes)[= ][+-]?[1-9]\d*)(?: |$))*"
 )
 MASKERS = {"echo", "printf", "true", ":", "pwd", "date", "cat", "ls"}
-# Text that reads, lists or changes the option (or exports it): with `set -o pipefail;` in front
-# it would do something else.
-OPTION_STATE = re.compile(
-    rb"pipe_?fail|shellopts|\bset\s+[-+]o\s*(?:[;&|)\n]|$)", re.IGNORECASE
-)
+OPTION_COMMANDS = {"set", "setopt", "unsetopt", "shopt"}
+# Text that reads or changes the option (or exports it): with `set -o pipefail;` in front it would
+# do something else. Commands that list the options are found by lists_options.
+OPTION_STATE = re.compile(rb"pipe_?fail|shellopts", re.IGNORECASE)
 # Reading these after a pipeline reports every stage, as pipefail does.
 PIPE_STATUS = {"PIPESTATUS", "pipestatus"}
 # tree-sitter-bash 0.25.1 (grammar) rejects these valid forms; most refused transcript commands
@@ -380,21 +380,23 @@ def executable(words):
 
 def time_end(words, index):
     """Where the command behind `time` starts, or None at an option this does not know:
-    -p -l -h -a -v -q, -o/-f with a value, GNU time's long ones, and NAME=value words."""
+    -p -l -h -a -v -q, -o/-f with a value (also clustered or attached), GNU time's long ones, and
+    NAME=value words."""
     while index < len(words):
         value = words[index]
         if value is None:
             return None
         if value == "--":
             return index + 1
-        if value in {"-p", "-l", "-h", "-a", "-v", "-q"}:
-            index += 1
-        elif value in {"-o", "-f", "--output", "--format"}:
+        if value in {"--output", "--format"}:
             index += 2
         elif value.startswith("--"):
             index += 1
         elif value.startswith("-"):
-            return None
+            option = TIME_OPTION.fullmatch(value)
+            if option is None:
+                return None
+            index += 2 if option[1] == "" else 1
         elif "=" in value:
             index += 1  # NAME=value, as env takes it
         else:
@@ -884,11 +886,10 @@ class Classifier:
                 for a, b in itertools.pairwise(node.children)
             ):
                 raise Deny(JOINED_LINES)
-        if node.type == "function_definition" and any(
-            c.type == "word" and source[c.start_byte : c.end_byte] == b"grep"
-            for c in node.children[:2]
-        ):
-            self.defines_grep = True
+        if node.type == "function_definition":
+            defined = {source[c.start_byte : c.end_byte] for c in node.children[:2]}
+            self.defines_grep |= b"grep" in defined
+            self.unseen_code |= b"tail" in defined and not self.nesting
         if node.type == "heredoc_redirect":
             self.heredoc_redirect(node, source)
         if node.type == "command":
@@ -972,9 +973,11 @@ class Classifier:
             self.pipefail[-1] = True
         elif pipefail_off(name, operands):
             self.pipefail[-1] = self.reads_stages[-1]
-        info.shellopt = name in {"set", "setopt", "shopt"}
-        info.errexit = errexit_state(operands) if name == "set" else None
-        if name in UNSEEN_CODE and not self.nesting:
+        info.shellopt = name in OPTION_COMMANDS
+        info.errexit = errexit_state(name, operands) if info.shellopt else None
+        if not self.nesting and (
+            name in UNSEEN_CODE or info.shellopt and lists_options(name, operands)
+        ):
             self.unseen_code = True
         if words[offset - 1 : offset] == [APPLE_DIFF] and any(
             child.type == "process_substitution"
@@ -1144,14 +1147,34 @@ def branch_lasts(node, named):
     return ([then_last] if then_last is not None else []) + lasts
 
 
-def errexit_state(operands):
-    """Whether the words of a `set` leave errexit on (True), off (False) or alone (None)."""
-    state = None
-    for option, value in itertools.zip_longest(operands, operands[1:]):
-        if option is not None and re.match(r"[-+][A-Za-z]", option):
-            if "e" in option or "o" in option and value == "errexit":
-                state = option[0] == "-"
+def errexit_state(name, operands):
+    """Whether an option command leaves errexit on (True), alone (None) or off (False, also when a
+    word is not known). Only `set` is read as turning it on."""
+    if name != "set":
+        named = any(w is None or "errexit" in w.lower().replace("_", "") for w in operands)
+        return False if named else None
+    state, words = None, iter(operands)
+    for option in words:
+        if option is None:
+            return False
+        if not re.fullmatch(r"[-+][A-Za-z]+", option):
+            break  # `--` or the first positional argument
+        values = [next(words, "") for letter in option if letter == "o"]
+        if None in values:
+            return False
+        if "e" in option or "errexit" in values:
+            state = option[0] == "-"
     return state
+
+
+def lists_options(name, operands):
+    """Whether an option command may print the options, or change one this cannot name."""
+    if not operands or None in operands:
+        return True
+    if name == "shopt":
+        # Without -s or -u it only reports.
+        return not any(re.fullmatch(r"-[a-z]*[su][a-z]*", w) for w in operands)
+    return name == "set" and re.fullmatch(r"[-+][A-Za-z]*o", operands[-1]) is not None
 
 
 def pipefail_on(name, operands):
