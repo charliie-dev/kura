@@ -138,7 +138,7 @@ agent 接著二選一：用現有工具與授權當場查證或收尾，或在�
    |                  | env FINISH_GATE_TOTAL_CAP（0 等於不擋） |
    狀態：<state>/finish-gate/<session>.json（本輪列過的句子鍵與擋的次數）。新一輪沒被擋就刪除，
    超過 STALE 秒沒動的狀態檔與寫到一半的暫存檔，由之後每一輪的第一次結束清掉（不論那次有沒有
-   擋，一次最多看 500 個檔）。只觀察模式不存狀態，同一輪每次結束都各記一行 would-block。
+   擋，一次最多看 500 個檔）。只觀察模式不用狀態與上限，同一輪每次結束都各記一行 would-block。
    log 只寫自己擁有的一般檔：不跟 symlink、不寫有其他 hard link 的檔、遇到 FIFO 不等；已經存在
    而權限寬於 0600 的 log 先收緊再寫。超過 LOG_LIMIT 時把它改名成 log.jsonl.1（只留這一代，
    原有的 log.jsonl.1 被取代）再從新檔寫起。
@@ -934,6 +934,8 @@ def decide(payload: dict, mode: str, session: str) -> dict:
     out["more"] = max(0, len(flagged) - MAX_ITEMS)
     if not flagged:
         return out
+    if mode != "block":
+        return {**out, "action": "would-block"}
     st: dict | None = {"seen": [], "blocks": 0}
     if payload.get("stop_hook_active"):
         st = load_state(session)
@@ -945,8 +947,6 @@ def decide(payload: dict, mode: str, session: str) -> dict:
         return {**out, "action": "release-seen"}
     if st["blocks"] >= _int_env("FINISH_GATE_TOTAL_CAP", TOTAL_CAP):
         return {**out, "action": "release-cap"}
-    if mode != "block":
-        return {**out, "action": "would-block"}
     listed = new[:MAX_ITEMS]
     state = {"seen": (st["seen"] + [f["key"] for f in listed])[-MAX_SEEN:], "blocks": st["blocks"] + 1}
     return {**out, "action": "block", "items": listed, "more": len(new) - len(listed), "state": state}

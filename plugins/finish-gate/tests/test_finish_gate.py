@@ -1567,6 +1567,9 @@ class Lifecycle(Base):
                 self.assertEqual(self.last()["mode"], "log")
                 self.assertEqual(self.last()["items"], [BAD])
         self.assertFalse((self.gate / "s1.json").exists())
+        # what would be blocked is logged whatever the cap
+        self.assertIsNone(self.stop(BAD, env={"FINISH_GATE_MODE": None, "FINISH_GATE_TOTAL_CAP": "0"}))
+        self.assertEqual(self.last()["action"], "would-block")
 
     def test_observe_only_keeps_no_state_between_stops(self):
         log = {"FINISH_GATE_MODE": "log"}
