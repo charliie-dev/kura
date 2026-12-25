@@ -521,9 +521,9 @@ class Gate(unittest.TestCase):
         self.assertPasses(comment.format("EOF", "\\`code\\` costs \\$5, 100%"))
         self.assertAsks(comment.format("EOF", "$(cat body.md)"), "acme-internal")
         self.assertAsks("B=internal; " + comment.format("EOF", "acme-$B"), "acme-internal")
-        self.assertAsks("B=acme-internal; " + comment.format("EOF", "$B"), "acme-internal")
-        self.assertPasses("B=plain; " + comment.format("EOF", "$B"))
-        self.assertDenied("B=plain; " + comment.format("EOF", "$BODY then ${B}"), "查不出內容")
+        self.assertAsks("B=acme-internal; " + comment.format("EOF", "  $B"), "acme-internal")
+        self.assertPasses("B=plain; " + comment.format("EOF", "  $B"))
+        self.assertDenied("B=plain; " + comment.format("EOF", "  $BODY then ${B}"), "查不出內容")
         self.assertAsks("B=internal; " + comment.format("EOF", "$B at acme-${B}"), "acme-internal")
         self.assertAsks(comment.format("EOF", "acme-\\\ninternal"), "acme-internal")
 

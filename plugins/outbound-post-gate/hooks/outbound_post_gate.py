@@ -479,7 +479,7 @@ class Scan:
         return "".join(out) + self.live(self.between(at, body.end_byte))
 
     def live(self, text: str) -> str:
-        """Heredoc text the grammar gives no node to; it misses backticks and a leading `$VAR`."""
+        """Heredoc text the grammar gives no node to; it misses backticks and a `$VAR` behind leading blanks."""
 
         def expand(match) -> str:
             escaped, name = match.group(1), match.group(2) or match.group(3)
