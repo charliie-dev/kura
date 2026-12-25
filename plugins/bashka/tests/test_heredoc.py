@@ -1,4 +1,5 @@
-"""Here-documents the parser and the shell would end at different lines are denied.
+"""Here-documents the parser and the shell would end at different lines are denied; heredoc data
+is never edited.
 
 Run: python3 -IS plugins/bashka/tests/test_heredoc.py
 """
@@ -72,6 +73,22 @@ class Heredoc(Fixture):
         ):
             with self.subTest(command=command):
                 self.assertIsNone(self.out(command), command)
+
+    def test_heredoc_data_is_never_edited_but_a_grep_after_it_is(self):
+        for command in (
+            "cat <<EOF\n$(grep -r x .)\nEOF",
+            "cat <<EOF\n`grep -r x .`\nEOF",
+            "cat <<'EOF'\ngrep -r x .\nEOF",
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(self.out(command))
+        for quote in ("", "'", '"'):
+            command = f"python3 - <<{quote}EOF{quote}\nprint(1)\nEOF\ngrep -rn x src/"
+            with self.subTest(quote=quote):
+                self.assertEqual(
+                    self.out(command)["updatedInput"]["command"],
+                    f"python3 - <<{quote}EOF{quote}\nprint(1)\nEOF\ncommand grep -rn x src/",
+                )
 
 
 if __name__ == "__main__":

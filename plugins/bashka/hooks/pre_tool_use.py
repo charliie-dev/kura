@@ -1,9 +1,46 @@
-"""Bounded, side-effect-free classification of visible network-to-shell forms."""
+"""Bounded, side-effect-free classification of visible network-to-shell forms.
+
+Threat model: an honest agent that drifts (pipes a test into tail, writes under /tmp), not an
+adversary. The classification is of shell text parsed by tree-sitter-bash; it does not promise
+complete shell semantics, and it also stops text that only talks about a command. Under Claude
+Code (not for a Monitor command, not for other agents) two rewrites replace a deny or a quirk, never
+an approval: the hook returns no `allow`, and the rewritten call goes through the normal permission
+flow. Only the command field changes, and every rewritten text is classified again.
+- A bare recursive `grep` this shell runs becomes `command grep`; it is never denied. Not edited:
+  heredoc bodies, strings, code for another shell or `eval`, `a | time grep`, an external `time`,
+  a command that defines a `grep` function.
+- `set -o pipefail; ` is put in front when hidden exit statuses are the only issue, no code this
+  does not see runs at the top level (UNSEEN_CODE), pipefail is not turned off, the first stage is
+  the check itself, and either every pipeline is a check followed only by `tail` stages, or the
+  command has one two-stage pipeline (a check and another pager) that is the last thing it does.
+  Everything else keeps the deny. Without `set -e` the prefix does not make a failing check stop
+  later statements.
+
+Surface:
+- Locked: this file, its tests and plugin.toml (kura repository).
+- Editable: the Bash `tool_input.command`; a rewrite changes only that field.
+- Append-only: none (no state or log).
+- Human-controlled: plugin install and enable, the sandbox setting, the signing agent.
+Lifecycle: bootstrap by installing the plugin and `--setup-pydeps`; update by a kura PR and a
+plugin update; recovery by disabling the plugin (the guard fails closed while pydeps are missing).
+
+Bypasses and where they stop:
+| Bypass | Stopped by |
+| pipefail turned off, or `eval`, `source`, `trap` in the command | no prefix: the deny stays |
+| a pager other than `tail` whose status something reads, a guard or loop before the pipe | outside both lists: the deny stays |
+| other issue in the same command (`; echo`, `|| true`, nested `bash -c`) | the rewritten text is classified again |
+| a heredoc the parser and the shell end at different lines (`<<EOF;`, a body ending in `$`) | `verify_heredocs` line scan: HEREDOC_MISMATCH deny |
+| `time git commit --no-gpg-sign`, `time curl …` piped into a shell | `time` is unwrapped like env and sudo |
+| a second hook also rewriting the command | out of this hook's reach: the last finisher wins, so only one hook may rewrite |
+| a project settings file or a `cd` hiding the sandbox setting | settings are searched from CLAUDE_PROJECT_DIR and the payload cwd up to the repository root (first `.git`), the worktree's main checkout and the managed files; any file enabling counts, no project file can turn the rules off; `--settings`, MDM and server-managed settings are invisible |
+| a line the parser joins to the command or redirect before it | `JOINED_LINES` deny (command, declaration, unset, file redirect) |
+"""
 
 import time
 
 STARTED = time.monotonic()
 
+import glob
 import itertools
 import json
 import os
@@ -39,11 +76,21 @@ TMP_LAST_ARGUMENT = {"cp", "mv", "install", "ln"}
 # (trailing-* prefix patterns); pipes, lists, heredocs and wrappers keep it sandboxed.
 GIT_SPLIT = {"push", "fetch", "pull", "ls-remote", "clone"}
 GIT_OPTION_OPERANDS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}
+# Commands that run code in this shell which may hold pipelines of its own, and the grammar words
+# that show up as a command name when the parser misreads `! { …; }` or `time for …; do …; done`.
+UNSEEN_CODE = {"eval", "source", ".", "trap", "builtin"} | set(
+    "! { } if then elif else fi for while until do done select function".split()
+)
 # Commits and tags must stay signed; a signing failure is reported, never bypassed.
 GIT_SIGN_KEYS = {"commit.gpgsign", "tag.gpgsign"}
 GIT_FALSE = {"false", "no", "off", "0", ""}
 GIT_NO_SIGN_FLAGS = {"--no-gpg-sign", "--no-sign"}
 GIT_CONFIG_UNSET = {"--unset", "--unset-all", "unset"}
+# Claude Code's Bash tool replaces a bare `grep` with an ugrep shim that passes --ignore-files and
+# silently skips files in a recursive search; `command grep` reaches the real grep.
+RECURSIVE_FLAG = re.compile(
+    r"^(?:-[A-Za-z0-9]*[rR][A-Za-z0-9]*|--recursive|--dereference-recursive)$"
+)
 SIGNING_AGENT = "gui/$(id -u)/org.nix-community.home.ssh-signing-agent"
 PARSE_FAILURE = "shell syntax could not be parsed completely"
 # tree-sitter-bash 0.25.1 can drop the newline after a pipeline of three or more stages and read
@@ -112,6 +159,10 @@ PYTHON_MODULES = {"pytest": True, "unittest": True, "mypy": False, "ruff": False
 LAUNCHERS = {"time", "timeout", "npx", "bunx", "pnpx", "aubx"}
 RUNNERS = {"uv", "poetry", "pipenv"}
 PAGERS = {"tail", "head", "grep", "rg"}
+# The arguments of a tail that reads all of its input and no file: counts only.
+TAIL_COUNTS = re.compile(
+    r"(?:(?:-[nc] ?[+-]?[1-9]\d*|-[1-9]\d*|--(?:lines|bytes)[= ][+-]?[1-9]\d*)(?: |$))*"
+)
 MASKERS = {"echo", "printf", "true", ":", "pwd", "date", "cat", "ls"}
 # Reading these after a pipeline reports every stage, as pipefail does.
 PIPE_STATUS = {"PIPESTATUS", "pipestatus"}
@@ -180,14 +231,19 @@ class Info:
     network: bool = False
     sink: bool = False
     literal: str | None = None
+    # The text of a number. It is no literal: the value in `nix -j 8 build` would pass for the
+    # subcommand.
+    number: str | None = None
     static_unknown: bool = False
     # Set on a command (and copied to a redirected statement around it).
     check: str | None = None
     test: bool = False
     pager: str | None = None
+    drains: bool = False  # a tail that reads all of its input and no file
     masker: bool = False
     noop: bool = False
     errexit: bool = False
+    shellopt: bool = False  # set, setopt or shopt
     # Anywhere below: reads $? or PIPESTATUS.
     reads_status: bool = False
 
@@ -309,7 +365,7 @@ def executable(words):
         if name == "time":
             end = time_end(words, index)
             if end is None:
-                # An option not understood: classify as `time` itself.
+                # An option not understood: classify as `time` itself, as before.
                 return name, index
             index = end
             continue
@@ -443,6 +499,36 @@ def check_kind(name, operands):
     return None
 
 
+def time_is_reserved(node):
+    """Whether the `time` starting this command is the shell's reserved word: unquoted, no
+    assignment before it, first in the pipeline's first stage."""
+    first = node.children[0] if node.children else None
+    if (
+        first is None
+        or first.type != "command_name"
+        or first.end_byte - first.start_byte != 4
+    ):
+        return False
+    unit, parent = node, node.parent
+    if (
+        parent is not None
+        and parent.type == "redirected_statement"
+        and parent.child_by_field_name("body") == node
+    ):
+        unit, parent = parent, parent.parent
+    return not (
+        parent is not None and parent.type == "pipeline" and parent.named_children[0] != unit
+    )
+
+
+def bare_recursive_grep(words):
+    """Whether these words are a `grep` call that carries a recursive flag."""
+    return words[:1] == ["grep"] and any(
+        w is not None and RECURSIVE_FLAG.match(w)
+        for w in itertools.takewhile(lambda w: w != "--", words[1:])
+    )
+
+
 def shell_code(arguments):
     index = 0
     command_mode = False
@@ -527,7 +613,6 @@ class Heredoc:
     end_row: int | None  # where the parser ended it
     body: tuple  # byte range of the parser's body
     quoted: bool  # any quoting character in the word
-    partial: bool  # quoted, but not as one whole 'word' or "word"
 
 
 def heredoc_delimiter(word):
@@ -554,7 +639,8 @@ def heredoc_delimiter(word):
 
 def verify_heredocs(records, source):
     """Find each here-document's terminator by scanning lines (the shell's rule: a line that is
-    exactly the delimiter, leading tabs allowed with <<-) and require the parser to agree."""
+    exactly the delimiter, leading tabs allowed with <<-) and require the parser to agree.
+    Returns (record, terminator row) pairs."""
     lines = source.split(b"\n")
     ends = []  # (record, terminator line)
     for record in sorted(records, key=lambda r: r.start):
@@ -587,23 +673,41 @@ def verify_heredocs(records, source):
         if not record.quoted and (len(last) - len(last.rstrip(b"\\"))) % 2:
             raise Deny(HEREDOC_MISMATCH)
         ends.append((record, terminator))
+    return ends
 
 
 class Classifier:
-    def __init__(self, parser, budget):
+    def __init__(self, parser, budget, sandbox=True):
         self.parser = parser
         self.budget = budget
+        # Whether the forms that fail only inside the Claude Code sandbox are policy issues.
+        self.sandbox = sandbox
         self.sandbox_issues = []
-        self.git_ops = []
-        self.nesting = 0
+        # Byte edits (start, end, text) of the top-level source: each bare recursive grep.
+        self.rewrites = []
+        self.defines_grep = False
+        self.pipefail_turned_off = False
+        # Whether code this does not see (UNSEEN_CODE) runs at the top level.
+        self.unseen_code = False
+        # The top-level pipelines (node, stage infos), for the pipefail prefix.
+        self.pipelines = []
         # One list of heredoc records per source being parsed.
         self.heredoc_records = []
-        # One entry per source being parsed: whether it mentions pipefail or PIPESTATUS.
+        self.git_ops = []
+        self.nesting = 0
+        # One entry per source being parsed: whether pipefail is on or PIPESTATUS is read, and
+        # whether PIPESTATUS is read.
         self.pipefail = []
+        self.reads_stages = []
 
     def sandbox_issue(self, issue):
         if issue not in self.sandbox_issues:
             self.sandbox_issues.append(issue)
+
+    def sandbox_rule(self, issue):
+        """An issue that exists only because the form fails inside the Claude Code sandbox."""
+        if self.sandbox:
+            self.sandbox_issue(issue)
 
     def check_git(self, root):
         """Listed git operations must be the whole command to match excludedCommands."""
@@ -624,7 +728,7 @@ class Classifier:
             standalone = nesting == 0 and plain and body == node
         if not standalone:
             for _, op, _, _ in self.git_ops:
-                self.sandbox_issue(f"git {op} inside a compound or wrapped command")
+                self.sandbox_rule(f"git {op} inside a compound or wrapped command")
 
     def parse(self, source, nested=False, pipefail=False):
         self.budget.source(source, nested)
@@ -639,23 +743,66 @@ class Classifier:
             raise Deny(PARSE_FAILURE)
         # `set -o pipefail` turns it on when its command is visited, in source order;
         # `bash -o pipefail -c code` starts the code with it on.
-        self.pipefail.append(pipefail or reads_pipe_status(tree.root_node, source))
+        self.reads_stages.append(reads_pipe_status(tree.root_node, source))
+        self.pipefail.append(pipefail or self.reads_stages[-1])
         self.heredoc_records.append([])
         try:
             info = self.visit(tree.root_node, source, 0)
         finally:
             self.pipefail.pop()
+            self.reads_stages.pop()
             records = self.heredoc_records.pop()
-        verify_heredocs(records, source)
+        heredocs = verify_heredocs(records, source)
         if not nested:
             self.check_git(tree.root_node)
+            self.settle_rewrites(heredocs, source)
         return info
+
+    def settle_rewrites(self, heredocs, source):
+        """A function named grep in the command makes a bare grep that function: leave it.
+        Heredoc data is never edited: nothing on the lines between a heredoc and its terminator
+        is, whatever the parser made of them."""
+        if self.defines_grep:
+            self.rewrites = []
+            return
+        lengths = (len(line) + 1 for line in source.split(b"\n"))
+        starts = list(itertools.accumulate(lengths, initial=0))
+        self.rewrites = [
+            edit
+            for edit in self.rewrites
+            if not any(starts[r.row + 1] <= edit[0] < starts[end] for r, end in heredocs)
+        ]
+
+    def prefix_allowed(self):
+        """Whether `set -o pipefail;` only makes a check's failure visible: no unseen code,
+        pipefail not turned off, the check itself as the first stage, and either every pipeline is
+        a check followed only by `tail` stages that take counts and no file (they read everything
+        and return 0, so the status becomes the check's), or the command has exactly one pipeline,
+        of two stages, that is the last thing it does (a pager that stops early then shows as 141
+        or 120)."""
+        if self.unseen_code or self.pipefail_turned_off:
+            return False
+        if not all(lone_command(node.children[0]) for node, _ in self.pipelines):
+            return False
+        if all(
+            stages[0].check and all(i.drains for i in stages[1:])
+            for _, stages in self.pipelines
+        ):
+            return True
+        if len(self.pipelines) == 1:
+            node, stages = self.pipelines[0]
+            return len(stages) == 2 and last_thing(node)
+        return False
 
     def visit(self, node, source, depth):
         self.budget.node(depth)
+        pipefail = self.pipefail[-1]
         children = [
             (child, self.visit(child, source, depth + 1)) for child in node.children
         ]
+        if node.type in {"subshell", "command_substitution"}:
+            # Turned off in a child shell, it is still on in this one.
+            self.pipefail[-1] |= pipefail
         named = [(child, info) for child, info in children if child.is_named]
         text = source[node.start_byte : node.end_byte].decode("utf-8")
         info = Info(
@@ -667,6 +814,7 @@ class Classifier:
             or any(i.reads_status for _, i in named),
         )
         info.literal = static_word(node.type, text, named)
+        info.number = text if node.type == "number" else None
         if node.type in {"program", "compound_statement", "subshell", "do_group"}:
             self.sequence(named)
         if node.type == "list":
@@ -699,13 +847,13 @@ class Classifier:
             if carrier is not None:
                 info.check, info.test = carrier.check, carrier.test
         if node.type == "process_substitution" and text.startswith(">("):
-            self.sandbox_issue("output process substitution >(...)")
+            self.sandbox_rule("output process substitution >(...)")
         if node.type == "file_redirect":
             operator = next((c.type for c in node.children if not c.is_named), None)
             if operator in WRITE_REDIRECTS and any(
                 shared_tmp(i.literal) for c, i in named if c.type != "file_descriptor"
             ):
-                self.sandbox_issue("a redirect that writes under /tmp")
+                self.sandbox_rule("a redirect that writes under /tmp")
         if node.type in {
             "command",
             "declaration_command",
@@ -725,6 +873,11 @@ class Classifier:
                 for a, b in itertools.pairwise(node.children)
             ):
                 raise Deny(JOINED_LINES)
+        if node.type == "function_definition" and any(
+            c.type == "word" and source[c.start_byte : c.end_byte] == b"grep"
+            for c in node.children[:2]
+        ):
+            self.defines_grep = True
         if node.type == "heredoc_redirect":
             self.heredoc_redirect(node, source)
         if node.type == "command":
@@ -734,6 +887,8 @@ class Classifier:
             self.masked_pipeline(named)
             # The last stage's status, or with pipefail any stage's.
             stages = [i for _, i in named]
+            if self.nesting == 0 and stages:
+                self.pipelines.append((node, stages))
             carrier = stages[-1] if stages and stages[-1].check else None
             if carrier is None and self.pipefail[-1]:
                 carrier = next((i for i in stages if i.check), None)
@@ -760,6 +915,9 @@ class Classifier:
             child.id: node.field_name_for_child(i)
             for i, child in enumerate(node.children)
         }
+        argument_nodes = [
+            child for child, _ in children if fields[child.id] in {"name", "argument"}
+        ]
         arguments = [
             value
             for child, value in children
@@ -793,10 +951,18 @@ class Classifier:
         if kind is not None:
             info.check, info.test = kind
         info.pager = name if name in PAGERS else None
+        counts = [value.literal or value.number for value in arguments[offset:]]
+        info.drains = name == "tail" and None not in counts and bool(
+            TAIL_COUNTS.fullmatch(" ".join(counts))
+        )
         info.masker = name in MASKERS
         info.noop = name in {"true", ":"} and not operands
         if pipefail_on(name, operands):
             self.pipefail[-1] = True
+        elif pipefail_off(name, operands):
+            self.pipefail[-1] = self.reads_stages[-1]
+            self.pipefail_turned_off = True
+        info.shellopt = name in {"set", "setopt", "shopt"}
         info.errexit = name == "set" and any(
             w is not None
             and (
@@ -805,16 +971,28 @@ class Classifier:
             )
             for w in operands
         )
+        if name in UNSEEN_CODE and not self.nesting:
+            self.unseen_code = True
         if words[offset - 1 : offset] == [APPLE_DIFF] and any(
             child.type == "process_substitution"
             for child, _ in children
             if fields[child.id] == "argument"
         ):
-            self.sandbox_issue(f"{APPLE_DIFF} with <(...) operands")
+            self.sandbox_rule(f"{APPLE_DIFF} with <(...) operands")
         if (name in TMP_ANY_ARGUMENT and any(map(shared_tmp, operands))) or (
             name in TMP_LAST_ARGUMENT and operands and shared_tmp(operands[-1])
         ):
-            self.sandbox_issue(f"{name} writing under /tmp")
+            self.sandbox_rule(f"{name} writing under /tmp")
+        # A bare recursive grep this shell runs, also behind the reserved word `time`, its options
+        # and NAME=value words, becomes `command grep`. Code handed to another shell is not edited.
+        at = 0
+        if words[:1] == ["time"] and time_is_reserved(node):
+            at = 1
+            while at < len(words) and words[at] and (words[at].startswith("-") or "=" in words[at]):
+                at += 1
+        if not self.nesting and bare_recursive_grep(words[at:]):
+            target = argument_nodes[at]
+            self.rewrites.append((target.start_byte, target.end_byte, b"command grep"))
         unsigned = git_unsigned(operands) if name == "git" else None
         if unsigned is not None:
             self.sandbox_issue(f"signing disabled with {unsigned}")
@@ -840,8 +1018,6 @@ class Classifier:
                 end_row=end.start_point[0] if end is not None else None,
                 body=(body.start_byte, body.end_byte) if body is not None else (0, 0),
                 quoted=bool(set(word) & set(b"'\"\\")),
-                partial=bool(set(word) & set(b"'\"\\"))
-                and not re.fullmatch(rb"""'[^'"\\]*'|"[^'"\\]*\"""", word),
             )
         )
 
@@ -876,8 +1052,12 @@ class Classifier:
     def sequence(self, children):
         """`check; echo …` ends with the output command's status, unless set -e is first."""
         statements = [(c, i) for c, i in children if c.type != "comment"]
-        if statements and statements[0][1].errexit:
-            return
+        # set -e among the leading set/setopt/shopt statements covers everything after them.
+        for _, leading in statements:
+            if not leading.shellopt:
+                break
+            if leading.errexit:
+                return
         for (node, info), (_, after) in itertools.pairwise(statements):
             if (
                 node.type != "function_definition"
@@ -975,6 +1155,69 @@ def pipefail_on(name, operands):
     )
 
 
+def lone_command(stage):
+    """Whether a pipeline's first stage is one simple command, alone in its group if it has one:
+    the status of a list, loop or branch may be a guard's. tree-sitter hangs the redirect of
+    `cd x && pytest 2>&1 | tail` on the whole list, of which only the last command is the stage."""
+    grouped = False
+    while stage is not None and stage.type != "command":
+        if stage.type == "redirected_statement":
+            stage = stage.child_by_field_name("body")
+        elif stage.type == "list" and not grouped:
+            stage = stage.named_children[-1]
+        elif stage.type in {"subshell", "compound_statement"} and len(stage.named_children) == 1:
+            grouped, stage = True, stage.named_children[0]
+        else:
+            return False
+    return stage is not None
+
+
+def last_thing(node):
+    """Whether the pipeline is the last thing the command does: only program, list and
+    redirected_statement above it, last child each time, and not in the background."""
+    child = node
+    while True:
+        parent = child.parent
+        if parent is None or (child.next_sibling is not None and child.next_sibling.type == "&"):
+            return False
+        if parent.type == "redirected_statement":
+            pass
+        elif parent.type in {"program", "list"}:
+            if child != [c for c in parent.named_children if c.type != "comment"][-1]:
+                return False
+        else:
+            return False
+        if parent.type == "program":
+            return True
+        child = parent
+
+
+def pipefail_off(name, operands):
+    """set +o pipefail (any clustering, `+eo`), shopt -u -o pipefail (`-uo`, `-ou`, `-u -o`),
+    unsetopt pipefail, setopt nopipefail / no_pipefail. A rewrite that prefixes `set -o pipefail;`
+    must not be made when the command turns it off anywhere."""
+    words = [w for w in operands if w is not None]
+    normal = [w.lower().replace("_", "") for w in words]
+    if name == "unsetopt":
+        return "pipefail" in normal
+    if name == "setopt":
+        return "nopipefail" in normal
+    if name == "shopt":
+        clusters = [w[1:] for w in words if w.startswith("-") and not w.startswith("--")]
+        return (
+            "pipefail" in words
+            and any("u" in c for c in clusters)
+            and any("o" in c for c in clusters)
+        )
+    return name == "set" and any(
+        word == "pipefail"
+        and option is not None
+        and option.startswith("+")
+        and option.endswith("o")
+        for option, word in itertools.pairwise(operands)
+    )
+
+
 def reads_pipe_status(root, source):
     """Whether the code reads PIPESTATUS (bash) or pipestatus (zsh) anywhere."""
     stack = [root]
@@ -987,6 +1230,121 @@ def reads_pipe_status(root, source):
         ):
             return True
         stack.extend(node.children)
+    return False
+
+
+def running_under_claude(env=os.environ):
+    """Same order as lib/run.py detect_agent: only Claude Code sets none of the other markers."""
+    named = env.get("KURA_AGENT", "").strip().lower()
+    if named in {"claude", "codex", "grok", "pi"}:
+        return named == "claude"
+    return not (env.get("GROK_PLUGIN_ROOT") or env.get("PLUGIN_ROOT"))
+
+
+def project_dirs(cwd, env):
+    """Where Claude Code reads project settings for this call: for CLAUDE_PROJECT_DIR and the
+    payload cwd (each as given and as a real path), the directory itself and its ancestors up to
+    the first one holding a `.git` entry (inclusive); with no `.git` up to the filesystem root only
+    the start directory counts. When that `.git` is a file (a worktree) the main checkout it
+    points to counts too. None when a `.git` file cannot be followed."""
+    found = []
+
+    def add(path):
+        if path not in found:
+            found.append(path)
+
+    starts = [d for d in (env.get("CLAUDE_PROJECT_DIR"), cwd) if isinstance(d, str) and d]
+    for start in starts:
+        for path in {os.path.abspath(start), os.path.realpath(start)}:
+            chain = [path]
+            while os.path.dirname(chain[-1]) != chain[-1]:
+                chain.append(os.path.dirname(chain[-1]))
+            for index, directory in enumerate(chain):
+                marker = os.path.join(directory, ".git")
+                if not os.path.lexists(marker):
+                    continue
+                for kept in chain[: index + 1]:
+                    add(kept)
+                if os.path.isfile(marker):
+                    main = main_checkout(marker)
+                    if main is None:
+                        return None
+                    add(main)
+                break
+            else:
+                add(path)
+    return found
+
+
+def main_checkout(marker):
+    """The main checkout a worktree's `.git` file points to, or None if it cannot be followed."""
+    try:
+        with open(marker, encoding="utf-8") as handle:
+            line = handle.readline().strip()
+        if not line.startswith("gitdir:"):
+            return None
+        base = os.path.dirname(marker)
+        gitdir = os.path.join(base, line.split(":", 1)[1].strip())
+        common = os.path.join(gitdir, "commondir")
+        if os.path.isfile(common):
+            with open(common, encoding="utf-8") as handle:
+                gitdir = os.path.join(gitdir, handle.readline().strip())
+        return os.path.dirname(os.path.normpath(gitdir))
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def managed_settings(env):
+    """Managed settings files: macOS and Linux locations, or KURA_MANAGED_SETTINGS_DIR (a
+    directory laid out the same way) when set, which tests use to stay hermetic."""
+    bases = [env["KURA_MANAGED_SETTINGS_DIR"]] if env.get("KURA_MANAGED_SETTINGS_DIR") else [
+        "/Library/Application Support/ClaudeCode",
+        "/etc/claude-code",
+    ]
+    files = []
+    for base in bases:
+        files.append(os.path.join(base, "managed-settings.json"))
+        files += sorted(glob.glob(os.path.join(glob.escape(base), "managed-settings.d", "*.json")))
+    return files
+
+
+def sandbox_enabled(cwd=None, env=os.environ):
+    """Whether any Claude Code settings file says `sandbox.enabled` is true: the user settings
+    ($CLAUDE_CONFIG_DIR/settings.json, else ~/.claude/settings.json), the managed settings files
+    and, in every directory from project_dirs, .claude/settings.json and
+    .claude/settings.local.json. A file that exists but cannot be read or parsed, a malformed
+    sandbox value or an `enabled` other than false counts as enabled, and so does a worktree
+    `.git` file that cannot be followed. A higher-priority `enabled: false` does not turn it off:
+    the conservative direction. `--settings`, MDM and server-managed settings cannot be seen."""
+    config = env.get("CLAUDE_CONFIG_DIR") or os.path.join(
+        os.path.expanduser("~"), ".claude"
+    )
+    dirs = project_dirs(cwd, env)
+    if dirs is None:
+        return True
+    paths = [os.path.join(config, "settings.json"), *managed_settings(env)]
+    for directory in dirs:
+        paths += [
+            os.path.join(directory, ".claude", "settings.json"),
+            os.path.join(directory, ".claude", "settings.local.json"),
+        ]
+    for path in paths:
+        try:
+            with open(path, "rb") as handle:
+                settings = json.loads(handle.read(MAX_BYTES + 1))
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            return True
+        if not isinstance(settings, dict):
+            return True
+        section = settings.get("sandbox")
+        if section is None:
+            continue
+        if not isinstance(section, dict):
+            return True
+        if section.get("enabled", False) is not False:
+            return True
     return False
 
 
@@ -1009,6 +1367,10 @@ def field(payload, snake, camel, default=None):
     return payload.get(snake, payload.get(camel, default))
 
 
+def tool_name(payload):
+    return payload.get("tool_name", payload.get("toolName"))
+
+
 def command_input(payload):
     if not isinstance(payload, dict):
         raise Deny("hook payload must be an object")
@@ -1025,7 +1387,13 @@ def command_input(payload):
     truncated = field(payload, "tool_input_truncated", "toolInputTruncated", False)
     if truncated is not False:
         raise Deny("truncated or invalid tool input")
-    if name not in {"Bash", "run_terminal_command"}:
+    if name == "Monitor":
+        # A Monitor call without a shell command (a WebSocket watch has `ws`) has nothing to check.
+        if not isinstance(tool_input, dict) or not isinstance(
+            tool_input.get("command"), str
+        ):
+            return None
+    elif name not in {"Bash", "run_terminal_command"}:
         if not isinstance(name, str):
             raise Deny("missing tool name")
         return None
@@ -1041,6 +1409,32 @@ def command_input(payload):
 
 def alarm(_signum, _frame):
     raise Deny("handler deadline exceeded")
+
+
+def rewrite(classifier, command, parser, budget, sandbox):
+    """(ok, text): the command with each bare recursive grep as `command grep` and, when a hidden
+    exit status is the only issue, `set -o pipefail; ` in front. text is None when nothing changes;
+    ok is False when the command must be denied as it was. Every rewritten text goes through the
+    whole decision again and must come out clean."""
+    text = command
+    for start, end, new in sorted(classifier.rewrites, reverse=True):
+        text = text[:start] + new + text[end:]
+    issues = classifier.sandbox_issues
+    if issues:
+        if not classifier.prefix_allowed():
+            return False, None
+        text = b"set -o pipefail; " + text
+    if text == command:
+        return True, None
+    budget.bytes = budget.nodes = budget.parses = 0
+    again = Classifier(parser, budget, sandbox)
+    try:
+        again.parse(text)
+    except Deny:
+        return False, None
+    if again.sandbox_issues:
+        return False, None
+    return True, text.decode("utf-8")
 
 
 def emit_deny(reason):
@@ -1110,8 +1504,26 @@ def emit_sandbox_deny(issues):
         )
     emit(
         f"Policy guard: {'; '.join(issues)}. The original command was not run. "
-        f"{' '.join(fixes)} This applies with or without the sandbox."
+        f"{' '.join(fixes)}"
     )
+
+
+def rewrite_output(tool_input, command):
+    """The updatedInput answer as JSON text (valid JSON only), or None if it cannot be made.
+    updatedInput replaces the whole input, so every other field is copied; no permissionDecision:
+    this hook never allows."""
+    try:
+        return json.dumps(
+            {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "updatedInput": {**tool_input, "command": command},
+                }
+            },
+            allow_nan=False,
+        )
+    except (ValueError, TypeError, RecursionError):
+        return None
 
 
 def emit(message):
@@ -1136,6 +1548,7 @@ def main():
     )
     reason = None
     issues = []
+    rewritten = output = None
     try:
         raw = sys.stdin.buffer.read(MAX_BYTES + 1)
         budget.check()
@@ -1151,11 +1564,29 @@ def main():
             import tree_sitter_bash
             from tree_sitter import Language, Parser
 
-            classifier = Classifier(
-                Parser(Language(tree_sitter_bash.language())), budget
+            parser = Parser(Language(tree_sitter_bash.language()))
+            claude = running_under_claude()
+            # Outside Claude Code every form stays denied as before.
+            sandbox = (
+                sandbox_enabled(payload.get("cwd"), os.environ) if claude else True
             )
+            classifier = Classifier(parser, budget, sandbox)
             classifier.parse(command)
             issues = classifier.sandbox_issues
+            # Claude Code gets rewrites, except for a Monitor command (its updatedInput is not
+            # used by this hook): that one gets the denies.
+            if claude and tool_name(payload) != "Monitor":
+                ok, rewritten = rewrite(classifier, command, parser, budget, sandbox)
+                if ok:
+                    issues = []
+                if rewritten is not None:
+                    output = rewrite_output(
+                        field(payload, "tool_input", "toolInput"), rewritten
+                    )
+                    if output is None:
+                        # Cannot be written as JSON: as the original command would have been.
+                        issues = classifier.sandbox_issues
+                        rewritten = None
         budget.check()
     except Deny as error:
         reason = str(error)
@@ -1179,6 +1610,8 @@ def main():
         emit_deny(reason)
     elif issues:
         emit_sandbox_deny(issues)
+    elif rewritten is not None:
+        print(output)
     return 0
 
 

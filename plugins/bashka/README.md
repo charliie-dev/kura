@@ -3,7 +3,8 @@
 Bashka hooks for Claude Code, Codex and Grok Build (ported from the home-manager integration).
 
 The PreToolUse hook denies supported, visible network-to-shell installer calls. It never
-downloads, executes an installer, returns an `allow`, or rewrites tool input from the hook. A
+downloads, executes an installer or returns an `allow`. Under Claude Code it rewrites tool input
+in two cases (see "Rewrites"); under every other agent it only denies or stays silent. A
 denied installer must be explicitly retried through the plugin's fixed runner,
 `<plugin>/bin/agent-run` (the deny message names its absolute path), under the agent's existing
 permissions and sandbox. Only installer denies name that runner; every other deny (parse failure,
@@ -38,7 +39,7 @@ never to choose an execution path.
 
 | Event | Matcher | Gate | Notes |
 |---|---|---|---|
-| `PreToolUse` | `Bash` | security, `--pydeps` | timeout 10, `onFailure: block` |
+| `PreToolUse` | `Bash\|Monitor` | security, `--pydeps` | timeout 10, `onFailure: block` |
 | `PostToolUseFailure` | `Bash` | advisory | timeout 5; steers a failed signing to the user |
 | `PostToolUse` | `Bash` | advisory, `--agents grok` | timeout 5; Grok reports a non-zero shell exit as `PostToolUse` with `toolResult.exit_code`, and Claude must not run it after every successful call |
 
@@ -67,7 +68,9 @@ tree-sitter-bash 0.25.1 can drop the newline after a pipeline of three or more s
 it after a command when the next line starts with a backslash (`\git …`). It then reads the next
 line as more words of the command (or of a redirect ending it), which hides that line's command
 from every rule; the hint says to end the earlier line with `;`. A line of assignments read
-together with the command below it (`A=1 B=2`, newline, `make`) hides nothing and passes. Every
+together with the command below it (`A=1 B=2`, newline, `make`) hides nothing and passes, and so
+does a here-document's own line read together with the first line of its data (a shell's
+here-document is checked line by line all the same). Every
 here-document is also checked by a line scan independent of the parser (plain delimiter word,
 terminator line exactly the delimiter, same end line as the parser, no trailing backslash before
 the terminator in an unquoted body): a disagreement is denied ("the parser and the shell would
@@ -92,17 +95,82 @@ semantics must not be silently changed to Bash. There is no credential isolation
 installer environment remains available. The installed Bashka binary and the `bash` the runner
 resolves are trusted; this does not defend against a malicious process running as the same user.
 
+## Rewrites
+
+Under Claude Code the hook answers two cases for a Bash call with `updatedInput` instead of a deny:
+the output carries the whole tool input with only `command` changed and no `permissionDecision`,
+so the rewritten call still goes through the normal permission flow. Everything else behaves as
+without this feature. Every rewritten text goes through the whole decision again and must come out
+clean, otherwise the original command is judged as it was.
+
+**Recursive grep, never denied.** A bare `grep` with a recursive flag (`-r`, `-R`, combined short
+flags such as `-rnA3`, `--recursive`, `--dereference-recursive`) becomes `command grep` wherever this shell runs it:
+at a command position of the parsed top-level code, inside branches, loops, functions, groups,
+subshells and `$(...)`, and after the reserved word `time` with its options and `NAME=value` words
+when it starts the pipeline. Left alone: heredoc bodies, strings, code handed to another shell
+(`bash -c`, a heredoc fed to a shell) or to `eval`, `a | time grep -r`, an external `time`, a
+command that defines a `grep` function, a Monitor command, and every other agent.
+
+**Pipefail, a closed list.** A test, lint, type-check or build whose exit status is hidden by a pipe
+gets `set -o pipefail; ` in front only when hidden statuses are the sole issue, nothing at the top
+level runs code the hook does not see (`eval`, `source`, `.`, `trap`, `builtin`, or a compound
+command after `!` or `time`, which the parser misreads), pipefail is not turned off anywhere, the
+check itself is the first stage (alone in its group if it has one; a list, loop or branch may end
+with a guard's status), and either
+
+1. every pipeline of the command, substitutions included, is a check followed only by `tail` stages
+   that take counts and no file (such a `tail` reads everything and returns 0, so the pipeline's
+   status becomes the check's and nothing else changes; position does not matter), or
+2. the command has exactly one pipeline, of exactly two stages (a check and another pager such as
+   `head`, `grep`, `rg`), and it is the last thing the command does: only the program, `&&`/`||`
+   lists and redirections above it, last in each, not in the background.
+
+Everything else keeps the deny, as on `main`. What the prefix does not do is the same as after a
+resend with pipefail:
+
+- Without `set -e` a failing check does not stop later statements: `pytest | tail -3; git status`
+  still ends with the status of `git status`.
+- A status nothing reads stays unread: a background job, `export X=$(pytest | tail -1)`.
+- A pager that stops reading early (`head`, `grep -q`) or never reads (`tail FILE`) can end a
+  passing check with 141, or 120 for Python.
+
+The PreToolUse matcher is `Bash|Monitor`, so the hook also sees commands started by the Monitor
+tool (Claude Code applies `updatedInput` there when the matcher includes Monitor). This hook
+chooses not to rewrite a Monitor command: the pipefail case gets its deny, a grep is left alone,
+every other rule applies as for Bash, and a Monitor call without a `command` (a WebSocket watch)
+produces no output. Codex, Grok Build and pi (`KURA_AGENT`, `GROK_PLUGIN_ROOT`, `PLUGIN_ROOT`, same
+order as the runner) keep the pipefail deny and never see a grep rule. Hooks run in parallel and
+Claude Code keeps the rewrite of whichever hook finishes last when two hooks rewrite the same call,
+so no other hook should rewrite a Bash command; a deny from any hook beats a rewrite.
+
 ## Sandbox compatibility
 
 The hook also denies forms that fail with `Operation not permitted` under the Claude Code
-sandbox, with a separate "Policy guard" reason. It applies with or without
-`dangerouslyDisableSandbox`, so disabling the sandbox is no way around it: Apple `/usr/bin/diff`
+sandbox, with a separate "Policy guard" reason: Apple `/usr/bin/diff`
 named with `<(...)` operands, any output `>(...)`, and static writes under `/tmp` or
 `/private/tmp` outside the sandbox's own `/tmp/claude*` tree (write redirects,
-`mktemp`/`mkdir`/`touch`/`tee` operands, and the destination of `cp`/`mv`/`install`/`ln`). Input
+`mktemp`/`mkdir`/`touch`/`tee` operands, and the destination of `cp`/`mv`/`install`/`ln`), plus the
+git rule below. Input
 `<(...)` to other tools, including plain `diff`, passes: GNU diff on PATH reads `/dev/fd/N` in the
 sandbox where Apple diff fails. An installer deny takes precedence. Dynamic paths such as
 `$TMPDIR/...` and temp paths chosen inside other languages are out of scope.
+
+These four rules are policy issues only when `sandbox.enabled` is `true` in
+`$CLAUDE_CONFIG_DIR/settings.json` (else `~/.claude/settings.json`), in the managed settings files
+(`/Library/Application Support/ClaudeCode/managed-settings.json` and `managed-settings.d/*.json` on
+macOS, `/etc/claude-code/managed-settings.json` and its `.d` on Linux) or in `.claude/settings.json`
+or `.claude/settings.local.json` of a project directory: for `$CLAUDE_PROJECT_DIR` and the payload
+`cwd` (as given and as real paths), that directory and its ancestors up to the first one holding a
+`.git` entry, or only the directory itself when there is none, plus the main checkout when that
+`.git` is a worktree file (a relative `gitdir:` is resolved against the file's directory). Any file
+that enables them is enough: a higher-priority `enabled: false` does not turn them off, which is
+the conservative direction. A settings file that exists but cannot be read or parsed, a non-object
+file, a non-object `sandbox` value (`null` counts as absent), an `enabled` other than `false` or a
+worktree `.git` file that cannot be followed counts as enabled. `--settings`, MDM and server-managed
+settings cannot be seen. The tests point `KURA_MANAGED_SETTINGS_DIR` at a temporary directory to
+stay away from the real managed files. Other agents have no such setting here and always get these
+rules. While they apply, `dangerouslyDisableSandbox` is no way around them. The signing rules and
+the exit-status rules below do not depend on the sandbox.
 
 Git operations listed in `sandbox.excludedCommands` (`push`, `fetch`, `pull`, `ls-remote`,
 `clone`, `worktree add`, `remote set-url`, `branch --set-upstream-to`, tag creation) must be the
@@ -145,8 +213,9 @@ the script, never the working directory.
 ## Limits and failure behavior
 
 Budgets are shared across nested parses: 1 MiB JSON, 1 MiB cumulative UTF-8 source, 50,000 AST
-nodes, depth 32, eight nested parses, two seconds of parser/AST work, and three seconds total
-including stdin (counted from when the core starts, after the runner). tree-sitter needs a
+nodes, depth 32, eight nested parses (source, nodes and parses count again for a rewritten text),
+two seconds of parser/AST work, and three seconds total including stdin (counted from when the core
+starts, after the runner). tree-sitter needs a
 callable source and a two-argument `progress_callback(offset, has_error)`; parsing bytes ignores
 progress callbacks. Original UTF-8 slices, not `node.text`, supply node content. The python
 binding is 0.27.0 (home-manager used 0.25.2); the `Parser.parse(read_callback, progress_callback=)`

@@ -59,7 +59,9 @@ class TimePrefix(Fixture):
             "(time GOFLAGS=-mod=mod GOPROXY=off go build ./... ) 2>&1 | tail -n 20",
         ):
             with self.subTest(command=command):
-                self.assertIn("hidden by | tail", self.reason(command) or "")
+                out = self.out(command)
+                self.assertEqual(out["updatedInput"]["command"], "set -o pipefail; " + command)
+                self.assertIn("hidden by | tail", self.out(command, "grok")["permissionDecisionReason"])
 
     def test_an_ansi_c_argument_after_time_options_is_not_denied(self):
         self.assertIsNone(self.out("/usr/bin/time -l printf $'a\\tb\\n'"))
