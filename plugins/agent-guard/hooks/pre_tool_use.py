@@ -57,7 +57,8 @@ a hook's reason only when no ask rule matches too): sudo as any word of a comman
 case-insensitively, also behind xargs, find -exec, env -S, noglob or `exec -a`, and so do su
 and `osascript … with administrator privileges` (see Shell.privilege; `command -v sudo`,
 which, echo and read tools that only mention it pass). Read of a credential path
-(CREDENTIAL_PATHS minus CREDENTIAL_EXCEPTIONS) asks, and so does a Grep whose search root
+(CREDENTIAL_PATHS minus CREDENTIAL_EXCEPTIONS) asks, so does the target of an input redirect
+(`cat < ~/.aws/credentials`, also on a group, a loop or a redirect with no command), and so does a Grep whose search root
 is inside one or above an existing one, or a Glob whose fixed prefix is inside one (see
 credential_read). Paths compare lexically, as realpath and without the
 /System/Volumes/Data firmlink, case-folded; human-controlled switch writes get the same
@@ -392,6 +393,8 @@ SETTINGS_NAMES = {"settings.json", "settings.local.json"}
 SWITCH_DIRS = ["~/.local/state/agent-hooks", "~/.local/state/read-image-shrink"]
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 WRITE_REDIRECTS = {">", ">>", ">|", "&>", "&>>", "<>"}
+# Input redirects: the command reads the file as it would read a word naming it.
+READ_REDIRECTS = {"<"}
 # Any operand may be written (rm, chmod, sed -i ...); for these only the destination.
 WRITE_ANY = {
     "rm",
@@ -1261,6 +1264,8 @@ class Shell:
         self.cwd = cwd
         # Claude Code runs this call inside its sandbox (see sandboxed_claude).
         self.sandboxed = sandboxed
+        # Counts the remote scripts being walked (Remote.script): their paths are the host's.
+        self.remote = 0
         self.nesting = 0
         # Directories an earlier command in this call creates (mkdir, git clone/init,
         # git worktree add), so their absence now is expected rather than a failed cd.
@@ -1335,9 +1340,16 @@ class Shell:
             stack.extend(node.children)
         return found
 
-    def commands(self, node, data, redirects=()):
-        """Yield (words, assignments, redirect nodes) for each simple command in order."""
+    def commands(self, node, data, redirects=(), handled=False):
+        """Yield (words, assignments, redirect nodes) for each simple command in order.
+
+        Every redirect is checked, wherever the parser hangs it: those of a command and of a
+        redirected_statement as before, any other `file_redirect` (on `$(< f)`, on a function
+        definition, ...) here. handled marks a redirect already checked by its parent."""
         kind = node.type
+        if kind == "file_redirect" and not handled:
+            self.redirect_writes("a redirect", (node,), data)
+            self.redirect_reads("a redirect", (node,), data)
         if kind == "redirected_statement":
             body = node.child_by_field_name("body")
             extra = tuple(c for c in node.named_children if c != body)
@@ -1348,11 +1360,13 @@ class Shell:
                     # list; Bash applies it to the last command, so it resolves against
                     # the directory the list ends in, which self.cwd now holds.
                     self.redirect_writes("a redirect", extra, data)
+                    self.redirect_reads("a redirect", extra, data)
             else:
                 # A bare `> f` truncates f with no command at all.
                 self.redirect_writes("a redirect", extra, data)
+                self.redirect_reads("a redirect", extra, data)
             for child in extra:
-                yield from self.commands(child, data)
+                yield from self.commands(child, data, handled=True)
             return
         if kind == "command":
             words, assignments, inner = Words(), [], []
@@ -1395,7 +1409,8 @@ class Shell:
             self.cwd, self.git_elsewhere = saved
             return
         for child in node.children:
-            yield from self.commands(child, data)
+            # `cat <<EOF > f` nests the file redirect in the heredoc's.
+            yield from self.commands(child, data, handled=handled and kind == "heredoc_redirect")
         if kind == "function_definition":
             # The body runs only if the function is called later in the call, which is
             # not tracked: a cd or export inside it makes the directory or repository
@@ -1814,6 +1829,9 @@ class Shell:
             self.redirect_writes(
                 (words[0] if words else None) or "a redirect", redirects, data
             )
+            self.redirect_reads(
+                (words[0] if words else None) or "a redirect", redirects, data
+            )
             return
         base = posixpath.basename(name)
         self.prod_assignments(assignments, words, base, args)
@@ -1882,6 +1900,7 @@ class Shell:
         if base not in {"mise"}:
             self.installers(base, args, words_seen, redirects, data)
         self.credentials(base, args)
+        self.redirect_reads(base, redirects, data)
         self.prod_arguments(base, args, words)
         # unwrap returns a suffix of words, so the arguments' tails are the same suffix.
         tails = getattr(words, "tails", [])
@@ -1896,7 +1915,7 @@ class Shell:
             return posixpath.normpath(path)
         return self.resolve(path)
 
-    def redirect_targets(self, redirects, data):
+    def redirect_targets(self, redirects, data, operators=WRITE_REDIRECTS):
         targets = []
         # `cat <<'EOF' > f` nests the file redirect inside the heredoc redirect.
         stack = list(redirects)
@@ -1911,9 +1930,19 @@ class Shell:
                 continue
             operator = next((c.type for c in redirect.children if not c.is_named), "")
             destination = redirect.child_by_field_name("destination")
-            if operator in WRITE_REDIRECTS and destination is not None:
+            if operator in operators and destination is not None:
                 targets.append(self.literal(destination, data))
         return targets
+
+    def redirect_reads(self, base, redirects, data):
+        """Ask when an input redirect names a credential path, as a word would
+        (`cat < ~/.aws/credentials`, `{ cmd; } < ~/.ssh/id_x`, `< ~/.netrc`). The script of a
+        remote host names paths on that host: no local check there."""
+        if self.remote:
+            return
+        self.credential_path(
+            base, self.redirect_targets(redirects, data, READ_REDIRECTS)
+        )
 
     def redirect_writes(self, base, redirects, data):
         self.ask_switches(base, self.redirect_targets(redirects, data))
@@ -2638,18 +2667,20 @@ class Shell:
 
     # -- H7: credentials -------------------------------------------------------------------
 
-    def credentials(self, base, args):
-        # Case-folded and without the firmlink, like credential_read: `cat ~/.KUBE/config`
-        # and /System/Volumes/Data/Users/x/.aws are the real files.
+    def credential_path(self, base, words):
+        """Ask for the first word that names a credential path (CREDENTIAL_PATHS minus
+        CREDENTIAL_EXCEPTIONS). Case-folded and without the firmlink, like credential_read:
+        `cat ~/.KUBE/config` and /System/Volumes/Data/Users/x/.aws are the real files."""
+        words = [word for word in words if word is not None]
+        if not words:
+            return
         roots = credential_roots()
         allowed = credential_exceptions()
 
         def under(path, prefixes):
             return any(path == r or path.startswith(r + "/") for r in prefixes)
 
-        for arg in args:
-            if arg is None:
-                continue
+        for arg in words:
             path = arg.split("=", 1)[-1] if arg.startswith("-") else arg
             path = expand_home(path)
             if not path.startswith("/") and self.cwd is not None:
@@ -2665,6 +2696,9 @@ class Shell:
             ):
                 self.decisions.ask(f"{base} touches credential path {arg}")
                 return
+
+    def credentials(self, base, args):
+        self.credential_path(base, args)
         operands = [a for a in args if a is not None and not a.startswith("-")]
         token = (
             (base == "gh" and operands[:2] == ["auth", "token"])
@@ -2733,6 +2767,7 @@ class Remote:
             return
         self.words_seen |= self.shell.static_words(root, data)
         self.nesting += 1
+        self.shell.remote += 1
         try:
             for words, _assignments, redirects in self.shell.commands(root, data):
                 if not self.read_only(words, redirects, data):
@@ -2742,6 +2777,7 @@ class Remote:
                     return
         finally:
             self.nesting -= 1
+            self.shell.remote -= 1
 
     def writes_files(self, root, data):
         stack = [root]
