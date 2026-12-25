@@ -166,6 +166,7 @@ class GoRunPinned(Fixture):
                 ("go run example.com/o/tool/cmd/tool@v2.30.0-rc.1 ./...", PASS),
                 ("go run -tags integration example.com/o/tool/v2@v2.30.0 ./...", PASS),
                 ("go run --tags integration example.com/o/tool@v2.30.0 ./...", PASS),
+                ("go run -buildmode exe -covermode set -coverpkg ./... -pgo off example.com/o/tool@v2.30.0", PASS),
             ]
         )
 
@@ -303,6 +304,15 @@ class SandboxSwitchedOff(Fixture):
         self.assertEqual(self.flagged(env, cwd=tree), ASK)
         (tree / ".git").write_text("not a pointer")
         self.assertEqual(self.flagged(env, cwd=tree), ASK)
+        # git init --separate-git-dir: nothing tells where the main checkout is.
+        (tree / ".git").write_text("gitdir: ../store/worktrees/wt\n")
+        self.assertEqual(self.flagged(env, cwd=tree), ASK)
+
+    def test_a_settings_link_without_a_target_keeps_the_sandbox_on(self):
+        env = self.settings(self.OFF)
+        (self.project / ".claude").mkdir()
+        (self.project / ".claude" / "settings.json").symlink_to(self.root / "gone.json")
+        self.assertEqual(self.flagged(env), ASK)
 
     def test_search_stops_at_the_repository_root(self):
         # Hermetic: an enabling file above the repository root is never read, so the tests

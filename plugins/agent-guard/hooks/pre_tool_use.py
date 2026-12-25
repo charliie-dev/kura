@@ -3437,6 +3437,10 @@ GO_VALUE_FLAGS = {
     "-pkgdir",
     "-installsuffix",
     "-compiler",
+    "-buildmode",
+    "-covermode",
+    "-coverpkg",
+    "-pgo",
 }
 # go run flags that hand the built binary to another program.
 GO_EXEC_FLAGS = {"-exec", "-toolexec"}
@@ -3668,7 +3672,8 @@ def project_directories(cwd):
     """Where project settings are looked up: $CLAUDE_PROJECT_DIR and the payload cwd,
     each with its ancestors up to and including the first that holds a `.git` entry (none
     found: the start directory alone), both as given and as real paths, and the main
-    checkout a `.git` file (a worktree) points to. None when a `.git` file cannot be read."""
+    checkout a `.git` file (a worktree) points to. None when a `.git` file cannot be read or does
+    not tell where that checkout is."""
     found = []
 
     def add(path):
@@ -3706,10 +3711,13 @@ def project_directories(cwd):
             target = os.path.normpath(
                 os.path.join(os.path.dirname(gitfile), pointer.partition(":")[2].strip())
             )
-            # <main>/.git/worktrees/<name>: the main checkout is what the target hangs off.
-            match = re.fullmatch(r"(.*)/\.git/worktrees/[^/]+", target)
+            # <main>/.git/worktrees/<name>: the main checkout is what the target hangs off. With
+            # `git init --separate-git-dir` the pointer does not tell where it is.
+            match = re.fullmatch(r"(.*)/worktrees/[^/]+", target)
+            if match and posixpath.basename(match.group(1)) != ".git":
+                return None
             if match:
-                add(match.group(1))
+                add(posixpath.dirname(match.group(1)))
     return found
 
 
@@ -3740,7 +3748,7 @@ def sandbox_switched_off(cwd=None):
             with open(path, encoding="utf-8") as handle:
                 settings = json.load(handle)
         except FileNotFoundError:
-            if required:
+            if required or os.path.islink(path):
                 return False
             continue
         except (OSError, ValueError):
