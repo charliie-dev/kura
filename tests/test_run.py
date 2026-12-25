@@ -22,7 +22,7 @@ DOTENV = ROOT / "plugins" / "dotenv-read-gate" / "hooks" / "dotenv_read_gate.py"
 AGENT_ENV = ("KURA_AGENT", "GROK_PLUGIN_ROOT", "PLUGIN_ROOT")
 
 
-def run(core: Path, payload, agent_env: dict[str, str], gate: str = "security"):
+def run(core: Path, payload, agent_env: dict[str, str], gate: str = "security", python=()):
     env = os.environ.copy()
     for key in AGENT_ENV:
         env.pop(key, None)
@@ -33,7 +33,7 @@ def run(core: Path, payload, agent_env: dict[str, str], gate: str = "security"):
         env.update(agent_env)
         raw = payload if isinstance(payload, str) else json.dumps(payload)
         return subprocess.run(
-            [sys.executable, "-IS", str(RUNNER), "--gate", gate, str(core)],
+            [sys.executable, *python, "-IS", str(RUNNER), "--gate", gate, str(core)],
             input=raw,
             text=True,
             capture_output=True,
@@ -139,6 +139,43 @@ class FakeCores(unittest.TestCase):
             with self.subTest(env=env):
                 self.assertEqual(decision(run(boom, claude_bash("ls"), env)), "deny")
                 self.assertEqual(decision(run(boom, claude_bash("ls"), env, gate="advisory")), "allow")
+
+    def test_a_failure_outside_the_core_fails_closed_only_for_security(self):
+        ok = self.core("print(repr(sys.stdin.read()))\n")
+        boom = self.core("json.load(sys.stdin)\n")
+        for env in (CODEX, GROK, PI):
+            for core, payload in ((ok, claude_bash("ls") | {"tool_input": "ls"}), (boom, "not json")):
+                with self.subTest(env=env, payload=payload):
+                    self.assertEqual(run(core, payload, env).returncode, 2)
+                    self.assertEqual(run(core, payload, env, gate="advisory").returncode, 0)
+
+    def test_a_lone_surrogate_passes_through_for_every_agent(self):
+        echo = self.core(
+            'command = json.load(sys.stdin)["tool_input"]["command"]\n'
+            'print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",'
+            ' "permissionDecision": "deny", "permissionDecisionReason": command}}))\n'
+        )
+        for env in (CLAUDE, CODEX, GROK, PI):
+            with self.subTest(env=env):
+                proc = run(echo, claude_bash("echo \ud83d"), env)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                reason = json.loads(proc.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
+                self.assertEqual(reason, "echo \ud83d")
+
+    def test_text_stays_utf_8_whatever_the_locale(self):
+        # Cores cap the bytes they read, so an escaped payload would be too long sooner.
+        echo = self.core(
+            'raw = sys.stdin.read()\n'
+            'command = json.loads(raw)["tool_input"]["command"]\n'
+            'print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",'
+            ' "permissionDecisionReason": command if command in raw else "escaped"}}, ensure_ascii=False))\n'
+        )
+        for env in (CODEX, GROK, PI):
+            with self.subTest(env=env):
+                # Without UTF-8 mode, which Python 3.15 has on, the C locale means ASCII everywhere.
+                proc = run(echo, claude_bash("echo 中😀"), env | {"LC_ALL": "C"}, python=("-X", "utf8=0"))
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(json.loads(proc.stdout)["hookSpecificOutput"]["permissionDecisionReason"], "echo 中😀")
 
     def test_shell_core_for_every_agent(self):
         sh = self.dir / "core.sh"

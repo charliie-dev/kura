@@ -74,6 +74,8 @@ FILE_KEYS = ("file_path", "path", "target_file", "filePath")
 TOOL_EVENTS = {"PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest"}
 PATCH_FILE = re.compile(r"^\*\*\* (Add|Update|Delete) File: (.+)$", re.MULTILINE)
 CRASHED = -1  # run_core's code for an uncaught exception in the core
+# A lone surrogate (`\ud83d` in JSON) has no UTF-8 form; this writes it as that escape again.
+ESCAPE = "backslashreplace"
 
 
 PYDEPS_LOCK = "pydeps.txt"
@@ -426,6 +428,35 @@ def combine(results: list[tuple[int, str, str]]) -> tuple[int, str, str]:
     return results[0]
 
 
+def judge(agent: str, gate: str, core: str, args: list[str], raw: str) -> tuple[int, str, str]:
+    """The core's answer for an agent other than Claude Code, in the form that agent reads."""
+
+    def answer(event: str, text: str) -> tuple[int, str, str]:
+        r = run_core(core, args, text)
+        return crash_result(gate, event, r[2]) if r[0] == CRASHED else r
+
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        payload = None
+    if not isinstance(payload, dict):
+        # Let the core see the bytes it would have seen; security cores fail closed on bad input.
+        return answer("", raw)
+    event = str(payload.get("hook_event_name") or "")
+    if gate == "security" and event == "PreToolUse" and payload.get("toolInputTruncated") is True:
+        return deny(event, "[kura] Tool input was truncated by the agent; a security gate cannot check it.")
+    results = []
+    for p in normalize(agent, payload):
+        unapplied = (p.get("tool_input") or {}).get("kura_unapplied")
+        if unapplied and gate == "security":
+            path = p["tool_input"].get("file_path")
+            results.append(deny(event, f"[kura] Cannot rebuild {path} from the patch ({unapplied}); a security gate cannot check it."))
+            continue
+        text = json.dumps(p, ensure_ascii=False).encode("utf-8", ESCAPE).decode("utf-8")
+        results.append(answer(event, text))
+    return adapt_result(agent, gate, event, combine(results))
+
+
 def main(argv: list[str]) -> int:
     here = os.path.dirname(os.path.abspath(__file__))
     if argv == ["--setup-pydeps"]:
@@ -469,34 +500,13 @@ def main(argv: list[str]) -> int:
             return 2 if gate == "security" else 0
         return 0
 
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors=ESCAPE)
     raw = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
     try:
-        payload = json.loads(raw)
-    except ValueError:
-        payload = None
-    if not isinstance(payload, dict):
-        # Let the core see the bytes it would have seen; security cores fail closed on bad input.
-        code, out, err = run_core(core, args, raw)
-        event = ""
-    else:
-        event = str(payload.get("hook_event_name") or "")
-        if (
-            gate == "security"
-            and event == "PreToolUse"
-            and payload.get("toolInputTruncated") is True
-        ):
-            code, out, err = deny(event, "[kura] Tool input was truncated by the agent; a security gate cannot check it.")
-        else:
-            results = []
-            for p in normalize(agent, payload):
-                unapplied = (p.get("tool_input") or {}).get("kura_unapplied")
-                if unapplied and gate == "security":
-                    path = p["tool_input"].get("file_path")
-                    results.append(deny(event, f"[kura] Cannot rebuild {path} from the patch ({unapplied}); a security gate cannot check it."))
-                    continue
-                r = run_core(core, args, json.dumps(p, ensure_ascii=False))
-                results.append(crash_result(gate, event, r[2]) if r[0] == CRASHED else r)
-            code, out, err = adapt_result(agent, gate, event, combine(results))
+        code, out, err = judge(agent, gate, core, args, raw)
+    except Exception as e:  # noqa: BLE001 - the runner's own failure counts as the core's
+        code, out, err = crash_result(gate, "", f"[kura] hook runner crashed: {type(e).__name__}: {e}\n")
     if out:
         sys.stdout.write(out)
     if err:

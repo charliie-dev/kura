@@ -1,5 +1,5 @@
 name = "pr-review"
-version = "0.1.0"
+version = "0.1.1"
 description = "Multi-seat pull request review: pr-review and review-method skills, reviewer subagents (code, Python, TypeScript, security, spec compliance) and a gate that keeps final review reports writable only through the projection script"
 category = "development"
 keywords = ["pr", "review", "code-review", "security", "subagent", "skill", "hook"]
