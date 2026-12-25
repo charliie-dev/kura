@@ -1,6 +1,8 @@
 # Adapted from GGGODLIN/gggodlin-cc-harness hooks/code-search-root-gate.py (MIT, see LICENSE-gggodlin-cc-harness).
 # Local changes: ~/.config/claude (CLAUDE_CONFIG_DIR, which ~/.claude links to) and ~/.config are
 # giant roots, the hook's cwd counts as an implicit `cd` target, audit log under ~/.local/state.
+# 裸 `grep -r/-R`（未加 `command grep`）不在此 gate 處理：bashka plugin 在 Claude Code 下自動改寫成
+# `command grep`，其他 agent 不受影響。
 # Not ported from bdd1135: the rule that denies a recursive grep of the ~/.claude root without
 # `-D skip` (upstream's own tests left FIFOs there; this config root has none).
 # 防漂移型 PreToolUse gate（code-search-root-gate）：
@@ -11,8 +13,7 @@
 #       `projects`／`subagents` 或未加 `-maxdepth 0..2`（含透過 `sh`/`bash`/`zsh` 的 `-c`、heredoc、
 #       `cd <大目錄> && ... .` 或 `for d in ~/.claude*/projects; do ... "$d"` 包裝執行；`grep -D <動作>`／
 #       `--devices <動作>` 的動作值不當成搜尋字串，免得真正的搜尋字串被誤當目標而漏掉省略路徑的 cwd 搜尋）；
-#   (2) 執行遞迴 `grep -r/-R` 卻未加 `command grep` 或 `/usr/bin/grep`（避開 CC 的 ugrep `--ignore-files` shim）；
-#   (3) 透過內嵌 `python`/`python3`（`-c`、`<<<` 或 heredoc，含串接在 `cd ... &&` 或 `bash -c` 後）對
+#   (2) 透過內嵌 `python`/`python3`（`-c`、`<<<` 或 heredoc，含串接在 `cd ... &&` 或 `bash -c` 後）對
 #       `.claude/projects` 執行跨檔目錄枚舉或對 `.claude` 根目錄執行遞迴掃描（`rglob`、`os.walk`、`fwalk`、
 #       `glob(..., recursive=True)`，含 `Path.home().glob('.claude/**/...')` 這種樣式自帶根目錄的寫法）繞過索引掃歷史對話——替代路徑為 `ccsi search "<關鍵詞>" -k 5`
 #       與 `ccsi events --session <id>`。
@@ -1437,22 +1438,6 @@ def inspect_command(command, _depth=0):
             RECURSIVE_FLAG_RE.match(t) for t in rest
         )
         is_tree_walker = is_recursive_grep or base in ("rg", "ag", "find", "fd")
-        if (
-            is_recursive_grep
-            and base == "grep"
-            and not has_command_prefix
-            and not bin_token.startswith("/")
-        ):
-            return (
-                "bare-recursive-grep",
-                seg[:80],
-                (
-                    "偵測到遞迴 `grep -r/-R` 未使用 `command grep`。在 Claude Code 的 Bash 工具中，裸 `grep` 會被替換為帶 `--ignore-files` 的 ugrep shim 而靜默漏檔；"
-                    "請改寫為 `command grep -r ...`（或 `/usr/bin/grep -r ...`），若只是寫文件或測試資料請改用 Write/Edit 落檔或 `<<'EOF'` 單引號 heredoc。觸發片段：`"
-                    + seg[:60]
-                    + "`"
-                ),
-            )
         targets = extract_search_targets(base, rest)
         expanded_targets = []
         for t in targets:

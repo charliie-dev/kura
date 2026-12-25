@@ -84,8 +84,6 @@ class CodeSearchRootGateTest(unittest.TestCase):
             ),
             ("giant-pattern-and-giant-target", 'command grep -rn "~" ~/.claude'),
             ("rg-literal-equals-giant-root", "rg = ~/.claude"),
-            ("bare-recursive-grep", 'grep -rn "pattern" src/'),
-            ("bare-recursive-grep-in-cmd-sub", 'F=$(grep -rl "pattern" src/)'),
             (
                 "py-heredoc-glob-projects",
                 "python3 - <<'PY'\nimport glob, os\nfiles = glob.glob(os.path.expanduser('~/.claude/projects/**/*.jsonl'), recursive=True)\nprint(len(files))\nPY",
@@ -123,20 +121,12 @@ class CodeSearchRootGateTest(unittest.TestCase):
                 "bash -c 'find ~/.claude/projects -name \"*.jsonl\"'",
             ),
             (
-                "bash-euo-pipefail-dash-c-grep",
-                'bash -euo pipefail -c "grep -rn foo src/"',
-            ),
-            (
                 "bash-heredoc-single-quoted-find-projects",
                 "bash <<'EOF'\nfind ~/.claude/projects -name '*.jsonl'\nEOF",
             ),
             (
                 "bash-dash-c-wrapping-py-glob-projects",
                 'bash -c "python3 -c \'import glob, os; print(glob.glob(os.path.expanduser(\\"~/.claude/projects/*.jsonl\\")))\'"',
-            ),
-            (
-                "leading-py-does-not-exempt-chained-bare-grep",
-                "python3 -c 'print(1)' && grep -rn 'pattern' src/",
             ),
             # 2026-11-21 Level-1 重驗補洞：cd + .、~/.claude*/projects 萬用字元、for 迴圈與 Python 遞迴掃 ~/.claude 根目錄
             (
@@ -233,6 +223,11 @@ class CodeSearchRootGateTest(unittest.TestCase):
         good_cases = [
             ("single-file-bare-grep", 'grep -n "events" retro-store.py | head'),
             ("usr-bin-grep-recursive", '/usr/bin/grep -rn "pattern" src/'),
+            # bashka rewrites a bare recursive grep to `command grep`; this gate no longer denies it.
+            ("bare-recursive-grep", 'grep -rn "pattern" src/'),
+            ("bare-recursive-grep-in-cmd-sub", 'F=$(grep -rl "pattern" src/)'),
+            ("bare-recursive-grep-in-bash-c", 'bash -euo pipefail -c "grep -rn foo src/"'),
+            ("bare-recursive-grep-after-python", "python3 -c 'print(1)' && grep -rn 'pattern' src/"),
             (
                 "command-grep-with-exclude",
                 'command grep -rn --exclude-dir={.git,projects,cache} "pattern" ~/.claude',

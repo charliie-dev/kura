@@ -96,7 +96,7 @@ def hook_command(event: str, matcher: str = "Bash", script: str = "pre_tool_use.
     for group in spec["hooks"][event]:
         for handler in group["hooks"]:
             command = handler["command"]
-            if group.get("matcher") != matcher or not command.rstrip().endswith(script):
+            if matcher not in str(group.get("matcher")).split("|") or not command.rstrip().endswith(script):
                 continue
             if (agents is None) == ("--agents" not in command):
                 argv = shlex.split(command.replace("${CLAUDE_PLUGIN_ROOT}", str(PLUGIN)))
@@ -154,6 +154,9 @@ class Fixture(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory(prefix="bashka-fixture-")
         self.addCleanup(self.directory.cleanup)
         self.root = Path(os.path.realpath(self.directory.name))
+        # A repository root inside the temporary directory: the hook's settings search stops here
+        # and never reads project settings above it.
+        (self.root / ".git").mkdir()
         self.home = self.root / "home"
         self.home.mkdir()
         self.env = {
@@ -164,6 +167,8 @@ class Fixture(unittest.TestCase):
             "XDG_CACHE_HOME": str(self.home / "cache"),
             "KURA_PYDEPS_HOME": PYDEPS_HOME,
             "TMPDIR": str(self.root),
+            # Never read the machine's real managed settings.
+            "KURA_MANAGED_SETTINGS_DIR": str(self.root / "managed"),
             "PATH": f"{BASH_DIR}:/usr/bin:/bin",
             "NO_COLOR": "1",
         }

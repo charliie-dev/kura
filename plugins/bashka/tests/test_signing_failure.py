@@ -102,7 +102,7 @@ class SigningFailure(Fixture):
     def test_hooks_json_registers_the_three_hooks(self):
         spec = json.loads((support.HOOKS / "hooks.json").read_text(encoding="utf-8"))["hooks"]
         pre = spec["PreToolUse"][0]
-        self.assertEqual(pre["matcher"], "Bash")
+        self.assertEqual(pre["matcher"], "Bash|Monitor")
         self.assertEqual((pre["hooks"][0]["timeout"], pre["hooks"][0]["onFailure"]), (10, "block"))
         self.assertIn("--gate security --pydeps pre_tool_use.py", pre["hooks"][0]["command"])
         for event, agents in (("PostToolUseFailure", False), ("PostToolUse", True)):

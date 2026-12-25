@@ -83,7 +83,7 @@
     {
       "name": "bashka",
       "source": "./plugins/bashka",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "description": "Bashka guard for Bash calls: denies visible network-to-shell installer forms (to be retried through the fixed bashka runner), sandbox-incompatible /tmp, fd and git forms, unchecked test exit statuses and disabled commit signing; steers failed signing to the user",
       "author": {
         "name": "charliie-dev"
@@ -138,8 +138,8 @@
     {
       "name": "code-search-root-gate",
       "source": "./plugins/code-search-root-gate",
-      "version": "0.1.0",
-      "description": "Advisory gate: denies unbounded recursive searches of giant roots (/, ~, ~/.claude history) and inline Python scans of session history, and bare recursive grep",
+      "version": "0.1.1",
+      "description": "Advisory gate: denies unbounded recursive searches of giant roots (/, ~, ~/.claude history) and inline Python scans of session history",
       "author": {
         "name": "charliie-dev"
       },
