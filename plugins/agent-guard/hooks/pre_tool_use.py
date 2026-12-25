@@ -2092,9 +2092,7 @@ class Shell:
             return
         options = []
         for index, value in enumerate(args):
-            if value == sub and (
-                sub is not None or index == 0 or args[index - 1] not in GIT_VALUE_OPTIONS
-            ):
+            if value == sub and (index == 0 or args[index - 1] not in GIT_VALUE_OPTIONS):
                 break
             if value == "-c" and index + 1 < len(args):
                 options.append(args[index + 1])

@@ -119,6 +119,9 @@ class GitHooks(Fixture):
                 # A real hooks directory would run its post-checkout.
                 ("git -c core.hooksPath=/tmp/evil checkout main", ASK),
                 ("git -c core.hooksPath=/DEV/NULL checkout main", ASK),
+                # A directory named like the subcommand does not end the options.
+                ("git -c core.hooksPath=/dev/null -C status -c core.hooksPath=/tmp/h status", ASK),
+                ("git -C status -c core.hooksPath=/dev/null status", PASS),
                 ("git -c CORE.HOOKSPATH=/dev/null checkout main", PASS),
                 ("git -c core.hooksPath=.githooks status", ASK),
                 ("git -c hook.post-checkout.command=x checkout main", ASK),
