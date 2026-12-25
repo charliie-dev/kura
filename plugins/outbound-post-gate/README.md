@@ -84,17 +84,24 @@ for an outside target: write the file in one command and post it in the next.
 
 - Only `gh` in the command itself is seen: commit messages pushed with git, `curl` against the
   API, GitHub MCP tools, and `gh` behind an alias of your own, `eval`, `bash -c`, `xargs` or a
-  script are not. The body of a function defined in the command is read, but not with the
-  arguments it is called with. Release assets are not read.
+  script are not, nor behind a prefix other than `env`, `timeout`, `time`, `nohup`, `exec` and a
+  bare `command` (`mise exec -- gh`, `noglob gh`, `command -p gh`). The body of a function defined
+  in the command is read once, where it is defined: not with the arguments it is called with, and
+  what it assigns is not followed. Release assets are not read.
 - Other gh subcommands that send text (`gh repo edit --description`, `gh label create`,
-  `gh project item-create`, `gh workflow run -f`) are not checked.
+  `gh project item-create`, `gh workflow run -f`, `gh issue artifact`, `gh gist rename`) are not
+  checked.
+- An unquoted variable that holds whole flags (`gh issue create $FLAGS`) is read as one argument.
+- A git remote is recognised when its host contains `github`, ssh aliases such as `github-work`
+  included. Behind any other alias the target is unknown.
 - Short flags written together (`-ab`, `-df`) are not taken apart.
 - If the command runs in a sandbox whose `$TMPDIR` differs from the hook's, a body file named
   through `$TMPDIR` is not found (or a file of the same name elsewhere is read); name it by its
   absolute path.
-- A command the parser cannot read, or whose heredoc holds a line that only resembles its delimiter
-  (an indented `EOF`), is searched as a whole instead: a private term asks, nothing is denied, and a
-  line of documentation that looks like a gh post counts as one.
+- A command the parser cannot read (an unclosed quote, or over 2 MB) is searched as a whole instead:
+  a private term asks, nothing is denied, and a line of documentation that looks like a gh post
+  counts as one. It passes as your own only when every `-R`, `GH_REPO` and thread URL in it names one
+  of your owners, or it names none, has no `cd` and runs in a repository of your own.
 - `gh api graphql` is not checked: a mutation names its target by node id.
 - A fork cloned without an `upstream` remote looks like your own repository, although
   `gh pr create` resolves the parent over the network.

@@ -16,12 +16,14 @@ gist、`gh api` 寫入），而那段文字含使用者設定檔列出的私有�
   與 `||` 右側可能沒執行，裡面指派的變數、寫入的檔案與 `cd`，離開後一律當成不知道；`a && b`
   當成依序執行。
 - 只比對貼文自己的文字（gh 的引數、餵給它的 heredoc 或 here-string、它指到的檔案）；同一個指令其他
-  子句出現字樣不算，body 檔的路徑也不算（gist 的檔名會公開，照樣比對）。解析失敗時退回整段指令比對，這時文件或測試資料裡一行長得像 gh 貼文的文字也會被
-  當成指令；遇到這種情況，內容改走 Write／Edit 落檔。
+  子句出現字樣不算，body 檔的路徑也不算（gist 的檔名會公開，照樣比對）。解析失敗時退回整段指令
+  比對，這時文件或測試資料裡一行長得像 gh 貼文的文字也會被當成指令；遇到這種情況，內容改走
+  Write／Edit 落檔。
 - 明文不承諾：
   1. 不看 `gh` 以外的出口：`git push` 的 commit message、`curl` 打 GitHub API、GitHub MCP 工具。
      `gh release` 上傳的 asset 檔案也不讀。其他會送出文字的 gh 子指令（`gh repo edit --description`、
-     `gh label create`、`gh project item-create`、`gh workflow run -f` 等）也不看。
+     `gh label create`、`gh project item-create`、`gh workflow run -f`、`gh issue artifact`、
+     `gh gist rename` 等）也不看。
   2. 只用本機資訊判斷目標：當引數給的 issue／PR URL、`-R/--repo`、`GH_REPO`（同一個指令裡的前置指派或
      `export`，或 hook 自己的環境變數）、`gh api` 的路徑、執行時工作目錄（payload 的 cwd 加上指令裡
      的字面 `cd`）的 git remote。先前的 Bash 呼叫 export 的 `GH_REPO` 看不到。fork 的 clone 若沒有
@@ -47,7 +49,9 @@ gist、`gh api` 寫入），而那段文字含使用者設定檔列出的私有�
     URL）：有字樣 → ask；讀不到或沒有字樣 → 放行。
   - `gh api` 的方法判不出來（`-X "$M"`）而帶有欄位或 `--input` → 當成寫入。`gh api` 的每個欄位都算
     內文，所以 `-f commit_id="$(git rev-parse HEAD)"` 這種值也算讀不到。
-  - 語法樹的 heredoc 結尾和 shell 認定的不同（內文有縮排的結束符之類）→ 當成解析失敗，整段比對。
+  - 語法樹讀不了 heredoc 那一行（`<<'EOF' 2>&1 | tail`、`<<'EOF'; next`），或 heredoc 結尾和 shell
+    認定的不同（內文有縮排的結束符之類）→ 先改寫成語意相同、讀得懂的形狀再解析；仍不行才算解析失敗，
+    整段比對。這時所有目標線索都是自己的 owner 才放行；沒有線索又有 `cd` 時算判不出來。
   - 一個指令有多則貼文時整體判決：任何一則是外部且讀不到 → deny（先改成讀得到，字樣之後才問）；
     否則把每一則命中的目標與字樣列在同一個 ask。
 - Codex 沒有 ask：runner 在提示型 gate 下會讓 ask 通過，所以字樣命中在 Codex 不會攔；deny 照常生效。
@@ -186,6 +190,35 @@ LINK_FLAGS = frozenset(
         "--remove-sub-issue",
     }
 )
+# Flags whose value would otherwise be taken for the issue or pull request.
+OTHER_VALUE_FLAGS = frozenset(
+    {
+        "--add-assignee",
+        "--add-label",
+        "--add-project",
+        "--add-reviewer",
+        "--attach",
+        "--author-email",
+        "--base",
+        "--category",
+        "--match-head-commit",
+        "--milestone",
+        "--reason",
+        "--remove-assignee",
+        "--remove-label",
+        "--remove-project",
+        "--remove-reviewer",
+        "--type",
+    }
+)
+# Their short forms, which mean something else in other subcommands.
+OTHER_SHORT_FLAGS = {
+    ("issue", "close"): frozenset({"-r"}),
+    ("issue", "edit"): frozenset({"-m"}),
+    ("pr", "edit"): frozenset({"-m", "-B"}),
+    ("pr", "merge"): frozenset({"-A"}),
+    ("discussion", "edit"): frozenset({"-c"}),
+}
 # Flags that take the text from local git history, which this hook does not read.
 LOCAL_TEXT_FLAGS = {
     ("pr", "create"): frozenset({"-f", "--fill", "--fill-first", "--fill-verbose"}),
@@ -200,7 +233,12 @@ API_VALUE_FLAGS = (
     | frozenset({"-X", "--method", "-H", "--header", "--input", "-q", "--jq", "-t", "--template", "--hostname", "--cache", "-p", "--preview"})
 )
 WRITE_METHODS = frozenset({"POST", "PATCH", "PUT"})
+READ_METHODS = frozenset({"GET", "HEAD"})
 GITHUB_REPO = re.compile(r"github\.com(?::\d+)?[:/]+([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9._-]+)", re.I)
+# In `git remote -v` the host may also be an ssh alias such as `github.com-work` or `github-work`.
+GITHUB_REMOTE = re.compile(
+    r"(?:^|\s|@|://)[\w.-]*github[\w.-]*(?::\d+)?[:/]+([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9._-]+)", re.I | re.M
+)
 # The repository name and the number may be variables; the owner is what matters.
 THREAD_URL = re.compile(r"https?://[^/\s]+/([A-Za-z0-9][A-Za-z0-9-]*)/([^/\s]+)/(?:issues|pull|discussions)/[\d\x00]", re.I)
 GAP = r"(?:\s|\\\n)+"
@@ -212,12 +250,24 @@ FALLBACK_GH = re.compile(
     + r"|(api)\b(?=.*\s(?:-[fFX]|--(?:raw-)?field\b|--input\b|--method\b)))",
     re.S,
 )
-FALLBACK_REPO = re.compile(r"(?:\s-R|\s--repo)[\s=]+(?:[A-Za-z0-9.-]+/)?([A-Za-z0-9][A-Za-z0-9-]*)/[A-Za-z0-9._-]+(?=\s|$)")
+# What may name a target in a command that cannot be parsed: -R, GH_REPO, the URL of a thread.
+FALLBACK_TARGET = re.compile(
+    r"""(?:\s-R[\s=]*|\s--repo[\s=]+|\bGH_REPO=)["']?([^\s"';&|()]+)|(?<![^\s"'])(https?://[^\s"';&|()]+/(?:issues|pull|discussions)/)"""
+)
+FALLBACK_URL = re.compile(r"https?://[^/]+/([^/]+)/[^/]+/(?:issues|pull|discussions)/")
+FALLBACK_CD = re.compile(r"(?:^|[\s;&|({])(?:cd|pushd|popd)(?=\s|$)")
+HEREDOC_OPEN = re.compile(r"""(?<!<)<<(?P<dash>-?)[ \t]*(?P<word>'[^'\n]+'|"[^"\n]+"|\\?[A-Za-z_][A-Za-z0-9_]*)""")
+# Redirects and plain arguments; not a comment or a line continuation.
+WORDS_AFTER_HEREDOC = re.compile(
+    r"""((?<!<)<<-?'?KURA_\w+'?)((?:[ \t]+(?:\d*[<>]&\d|(?:(?:\d+|&)?>[>|]?[ \t]*)?(?:"[^"\\\n]*"|'[^'\n]*'|[^\s"';&|<>()#\\][^\s"';&|<>()\\]*)))+)(?=[\s;&|)]|$)"""
+)
+NEXT_AFTER_HEREDOC = re.compile(r"""<<-?'?KURA_\w+'?(?:[^;"'()`#\\]|"[^"\\]*"|'[^']*')*(;(?!;)(.*))\Z""")
 PLACEHOLDER = re.compile(r"^[{:]")
 ANSI_C = {"n": "\n", "t": "\t", "r": "\r", "a": "", "b": "", "e": "", "E": "", "f": "", "v": ""}
 VARIABLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z|[0-9]\Z")
 # What the shell acts on in an unquoted heredoc.
 HEREDOC_LIVE = re.compile(r"\\([$`\\\n])|`|\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\}|[({@*0-9?#!$-])")
+STDIN = frozenset({"-", "/dev/stdin", "/dev/fd/0"})
 SUBSTITUTIONS = frozenset({"command_substitution", "process_substitution"})
 EXPANSIONS = SUBSTITUTIONS | frozenset({"simple_expansion", "expansion", "arithmetic_expansion"})
 OUTPUT_OPERATORS = frozenset({">", ">>", ">|", "&>", "&>>", ">&"})
@@ -301,6 +351,14 @@ def shown(word: str) -> str:
 def readable(text: str) -> str:
     """The text with its unknown pieces blanked, for the search; a variable's name is not text."""
     return UNKNOWN_PIECE.sub(" ", text)
+
+
+def unescaped(text: str) -> str:
+    """A JSON request body with its `\\uXXXX` read, as `json.dumps` writes any non-ASCII term."""
+    try:
+        return json.dumps(json.loads(text), ensure_ascii=False)
+    except (ValueError, RecursionError):
+        return ""
 
 
 def flag_values(args: list[str], names: frozenset[str], value_flags: frozenset[str] = frozenset()) -> list[str]:
@@ -409,7 +467,7 @@ class Scan:
         self.assigned: dict[str, str] = {}  # variables set to a literal
         self.opaque: dict[str, str] = {}  # variables set to something unknown: name -> its piece
         self.serial = 0
-        self.exported: set[str] = set()
+        self.exported: set[str] = {"GH_REPO"} if os.environ.get("GH_REPO") else set()
         self.written: dict[str, str] = {}  # file key -> text the command leaves there, or UNKNOWN
         self.remotes: dict[str, set[str]] = {}
         self.posts: list[Post] = []
@@ -533,7 +591,11 @@ class Scan:
             if len(parts) == 1 and parts[0].type == "variable_name":
                 return self.variable(self.raw(parts[0]))
         if kind == "command_substitution":
-            out = self.scoped(node)
+            inner = [c for c in node.named_children if c.type != "comment"]
+            if len(inner) == 1 and inner[0].type == "file_redirect":
+                out = self.input_text(inner[0]) or UNKNOWN  # `$(<file)`
+            else:
+                out = self.scoped(node)
             return out.rstrip("\n") if known(out) else UNKNOWN
         if kind == "process_substitution":
             self.scoped(node)
@@ -571,6 +633,16 @@ class Scan:
             return None, f"{shown(name)} 的路徑在執行前判不出來"
         text = read_text(path)
         return (text, "") if text is not None else (None, f"讀不到 {shown(name)}")
+
+    def input_text(self, redirect) -> str | None:
+        """What a `< file` redirect feeds to stdin; None when the redirect is something else."""
+        operator = next((c.type for c in redirect.children if not c.is_named), "")
+        descriptor = next((self.raw(c) for c in redirect.children if c.type == "file_descriptor"), "")
+        targets = redirect.children_by_field_name("destination")
+        if operator != "<" or descriptor not in ("", "0") or not targets:
+            return None
+        content, _ = self.file_text(self.value(targets[0]))
+        return UNKNOWN if content is None else content
 
     # ---- walk ------------------------------------------------------------------------------
     # walk() and the handlers it calls return what the statement writes to stdout when that can be
@@ -655,7 +727,8 @@ class Scan:
         elif kind == "variable_assignment":
             self.assign(node)
         elif kind == "declaration_command":
-            export = any(c.type == "export" for c in node.children)
+            # `export`, or `declare -x` and `typeset -x`.
+            export = any(c.type == "export" or re.match(r"-\w*x", self.raw(c)) for c in node.children)
             for child in node.named_children:
                 if child.type == "variable_assignment":
                     self.assign(child, export)
@@ -664,6 +737,7 @@ class Scan:
         elif kind == "unset_command":
             for child in node.named_children:
                 self.forget(self.raw(child))
+                self.exported.discard(self.raw(child))
         else:
             if kind == "for_statement":
                 variable = node.child_by_field_name("variable")
@@ -742,9 +816,9 @@ class Scan:
                 # Words after the target are further arguments of the command.
                 words += targets[1:]
                 descriptor = next((self.raw(c) for c in redirect.children if c.type == "file_descriptor"), "")
-                if operator == "<" and descriptor in ("", "0"):
-                    content, _ = self.file_text(targets[0])
-                    text = UNKNOWN if content is None else content
+                fed = self.input_text(redirect)
+                if fed is not None:
+                    text = fed
                 elif operator in OUTPUT_OPERATORS and not (operator == ">&" and (targets[0].isdigit() or targets[0] == "-")):
                     outputs.append((operator, self.file_key(targets[0]), descriptor in ("", "1")))
         out = self.walk(body, text, tuple(words)) if body is not None else UNKNOWN
@@ -773,6 +847,9 @@ class Scan:
                     prefix[self.raw(name)] = self.value(value) if value is not None else ""
             elif child.type == "herestring_redirect":
                 stdin = self.value(child.named_children[-1]) if child.named_children else ""
+            elif child.type == "file_redirect":  # written in front of the command
+                fed = self.input_text(child)
+                stdin = stdin if fed is None else fed
         name_node = node.child_by_field_name("name")
         if name_node is None:
             return UNKNOWN
@@ -825,7 +902,7 @@ class Scan:
         elif program == "cat":
             parts = []
             for name in args or ["-"]:  # a flag is read as a file that is not there
-                content = stdin if name == "-" else self.file_text(name)[0]
+                content = stdin if name in STDIN else self.file_text(name)[0]
                 parts.append(UNKNOWN if content is None else content)
             return "".join(parts)
         elif program == "tee":
@@ -852,7 +929,7 @@ class Scan:
                     check=False,
                     env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
                 )
-                self.remotes[cwd] = {m.group(1).lower() for m in GITHUB_REPO.finditer(run.stdout or "")}
+                self.remotes[cwd] = {m.group(1).lower() for m in GITHUB_REMOTE.finditer(run.stdout or "")}
             except (OSError, subprocess.SubprocessError):
                 self.remotes[cwd] = set()
         return self.remotes[cwd]
@@ -879,11 +956,13 @@ class Scan:
         text_flags, file_flags = TEXT_FLAGS.get(key, frozenset()), FILE_FLAGS.get(key, frozenset())
         # The word after any of these is a value, whatever it looks like.
         value_flags = REPO_FLAGS | text_flags | file_flags | LINK_FLAGS
+        value_flags |= OTHER_VALUE_FLAGS | OTHER_SHORT_FLAGS.get(key, frozenset())
         value_flags |= API_VALUE_FLAGS if group == "api" else GIST_VALUE_FLAGS if group == "gist" else frozenset()
         repos = flag_values(words[:at], REPO_FLAGS) + flag_values(words[at + 1 :], REPO_FLAGS, value_flags)
         args = without_flags(words[at + 1 :], REPO_FLAGS, value_flags)
         texts: list[str] = []
         files: list[str] = []
+        inputs: list[str] = []  # JSON request bodies
         published: list[str] = []  # files whose names are posted with them
         settled = False  # the command itself says where the post goes
 
@@ -895,8 +974,8 @@ class Scan:
             method = (methods[-1] if methods else ("POST" if typed or raws or inputs else "GET")).upper()
             endpoint = (positionals(args, value_flags) or [""])[0]
             route = endpoint.split("github.com/", 1)[-1].strip("/")
-            # A method that cannot be told counts as a write once there is something to send.
-            writes = method in WRITE_METHODS or (not known(method) and bool(typed or raws or inputs))
+            # DELETE, or a method that cannot be told, counts as a write once there is something to send.
+            writes = method in WRITE_METHODS or (method not in READ_METHODS and bool(typed or raws or inputs))
             if route == "graphql" or not writes:
                 return None
             parts = route.split("/")
@@ -956,9 +1035,9 @@ class Scan:
 
         if not settled:
             named = repos[-1] if repos else prefix.get("GH_REPO")
-            if not named and "GH_REPO" in self.exported:
-                named = self.assigned.get("GH_REPO") or self.opaque.get("GH_REPO")
-            named = named or os.environ.get("GH_REPO")
+            if named is None and "GH_REPO" in self.exported:
+                held = (self.assigned.get("GH_REPO"), self.opaque.get("GH_REPO"), os.environ.get("GH_REPO"))
+                named = next((value for value in held if value is not None), None)
             if named:
                 post.unsure = False
                 owner = owner_of(named)
@@ -977,51 +1056,135 @@ class Scan:
         if any(not known(t) for t in texts):
             post.unreadable.append("標題或內文含查不出值的變數或命令替換")
         for name in files + published:
-            if name == "-":
+            if name in STDIN:
                 if stdin is None:
                     post.unreadable.append("內文來自 stdin，指令裡看不到")
                 elif not known(stdin):
                     post.unreadable.append("內文來自查不出內容的 pipe 或 heredoc")
                     post.text.append(readable(stdin))
                 else:
-                    post.text.append(stdin)
+                    post.text += [stdin, unescaped(stdin)] if name in inputs else [stdin]
                 continue
             content, why = self.file_text(name)
             if content is None:
                 post.unreadable.append(why)
             else:
-                post.text.append(content)
+                post.text += [content, unescaped(content)] if name in inputs else [content]
         return post
 
 
-def fallback_posts(command: str, cwd: str | None) -> list[Post]:
-    """Without a usable syntax tree: one coarse post per command, searched whole."""
+def plain_heredocs(command: str) -> tuple[str, str]:
+    """(the command with its heredocs written the way the grammar reads, the command without their text).
+
+    The grammar fails on `<<'EOF' 2>&1 | tail` and `<<'EOF'; next`, and ends a heredoc at a line that
+    only resembles the delimiter. Redirects and arguments move in front of the heredoc, what follows `;` moves
+    behind it, and the delimiter becomes a word its text does not hold; the shell reads both alike.
+    """
+    lines, out, heads, at = command.split("\n"), [], [], 0
+    while at < len(lines):
+        line = lines[at]
+        at += 1
+        openers = list(HEREDOC_OPEN.finditer(line))
+        ends, start = [], at
+        for opener in openers:
+            word, tabs = opener.group("word").strip("'\"\\"), opener.group("dash")
+            end = next((n for n in range(start, len(lines)) if (lines[n].lstrip("\t") if tabs else lines[n]) == word), None)
+            if end is None:
+                break
+            quoted = opener.group("word")[0] in "'\"\\"
+            if not quoted and end > start and re.search(r"(?<!\\)(?:\\\\)*\\\Z", lines[end - 1]):
+                # Shells disagree on a delimiter behind a continued line, so where the text ends is open.
+                return command, command
+            ends.append((start, end))
+            start = end + 1
+        if not openers or len(ends) != len(openers):  # no heredoc, or `<<` inside a string
+            out.append(line)
+            heads.append(line)
+            continue
+        heads.append(line)
+        bodies, renamed, last = [], "", 0
+        for opener, (first, end) in zip(openers, ends):
+            text = lines[first:end]
+            name, held = f"KURA_{len(out)}_{first}", "\n".join(text)
+            while name in held:
+                name += "_"
+            quote = "'" if opener.group("word")[0] in "'\"\\" else ""
+            renamed += line[last : opener.start()] + f"<<{opener.group('dash')}{quote}{name}{quote}"
+            last = opener.end()
+            bodies += [*text, name]
+        renamed += line[last:]
+        renamed = WORDS_AFTER_HEREDOC.sub(lambda m: f"{m.group(2).strip()} {m.group(1)}", renamed)
+        following = NEXT_AFTER_HEREDOC.search(renamed) if len(openers) == 1 else None
+        out.append(renamed[: following.start(1)] if following else renamed)
+        out += bodies
+        if following:
+            out.append(following.group(2))
+        at = start
+    return "\n".join(out), "\n".join(heads)
+
+
+def fallback_posts(command: str, heads: str, cwd: str | None) -> list[Post]:
+    """Without a usable syntax tree: one coarse post per command, searched whole.
+
+    It is taken for the user's own only when everything that may name a target (looked for in heads,
+    the command without its heredoc text) names one of their owners.
+    """
+    kinds = [m.group(m.lastindex) for m in FALLBACK_GH.finditer(heads)]
     found = FALLBACK_GH.search(command)
     if not found:
         return []
     post = Post(found.group(found.lastindex))
-    named = FALLBACK_REPO.search(command)
-    if named:
-        post.owners = {named.group(1).lower()}
-    elif post.kind != "api":
-        post.owners = Scan(b"", cwd).remote_owners(cwd)
-    post.gist = post.kind == "gist"
+    post.gist = "gist" in kinds or post.kind == "gist"
+    named = 0
+    for match in FALLBACK_TARGET.finditer(heads):
+        value = match.group(match.lastindex)
+        url = FALLBACK_URL.match(value)
+        owner = url.group(1).lower() if url else owner_of(value)
+        if owner and re.fullmatch(r"[a-z0-9][a-z0-9-]*", owner):
+            post.owners.add(owner)
+            named += 1
+        elif "$" in value or "`" in value:
+            post.unsure = True
+    if "api" in kinds or post.kind == "api":
+        post.unsure = True
+    elif named < max(1, len(kinds)):
+        # Some post names no target, so where the command runs decides it.
+        ambient = os.environ.get("GH_REPO")
+        if ambient:
+            owner = owner_of(ambient)
+            post.owners |= {owner} if owner else set()
+            post.unsure = post.unsure or not owner
+        elif FALLBACK_CD.search(heads):
+            post.unsure = True
+        else:
+            here = Scan(b"", cwd).remote_owners(cwd)
+            post.owners |= here
+            post.unsure = post.unsure or not here
     post.where = "解析不了的指令（" + shown(" ".join(found.group(0).split())) + "）"
     post.text.append(command)
     return [post]
 
 
-def find_posts(command: str, cwd: str | None) -> list[Post]:
-    parser = load_parser() if len(command) <= MAX_COMMAND else None
-    if parser is None:
-        return fallback_posts(command, cwd)
+def scan_posts(parser, command: str, cwd: str | None) -> list[Post] | None:
+    """The posts of a command, or None when the grammar cannot read it as the shell does."""
     source = command.encode("utf-8", "replace")
     tree = parser.parse(source)
     scan = Scan(source, cwd)
     if tree.root_node.has_error or not scan.heredocs_match_the_shell(tree.root_node):
-        return fallback_posts(command, cwd)
+        return None
     scan.walk(tree.root_node)
     return scan.posts
+
+
+def find_posts(command: str, cwd: str | None) -> list[Post]:
+    parser = load_parser() if len(command) <= MAX_COMMAND else None
+    posts = scan_posts(parser, command, cwd) if parser is not None else None
+    if posts is not None:
+        return posts
+    rewritten, heads = plain_heredocs(command)
+    if parser is not None and rewritten != command:
+        posts = scan_posts(parser, rewritten, cwd)
+    return posts if posts is not None else fallback_posts(command, heads, cwd)
 
 
 def answer(decision: str, reason: str) -> dict:
