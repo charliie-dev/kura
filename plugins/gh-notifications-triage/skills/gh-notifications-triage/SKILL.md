@@ -1,5 +1,6 @@
 ---
 name: gh-notifications-triage
+disable-model-invocation: true
 description: "Work through the GitHub notification inbox with gh: group the threads, mark merged and closed ones done, check whether each CI failure still matters, and explain release notifications one app at a time with whether they affect the user's setup. Use when the user asks to clean up, triage or go through GitHub notifications; 清 GitHub 通知、整理通知、看一下 release 通知. Do not use for reviewing a pull request (pr-review), for handling Copilot's review comments (copilot-tools:review-loop), or for project issue boards."
 ---
 
