@@ -291,6 +291,32 @@ PY
   [[ "${output}" == *"unexpected probe diagnostic"* ]]
 }
 
+@test "a process that exited but is not reaped yet is no live process group" {
+  [[ "$(uname -s)" == Darwin ]] || skip "only macOS answers EPERM for such a group"
+  zombie="${BATS_TEST_TMPDIR}/zombie"
+  cat >"${zombie}" <<'EOF'
+#!/usr/bin/env python3
+# Leaves one exited process in its group; that one's parent, outside the group, does not reap it.
+import os
+import sys
+import time
+if os.fork() == 0:
+    if os.fork() == 0:
+        os._exit(0)
+    os.setsid()
+    os.closerange(0, 3)
+    time.sleep(2)
+    os._exit(0)
+time.sleep(0.3)
+print("CLERK_PREFLIGHT_ERROR code=gh-unreachable")
+print(f"gh probe: [Errno 2] No such file: {os.environ['GH_BIN']!r}", file=sys.stderr)
+sys.exit(2)
+EOF
+  chmod +x "${zombie}"
+  run python3 "${PROBE_CHECK}" "${zombie}" "${state}" "${BATS_TEST_TMPDIR}/missing-gh" oserror ""
+  [ "${status}" -eq 0 ] || { echo "${output}"; false; }
+}
+
 @test "hanging gh probe respects the real ten-second budget and reaps the probe" {
   make_hanging_probe
   run python3 "${PROBE_CHECK}" "${SCRIPT}" "${state}" "${STUB_BIN}/gh" timeout "${GH_PROBE_PID_FILE}"

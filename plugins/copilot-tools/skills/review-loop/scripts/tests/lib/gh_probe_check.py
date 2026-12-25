@@ -39,15 +39,16 @@ def check(script, state_path, probe, mode, pid_path):
             stdout, stderr = process.communicate(timeout=3)
         elapsed = time.monotonic() - started
         leaked = False
+        # macOS answers EPERM while the group holds only killed processes that are not reaped yet.
         try:
             os.killpg(process.pid, 0)
             leaked = True
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
     finally:
         try:
             os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
         process.wait(timeout=3)
 
