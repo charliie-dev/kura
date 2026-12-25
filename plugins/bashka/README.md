@@ -61,10 +61,14 @@ settings.json merger is replaced by the plugin's hooks.json.
 Nonmatches produce no output. Malformed JSON, conflicting aliases, truncated input, syntax errors,
 and controlled resource failures produce a valid deny. A syntax-error deny also names the valid
 Bash that tree-sitter-bash 0.25.1 rejects and its rewrite: a redirect after a heredoc on a
-pipeline line (tree-sitter/tree-sitter-bash#350), a bare `==` word, and parentheses inside
-`${var:+...}`. A simple command, declaration, `unset` or file redirect with a bare newline
-between two of its words is denied too ("the parser read two lines as one command"):
-tree-sitter-bash 0.25.1 can drop the newline after a pipeline of three or more stages, and drops
+pipeline line (tree-sitter/tree-sitter-bash#350), a bare `==` word, two heredocs on one line, and
+parentheses inside `${var:+...}`. The parser takes the words of a group, loop, branch or function
+behind `time` and `!` for plain ones, and puts what follows a heredoc on its line
+(`cmd <<EOF | tail`) under the heredoc; such a text is judged a second time with blanks in place of
+the `time`, `!` or heredoc, which the parser reads right. A simple command, declaration, `unset` or
+file redirect with a bare newline between two of its words is denied too ("the parser read two lines
+as one command"): tree-sitter-bash 0.25.1 can drop the newline after a pipeline of three or more
+stages, and drops
 it after a command when the next line starts with a backslash (`\git …`). It then reads the next
 line as more words of the command (or of a redirect ending it), which hides that line's command
 from every rule; the hint says to end the earlier line with `;`. A line of assignments read
@@ -115,11 +119,12 @@ command that defines a `grep` function or runs code the hook does not see (`sour
 **Pipefail, a closed list.** A test, lint, type-check or build whose exit status is hidden by a pipe
 gets `set -o pipefail; ` in front only when hidden statuses are the sole issue, nothing at the top
 level runs code the hook does not see (`eval`, `source`, `.`, `trap`, `builtin`, `alias`, a function
-named `tail`, or a compound command after `!` or `time`, which the parser misreads), the text does
-not mention the option itself (`pipefail`, `SHELLOPTS`), no `set`, `setopt`, `unsetopt` or `shopt`
-lists the options or takes a word the hook cannot read, the check itself is the first stage (alone
-in its group if it has one; a list, loop or branch may end with a guard's status, a background job
-always with 0), no later stage has its input redirected, and either
+named `tail`, or a group in braces, loop, branch or function behind `!` or `time`), no heredoc is
+itself piped on its line (`cmd <<EOF | tail`), the text does not mention the option itself
+(`pipefail`, `SHELLOPTS`), no `set`, `setopt`, `unsetopt` or `shopt` lists the options or takes a
+word the hook cannot read, the check itself is the first stage (alone in its group if it has one; a
+list, loop or branch may end with a guard's status, a background job always with 0), no later stage
+has its input redirected, and either
 
 1. every pipeline of the command, substitutions included, is a check followed only by `tail` stages
    that take counts and no file (such a `tail` reads everything and returns 0, so the pipeline's
@@ -188,8 +193,12 @@ standalone it passes unchanged.
 Commit and tag signing must stay on: `--no-gpg-sign`, `--no-sign`, a false
 `-c commit.gpgsign=`/`-c tag.gpgsign=` and `git config` writes or unsets of those keys are
 denied. A test, lint, type-check or build whose exit status is hidden by a pager without
-`pipefail`, overwritten by a later `echo`, or discarded with `|| true` is denied too. These policy
-denials share one "Policy guard" reason.
+`pipefail`, overwritten by a later `echo`, or discarded with `|| true` is denied too. Not seen: a
+pager in a group or subshell of a later stage (`pytest | (tail -5)`), a check in a branch of an `if`
+or `case` with a later command behind it, a `set -e` that a `!` in front of its group switches off,
+and all but the last round of a loop, which ends with that round's status. A `set -e` counts only at
+the start of the group or loop body the check is in, so `set -e`, newline, `{ pytest; echo done; }`
+is denied. These policy denials share one "Policy guard" reason.
 
 The `PostToolUseFailure` hook is separate. When the failure text shows an unreachable signing
 agent or missing signing key, it adds context telling the agent to stop and ask the user to

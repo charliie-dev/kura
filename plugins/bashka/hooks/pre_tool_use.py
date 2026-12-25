@@ -82,6 +82,18 @@ GIT_OPTION_OPERANDS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}
 UNSEEN_CODE = {"eval", "source", ".", "trap", "builtin", "alias"} | set(
     "! { } if then elif else fi for while until do done select function".split()
 )
+# What the parser reads as plain words behind a reserved `time` or `!`.
+OPENERS = set(b"{ if for while until select function".split())
+# What the parser rightly puts under a heredoc; anything else is the rest of the command's line.
+HEREDOC_PARTS = set(
+    "file_descriptor << <<- heredoc_start heredoc_body heredoc_end "
+    "file_redirect herestring_redirect comment".split()
+)
+# Words that may span lines: a newline in them does not end the command's line.
+MULTILINE = set(
+    "string raw_string ansi_c_string expansion arithmetic_expansion command_substitution "
+    "process_substitution".split()
+)
 # Commits and tags must stay signed; a signing failure is reported, never bypassed.
 GIT_SIGN_KEYS = {"commit.gpgsign", "tag.gpgsign"}
 GIT_FALSE = {"false", "no", "off", "0", ""}
@@ -177,7 +189,8 @@ PIPE_STATUS = {"PIPESTATUS", "pipestatus"}
 PARSE_HINT = (
     "The parser rejects some valid Bash: write redirects before a heredoc "
     "(cmd 2>&1 <<'EOF' | head, not cmd <<'EOF' 2>&1 | head), quote a bare == "
-    "(echo '=='), and keep parentheses out of ${var:+...} words; or save a long "
+    "(echo '=='), start only one heredoc per line, and keep parentheses out of ${var:+...} "
+    "words; or save a long "
     "script with the Write tool and run that file. If the command itself is "
     "malformed (unbalanced quotes, backticks inside double quotes), fix it instead."
 )
@@ -623,6 +636,9 @@ class Heredoc:
     end_row: int | None  # where the parser ended it
     body: tuple  # byte range of the parser's body
     quoted: bool  # any quoting character in the word
+    operator: int  # where the redirect starts
+    first: int  # the line its data starts on
+    rest: bool  # whether more than redirects follow on its line
 
 
 def heredoc_delimiter(word):
@@ -647,6 +663,43 @@ def heredoc_delimiter(word):
     return bytes(out)
 
 
+def in_word(node, at):
+    """Whether the byte `at` is in a string, an expansion, a substitution or `((…))` below the
+    node."""
+    holder = node.descendant_for_byte_range(at, at + 1)
+    while holder is not None and holder != node:
+        if holder.type in MULTILINE or holder.child_count and holder.children[0].type == "((":
+            return True
+        holder = holder.parent
+    return False
+
+
+def first_data_row(node, source):
+    """The line a heredoc's data starts on, by newlines, since the parser can take the first line of
+    data for words of the command. A newline in a word does not end the command's line, nor does one
+    behind a backslash that is in no token."""
+    start = next(c for c in node.children if c.type == "heredoc_start")
+    row, end = start.start_point[0] + 1, source.index(b"\n", start.end_byte)
+    while in_word(node, end) or (
+        source[end - 1 : end] == b"\\" and node.descendant_for_byte_range(end - 1, end).child_count
+    ):
+        row, end = row + 1, source.index(b"\n", end + 1)
+    return row
+
+
+def last_token(root, source, end):
+    """The last token before the byte `end` that is no comment."""
+    while True:
+        end = len(source[:end].rstrip())
+        token = root.descendant_for_byte_range(end - 1, end)
+        if token.type == "comment":
+            end = token.start_byte
+        elif token.child_count:
+            end -= 1  # the backslash of a continued line is in no token
+        else:
+            return token
+
+
 def verify_heredocs(records, source):
     """Find each here-document's terminator by scanning lines (the shell's rule: a line that is
     exactly the delimiter, leading tabs allowed with <<-) and require the parser to agree.
@@ -666,21 +719,20 @@ def verify_heredocs(records, source):
             ),
             default=0,
         )
-        terminator = next(
-            (
-                row
-                for row in range(max(record.row + 1, floor), len(lines))
-                if lines[row] == delimiter
-                or (record.dash and lines[row].lstrip(b"\t") == delimiter)
-            ),
-            None,
-        )
+        # The text of the lines before that a trailing backslash joins to this one, if any.
+        terminator, joined = None, None
+        for row in range(max(record.row + 1, floor), len(lines)):
+            line = lines[row]
+            whole = (joined or b"") + line
+            if delimiter in (
+                (line.lstrip(b"\t"), whole.lstrip(b"\t")) if record.dash else (line, whole)
+            ):
+                # Shells disagree about a delimiter that a line is joined to.
+                terminator = row if joined is None else None
+                break
+            continued = not record.quoted and (len(line) - len(line.rstrip(b"\\"))) % 2
+            joined = whole[:-1] if continued else None
         if terminator is None or record.end_row != terminator:
-            raise Deny(HEREDOC_MISMATCH)
-        # In an unquoted body a trailing backslash joins the terminator to the line before it
-        # in some shells.
-        last = lines[terminator - 1] if terminator > record.row + 1 else b""
-        if not record.quoted and (len(last) - len(last.rstrip(b"\\"))) % 2:
             raise Deny(HEREDOC_MISMATCH)
         ends.append((record, terminator))
     return ends
@@ -698,10 +750,12 @@ class Classifier:
         self.defines_grep = False
         # Whether code this does not see (UNSEEN_CODE) runs at the top level.
         self.unseen_code = False
-        # The top-level pipelines (node, stage infos), for the pipefail prefix.
+        # The top-level pipelines (node, stage infos) of every reading, for the pipefail prefix.
         self.pipelines = []
-        # One list of heredoc records per source being parsed.
+        # One list per source being parsed: heredoc records, and the byte ranges of each `time`
+        # and `!` that hides a compound command from the parser.
         self.heredoc_records = []
+        self.hidden = []
         self.git_ops = []
         self.nesting = 0
         # One entry per source being parsed: whether pipefail is on or PIPESTATUS is read, and
@@ -741,7 +795,9 @@ class Classifier:
 
     def parse(self, source, nested=False, pipefail=False):
         self.budget.source(source, nested)
+        return self.judge(source, nested, pipefail)
 
+    def judge(self, source, nested, pipefail, reads_stages=False):
         def read(offset, _point):
             self.budget.check()
             return source[offset : offset + 4096]
@@ -752,22 +808,71 @@ class Classifier:
             raise Deny(PARSE_FAILURE)
         # `set -o pipefail` turns it on when its command is visited, in source order;
         # `bash -o pipefail -c code` starts the code with it on.
-        self.reads_stages.append(reads_pipe_status(tree.root_node, source))
+        self.reads_stages.append(reads_stages or reads_pipe_status(tree.root_node, source))
         self.pipefail.append(pipefail or self.reads_stages[-1])
         self.heredoc_records.append([])
+        self.hidden.append([])
+        known, budget = len(self.sandbox_issues), self.budget
+        spent = budget.bytes, budget.nodes, budget.parses
         try:
             info = self.visit(tree.root_node, source, 0)
         finally:
             self.pipefail.pop()
-            self.reads_stages.pop()
+            reads_stages = self.reads_stages.pop()
             records = self.heredoc_records.pop()
+            hidden = self.hidden.pop()
         heredocs = verify_heredocs(records, source)
         if not nested:
+            # Each reading on its own: one that is read twice is still one command.
             self.check_git(tree.root_node)
-            self.settle_rewrites(heredocs, source)
+            self.git_ops = []
+        lengths = (len(line) + 1 for line in source.split(b"\n"))
+        starts = list(itertools.accumulate(lengths, initial=0))
+        # The parser reads the words behind `time {` as plain ones and hangs what follows a heredoc on
+        # its line under the heredoc. Without the two it reads the rest right, so that is judged as
+        # well, with blanks in their place: every offset stays.
+        text = bytearray(source)
+        if hidden:
+            del self.sandbox_issues[known:]  # found again below unless the misreading made them
+            for start, end in hidden:
+                text[start:end] = b" " * (end - start)
+        else:
+            rest = [(r, starts[r.first], starts[end + 1]) for r, end in heredocs if r.rest]
+            for (r, first, end), after in itertools.zip_longest(rest, rest[1:]):
+                if after and after[0].operator < end:
+                    continue  # its data holds the next one, which is judged first
+                last = last_token(tree.root_node, source, first)
+                # Behind three stages the parser loses a newline, but no `;`.
+                stop = b" " if last.type in {"|", "|&", "||", "&&"} else b";"
+                text[r.operator : r.start[1]] = b" " * (r.start[1] - r.operator)
+                text[last.end_byte : end] = stop.ljust(end - last.end_byte)
+        if text != source:
+            if not nested:
+                self.rewrites = []
+            # The limits are for one reading; the deadline is for all.
+            budget.bytes, budget.nodes, budget.parses = spent
+            # What the data did, now that it is blank, still counts.
+            again = self.judge(bytes(text), nested, pipefail, reads_stages)
+            again.network |= info.network
+            return again
+        if not nested:
+            self.settle_rewrites(heredocs, starts)
         return info
 
-    def settle_rewrites(self, heredocs, source):
+    def misread(self, node, source):
+        """Note a reserved `time` or `!` in front of a compound command."""
+        # The parser takes `{ {` for one word.
+        words = [
+            (source[c.start_byte : c.end_byte].split() or [b""])[0] for c in node.children[:3]
+        ]
+        if words[0] == b"time":
+            size = 2 if words[1:2] == [b"-p"] else 1
+            if words[size : size + 1] and words[size] in OPENERS | {b"!"}:
+                self.hidden[-1].append((node.start_byte, node.children[size - 1].end_byte))
+        elif words[0] in OPENERS and node.parent.type == "negated_command":
+            self.hidden[-1].append((node.parent.start_byte, node.parent.start_byte + 1))
+
+    def settle_rewrites(self, heredocs, starts):
         """A function named grep makes a bare grep that function, and unseen code may define one:
         leave it.
         Heredoc data is never edited: nothing on the lines between a heredoc and its terminator
@@ -775,8 +880,6 @@ class Classifier:
         if self.defines_grep or self.unseen_code:
             self.rewrites = []
             return
-        lengths = (len(line) + 1 for line in source.split(b"\n"))
-        starts = list(itertools.accumulate(lengths, initial=0))
         self.rewrites = [
             edit
             for edit in self.rewrites
@@ -802,8 +905,8 @@ class Classifier:
             for _, stages in self.pipelines
         ):
             return True
-        if len(self.pipelines) == 1:
-            node, stages = self.pipelines[0]
+        if len({node.byte_range for node, _ in self.pipelines}) == 1:
+            node, stages = self.pipelines[-1]
             reads = stages[-1].drains or stages[-1].pager != "tail"
             return len(stages) == 2 and reads and last_thing(node)
         return False
@@ -894,6 +997,7 @@ class Classifier:
         if node.type == "heredoc_redirect":
             self.heredoc_redirect(node, source)
         if node.type == "command":
+            self.misread(node, source)
             return self.command(node, named, info)
         if node.type == "pipeline":
             self.pipeline(named)
@@ -1025,6 +1129,9 @@ class Classifier:
                 end_row=end.start_point[0] if end is not None else None,
                 body=(body.start_byte, body.end_byte) if body is not None else (0, 0),
                 quoted=bool(set(word) & set(b"'\"\\")),
+                operator=node.start_byte,
+                first=first_data_row(node, source),
+                rest=any(c.type not in HEREDOC_PARTS for c in node.children),
             )
         )
 
@@ -1118,15 +1225,10 @@ class Classifier:
     def heredoc(self, node, source, sink):
         if not sink:
             return
-        rows = {child.type: child.start_point[0] for child in node.children}
-        if "heredoc_end" in rows:
-            # By lines, since the parser can take the first one for words of the command. When the
-            # command's own line ends in a backslash (it goes on, or that is a comment) the parser
-            # knows where the data starts.
-            lines, first = source.split(b"\n"), rows["heredoc_start"] + 1
-            if lines[first - 1].endswith(b"\\"):
-                first = rows.get("heredoc_body", first)
-            self.nested(b"\n".join(lines[first : rows["heredoc_end"]]).decode("utf-8"))
+        end = next((c for c in node.children if c.type == "heredoc_end"), None)
+        if end is not None:
+            lines = source.split(b"\n")[first_data_row(node, source) : end.start_point[0]]
+            self.nested(b"\n".join(lines).decode("utf-8"))
 
 
 def branch_lasts(node, named):
@@ -1161,7 +1263,8 @@ def errexit_state(name, operands):
         if not re.fullmatch(r"[-+][A-Za-z]+", option):
             break  # `--` or the first positional argument
         values = [next(words, "") for letter in option if letter == "o"]
-        if None in values:
+        # Behind an `-o` without a name, `+e` is a flag again.
+        if any(v is None or v[:1] in {"-", "+"} for v in values):
             return False
         if "e" in option or "errexit" in values:
             state = option[0] == "-"

@@ -98,6 +98,7 @@ class Rewrite(Fixture):
         self.rewritten("cd x && grep -r é .", "cd x && command grep -r é .")
         self.rewritten("grep -rnA3 x src/", "command grep -rnA3 x src/")
         self.rewritten("grep -r x . ; echo 'grep -r z'", "command grep -r x . ; echo 'grep -r z'")
+        self.rewritten("grep -r x .; bash -c 'time { ls; }'", "command grep -r x .; bash -c 'time { ls; }'")
 
     def test_grep_forms_left_alone(self):
         for command in (
@@ -189,6 +190,7 @@ class Rewrite(Fixture):
             "set -u; set -- -e; pytest; echo done",
             "set -u; set -e; shopt -u -o errexit; pytest; echo done",
             "set -u; set -e; unsetopt errexit; pytest; echo done",
+            "set -u; set -e; set -o +e; pytest; echo done",
         ):
             with self.subTest(command=command):
                 self.denied(command, "overwritten by a later command")
