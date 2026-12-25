@@ -1,5 +1,5 @@
 name = "always-on-size-gate"
-version = "0.1.0"
+version = "0.1.1"
 description = "Security gate: blocks Write/Edit/MultiEdit that grow always-on rule files (CLAUDE.md, rules/common, rules/external) past their size caps; shrinking edits always pass"
 category = "security"
 keywords = ["security", "claude-md", "rules", "size", "hook"]

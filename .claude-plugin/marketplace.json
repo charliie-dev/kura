@@ -48,7 +48,7 @@
     {
       "name": "always-on-size-gate",
       "source": "./plugins/always-on-size-gate",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "description": "Security gate: blocks Write/Edit/MultiEdit that grow always-on rule files (CLAUDE.md, rules/common, rules/external) past their size caps; shrinking edits always pass",
       "author": {
         "name": "charliie-dev"
@@ -229,7 +229,7 @@
     {
       "name": "dotenv-read-gate",
       "source": "./plugins/dotenv-read-gate",
-      "version": "0.1.2",
+      "version": "0.1.3",
       "description": "Security gate: blocks printing .env-style secret files through Read or Bash; listing key names and grepping non-secret keys still pass; asks before varlock prints a sensitive value in plaintext",
       "author": {
         "name": "charliie-dev"
@@ -316,7 +316,7 @@
     {
       "name": "imp",
       "source": "./plugins/imp",
-      "version": "0.1.2",
+      "version": "0.1.3",
       "description": "Contract-first PR flow for repositories checked by charliie-dev/meta: imp and contract-review skills, Contract reminders and Stop receipt gate, and a permit gate against loosening Contracts",
       "author": {
         "name": "charliie-dev"
@@ -386,7 +386,7 @@
     {
       "name": "pr-review",
       "source": "./plugins/pr-review",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "description": "Multi-seat pull request review: pr-review and review-method skills, reviewer subagents (code, Python, TypeScript, security, spec compliance) and a gate that keeps final review reports writable only through the projection script",
       "author": {
         "name": "charliie-dev"
