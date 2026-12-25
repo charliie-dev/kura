@@ -1299,10 +1299,12 @@ class Release(Base):
         seen = json.loads((self.gate / "full.json").read_text())["seen"]
         self.assertEqual((len(seen), seen[0], seen[-1]), (finish_gate.MAX_SEEN, "k1", key))
 
-    def test_a_turn_whose_first_stop_blocks_still_prunes(self):
+    def test_a_turn_prunes_on_its_first_stop_also_when_that_blocks(self):
         self.stop(BAD, session="old")
         past = time.time() - finish_gate.STALE - 60
         os.utime(self.gate / "old.json", (past, past))
+        self.stop(GOOD, active=True, session="other")
+        self.assertTrue((self.gate / "old.json").exists())
         self.assertEqual(self.stop(BAD, session="other")["decision"], "block")
         self.assertFalse((self.gate / "old.json").exists())
 
@@ -1314,14 +1316,17 @@ class Release(Base):
         leftover_tmp.write_text("{}")
         notes = self.gate / "notes.txt"
         notes.write_text("keep")
+        link = self.gate / "link.json"
+        link.symlink_to(notes)
         before = self.log.read_bytes()
-        for p in (self.gate / "old.json", leftover_tmp, notes, self.log):
-            os.utime(p, (past, past))
+        for p in (self.gate / "old.json", leftover_tmp, notes, link, self.log):
+            os.utime(p, (past, past), follow_symlinks=False)
         self.assertIsNone(self.stop(GOOD, session="other"))
         self.assertFalse((self.gate / "old.json").exists())
         self.assertFalse(leftover_tmp.exists())
         self.assertTrue((self.gate / "recent.json").exists())
         self.assertEqual(notes.read_text(), "keep")
+        self.assertTrue(link.is_symlink())
         self.assertTrue(self.log.read_bytes().startswith(before))
 
 
@@ -1538,6 +1543,15 @@ class PathologicalLog(Base):
         os.chmod(self.log, 0o644)
         self.assertEqual(self.stop(BAD)["decision"], "block")
         self.assertEqual(os.stat(self.log).st_mode & 0o777, 0o600)
+
+    def test_a_log_of_another_user_is_not_written(self):
+        self.log.write_text("")
+        with unittest.mock.patch.dict(os.environ, {"FINISH_GATE_STATE_DIR": str(self.state)}):
+            with unittest.mock.patch.object(finish_gate.os, "getuid", return_value=os.getuid() + 1):
+                finish_gate.audit({"action": "pass"})
+            self.assertEqual(self.log.read_text(), "")
+            finish_gate.audit({"action": "pass"})  # the same call by its owner writes the line
+        self.assertEqual(self.records(), [{"action": "pass"}])
 
     def test_directory_log_is_skipped(self):
         self.log.mkdir()
