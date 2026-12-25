@@ -46,9 +46,9 @@ user-rejected result never does, so rejected ones are left out of this share). T
 the origin and week tables is that share. When fewer than half of the Bash results of a week, of an
 origin or of the whole selection carry it, accepted and the prompt rate print as n/a (null in
 JSON); the first table's accepted, main and sub columns and their TOTAL go n/a when the whole
-selection is not measurable. The prompt rate is accepted per 1000 Bash calls that carry the flag
-plus rejected per 1000 Bash calls; it is n/a too over zero Bash calls, and when there are accepted
-prompts but no Bash call that carries the flag.
+selection is not measurable. The prompt rate is accepted (scaled up by the share of calls that carry
+the flag) plus rejected, per 1000 Bash calls; it is n/a too over zero Bash calls, and when there are
+accepted prompts but no Bash call that carries the flag.
 
 Duplicates: one event per (kind, tool call id); prompt, denial and AskUserQuestion events of a
 call share one slot (an AskUserQuestion beats a prompt, a `hook:` group beats other groups, else
@@ -224,7 +224,8 @@ def handle_record(o: dict, st: FileState) -> None:
     if t == "assistant":
         for c in (o.get("message") or {}).get("content") or []:
             if isinstance(c, dict) and c.get("type") == "tool_use":
-                st.uses[c.get("id")] = {"name": c.get("name"), "input": c.get("input"), "ts": ts}
+                inp = c.get("input") if isinstance(c.get("input"), dict) else {}
+                st.uses[c.get("id")] = {"name": c.get("name"), "dds": bool(inp.get("dangerouslyDisableSandbox")), "ts": ts}
     elif t == "attachment":
         a = o.get("attachment") or {}
         so = a.get("stdout")
@@ -279,7 +280,6 @@ def extract_file(path: str, since: str, stats: Counter) -> list[dict]:
 
 def classify(o: dict, tr: dict, pd: dict, use: dict, hooks: dict[str, list[str]]) -> list[dict]:
     name = use.get("name")
-    inp = use.get("input") if isinstance(use.get("input"), dict) else {}
     tid = tr.get("tool_use_id")
     text = flat_text(tr.get("content"))
     out: list[dict] = []
@@ -294,7 +294,6 @@ def classify(o: dict, tr: dict, pd: dict, use: dict, hooks: dict[str, list[str]]
     if name == "AskUserQuestion":
         out.append({"k": "askq", "wait_s": secs, "answered": not tr.get("is_error")})
         return out
-    dds = bool(inp.get("dangerouslyDisableSandbox"))
     if (user_answered and dec in ("accept", "reject")) or rejected_before_run:
         accepted = user_answered and dec == "accept"
         asks = hooks.get(tid) or []
@@ -304,7 +303,7 @@ def classify(o: dict, tr: dict, pd: dict, use: dict, hooks: dict[str, list[str]]
             group = REJECTED_UNKNOWN  # no hook reason is stored for a call that did not run
         elif pd.get("circuitBreaker"):
             group = "builtin: " + str(pd["circuitBreaker"])[:GROUP_CAP]
-        elif dds:
+        elif use.get("dds"):
             group = "sandbox override"
         elif pd.get("reasonCode"):
             group = "builtin: " + str(pd["reasonCode"])[:GROUP_CAP]
@@ -507,11 +506,11 @@ def build_report(events: list[dict]) -> dict:
         return round(1000 * n / c["bash"], 1) if c["bash"] else None
 
     def rate(c: Counter) -> float | None:
-        """Accepted per 1000 Bash calls that carry the flag plus rejected per 1000 Bash calls."""
+        """Prompts per 1000 Bash calls; accepted is scaled up by the share of calls that carry the flag."""
         if not c["bash"] or blind(c) or (c["accepted"] and not c["bash_pd"]):
             return None
-        acc = 1000 * c["accepted"] / c["bash_pd"] if c["bash_pd"] else 0.0
-        return round(acc + 1000 * c["rejected"] / c["bash"], 1)
+        accepted = c["accepted"] * den(c) / c["bash_pd"] if c["bash_pd"] else 0
+        return round(1000 * (accepted + c["rejected"]) / c["bash"], 1)
 
     def pd_pct(c: Counter) -> float | None:
         return round(100 * c["bash_pd"] / den(c), 1) if den(c) > 0 else None

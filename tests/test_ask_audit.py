@@ -169,7 +169,7 @@ class Audit(Base):
         self.assertEqual({k: main[k] for k in cols}, {"bash": 13, "accepted": 6, "rejected": 2, "denied": 3, "askq": 2})
         self.assertEqual({k: sub[k] for k in cols}, {"bash": 3, "accepted": 1, "rejected": 0, "denied": 1, "askq": 1})
         # accepted per flagged Bash call plus rejected per Bash call: 750.0 + 153.8, and 500.0 + 0
-        self.assertEqual((main["prompts_per_1k_bash"], main["denied_per_1k_bash"]), (903.8, 230.8))
+        self.assertEqual((main["prompts_per_1k_bash"], main["denied_per_1k_bash"]), (788.5, 230.8))
         self.assertEqual((sub["prompts_per_1k_bash"], sub["denied_per_1k_bash"]), (500.0, 333.3))
         # 8 of main's 11 Bash results (b7, b8 rejected, left out) carry permissionDecision; 2 of sub's 3
         self.assertEqual((main["pd_pct"], sub["pd_pct"]), (72.7, 66.7))
@@ -207,7 +207,7 @@ class Audit(Base):
         rows = {line.split("  ")[0].strip(): line.split() for line in text.splitlines() if line.strip()}
         self.assertEqual(rows["rejected: trigger not recorded"][-4:], ["0", "1", "1", "0"])
         self.assertEqual(rows["TOTAL"][-4:], ["7", "2", "8", "1"])
-        self.assertEqual(rows["main"][1:], ["13", "72.7%", "6", "2", "3", "2", "903.8", "230.8"])
+        self.assertEqual(rows["main"][1:], ["13", "72.7%", "6", "2", "3", "2", "788.5", "230.8"])
         self.assertEqual(rows["sub"][1:], ["3", "66.7%", "1", "0", "1", "1", "500.0", "333.3"])
         self.assertEqual(rows["2026-03-02"][1:], ["15", "76.9%", "7", "2", "4", "2"])
         self.assertEqual(rows["2026-03-09"][1:], ["1", "0.0%", "n/a", "0", "0", "1"])
@@ -454,6 +454,9 @@ class Rules(Base):
         # a rejected result alone says nothing about the format
         rep, *_ = self.run_records(bash(D1, "o1", "ls", top=REJECT))
         self.assertEqual((rep["origin"]["main"]["accepted"], rep["origin"]["main"]["pd_pct"]), (0, None))
+        # one accepted and one rejected of two calls are 1000 prompts per 1000 calls
+        rep, *_ = self.run_records(bash(D1, "o1", "ls", top=REJECT) + bash(D2, "o2", "ls", top=pd()))
+        self.assertEqual(rep["origin"]["main"]["prompts_per_1k_bash"], 1000.0)
         # an accepted prompt with no Bash call to measure it against gives no rate
         rep, *_ = self.run_records(bash(D1, "o1", "ls", top=REJECT)
                                    + [use(D1 + "10Z", "w1", "Write", file_path="x"), result(D1 + "15Z", "w1", **pd())])
