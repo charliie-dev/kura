@@ -577,6 +577,7 @@ class Rules(Base):
         ev = self.d / "e.jsonl"
         rows = [
             {"k": "prompt", "ts": "2026-03-02T10:00:05Z", "id": "a", "accepted": True},
+            {"k": "prompt", "ts": "2026-03-02T10:00:05Z", "id": "d", "group": "g"},  # no outcome
             {"k": "deny", "ts": "2026-03-02T10:00:05Z", "id": "b"},
             {"k": "bash", "ts": 1772445605, "id": "c"},
             {"k": "nonsense", "ts": "2026-03-02T10:00:05Z"},
@@ -584,7 +585,7 @@ class Rules(Base):
         ]
         ev.write_text("".join(json.dumps(r) + "\n" for r in rows) + "{broken\n")
         r = self.run_tool("report", str(ev), "--format", "json")
-        self.assertIn("5 unparseable lines", r.stderr)
+        self.assertIn("6 unparseable lines", r.stderr)
         self.assertEqual(json.loads(r.stdout)["origin"]["main"]["bash"], 1)
         (self.d / "dir.jsonl").mkdir()
         r = self.run_tool("report", str(self.d / "dir.jsonl"), str(ev), "--format", "json")

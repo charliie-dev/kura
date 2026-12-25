@@ -13,7 +13,8 @@ pointing at the file that gets the new content). Exit status is 1 when no transc
 Events are a Bash call (`bash`), a prompt, a denial or a question (`askq`): one tool call yields
 zero, one or two of them.
 
-All dates, `--since` and the weeks (Monday start) use the UTC date of the record's timestamp.
+All dates, `--since` and the weeks (Monday start) use the date written in the record's timestamp,
+which Claude Code always writes in UTC (`...Z`).
 
 report merges event files (for example one per machine), drops events seen twice and prints:
 
@@ -407,6 +408,8 @@ def valid_event(e: object) -> bool:
     if not isinstance(e.get("k"), str):
         return False
     need = {"bash": (), "askq": (), "prompt": ("group",), "deny": ("gate", "rule")}.get(e["k"])
+    if e["k"] == "prompt" and not isinstance(e.get("accepted"), bool):
+        return False
     return need is not None and all(isinstance(e.get(f), str) for f in need)
 
 
