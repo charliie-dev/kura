@@ -304,10 +304,39 @@ def executable(words):
             return None, index + 1
         name = value.rsplit("/", 1)[-1]
         index += 1
-        if name not in {"env", "command", "sudo"}:
+        if name not in {"env", "command", "sudo", "time"}:
             return name, index
+        if name == "time":
+            end = time_end(words, index)
+            if end is None:
+                # An option not understood: classify as `time` itself.
+                return name, index
+            index = end
+            continue
         index = prefix_end(name, words, index)
     return None, index
+
+
+def time_end(words, index):
+    """Where the command behind `time` starts, or None at an option this does not know:
+    -p -l -h -a -v -q, -o/-f with a value, and NAME=value words."""
+    while index < len(words):
+        value = words[index]
+        if value is None:
+            return None
+        if value == "--":
+            return index + 1
+        if value in {"-p", "-l", "-h", "-a", "-v", "-q"}:
+            index += 1
+        elif value in {"-o", "-f"}:
+            index += 2
+        elif value.startswith("-"):
+            return None
+        elif "=" in value:
+            index += 1  # NAME=value, as env takes it
+        else:
+            return index
+    return index
 
 
 def prefix_end(name, words, index):
