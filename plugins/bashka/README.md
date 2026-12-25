@@ -61,7 +61,14 @@ Nonmatches produce no output. Malformed JSON, conflicting aliases, truncated inp
 and controlled resource failures produce a valid deny. A syntax-error deny also names the valid
 Bash that tree-sitter-bash 0.25.1 rejects and its rewrite: a redirect after a heredoc on a
 pipeline line (tree-sitter/tree-sitter-bash#350), a bare `==` word, and parentheses inside
-`${var:+...}`. ANSI-C quoting in executable names and static shell/eval code is rejected rather
+`${var:+...}`. A simple command, declaration, `unset` or file redirect with a bare newline
+between two of its words is denied too ("the parser read two lines as one command"):
+tree-sitter-bash 0.25.1 can drop the newline after a pipeline of three or more stages, and drops
+it after a command when the next line starts with a backslash (`\git …`). It then reads the next
+line as more words of the command (or of a redirect ending it), which hides that line's command
+from every rule; the hint says to end the earlier line with `;`. A line of assignments read
+together with the command below it (`A=1 B=2`, newline, `make`) hides nothing and passes.
+ANSI-C quoting in executable names and static shell/eval code is rejected rather
 than decoded; ordinary ANSI-C-quoted arguments to commands such as printf pass. Claude snake_case
 and Grok camelCase fields are supported together, including `PreToolUse`/`pre_tool_use` and
 `Bash`/`run_terminal_command` equivalents (kura's runner normalizes Grok and Codex payloads to

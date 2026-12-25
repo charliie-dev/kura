@@ -45,6 +45,16 @@ GIT_NO_SIGN_FLAGS = {"--no-gpg-sign", "--no-sign"}
 GIT_CONFIG_UNSET = {"--unset", "--unset-all", "unset"}
 SIGNING_AGENT = "gui/$(id -u)/org.nix-community.home.ssh-signing-agent"
 PARSE_FAILURE = "shell syntax could not be parsed completely"
+# tree-sitter-bash 0.25.1 can drop the newline after a pipeline of three or more stages and read
+# the next line as more arguments of the last stage, without an error node: that line's command
+# (`… | sort | head\ngit commit …`) is then hidden from every rule here and in agent-guard. It also
+# drops the newline after a command when the next line starts with a backslash (`ls\n\git …`); the
+# newline is then part of that line's first word.
+JOINED_LINES = "the parser read two lines as one command"
+JOINED_HINT = (
+    "End the line before the joined one with `;` (the parser can lose the newline after a "
+    "pipeline, or before a line that starts with a backslash) and resend."
+)
 # Checks whose exit status the agent reads as pass/fail. Piping one into a pager without
 # pipefail, ending the script with an output command after it, or appending `|| true`
 # makes the call report success when the check failed. A loop body's or if/case branch's
@@ -201,6 +211,16 @@ def static_word(kind, text, children):
         return parts[0] if len(parts) == 1 else None
     except ValueError:
         return None
+
+
+def ends_heredoc_line(node, row):
+    """Whether the line `row` starts a here-document around the node, so that the next line is
+    its data."""
+    while node is not None and node.type != "heredoc_redirect":
+        node = node.parent
+    return node is not None and any(
+        c.type == "heredoc_start" and c.start_point[0] == row for c in node.children
+    )
 
 
 def shared_tmp(value):
@@ -571,6 +591,25 @@ class Classifier:
                 shared_tmp(i.literal) for c, i in named if c.type != "file_descriptor"
             ):
                 self.sandbox_issue("a redirect that writes under /tmp")
+        if node.type in {
+            "command",
+            "declaration_command",
+            "unset_command",
+            "file_redirect",
+        }:
+            # A simple command never holds a bare newline between two of its words. After
+            # `A=1 B=2` the parser reads on into the next line, but still names its command, and
+            # after a here-document's own line it reads on into the data.
+            if any(
+                (
+                    source[b.start_byte : b.start_byte + 1] == b"\n"
+                    or b"\n" in source[a.end_byte : b.start_byte].replace(b"\\\n", b"")
+                    and not (node.type == "command" and a.type == "variable_assignment")
+                )
+                and not ends_heredoc_line(node, a.end_point[0])
+                for a, b in itertools.pairwise(node.children)
+            ):
+                raise Deny(JOINED_LINES)
         if node.type == "command":
             return self.command(node, named, info)
         if node.type == "pipeline":
@@ -751,12 +790,14 @@ class Classifier:
     def heredoc(self, node, source, sink):
         if not sink:
             return
-        body = next(
-            (child for child in node.named_children if child.type == "heredoc_body"),
-            None,
-        )
-        if body is not None:
-            self.nested(source[body.start_byte : body.end_byte].decode("utf-8"))
+        rows = {child.type: child.start_point[0] for child in node.children}
+        if "heredoc_end" in rows:
+            # By lines, since the parser can take the first one for words of the command. A
+            # backslash at the end continues the command's own line.
+            lines, first = source.split(b"\n"), rows["heredoc_start"] + 1
+            while (len(lines[first - 1]) - len(lines[first - 1].rstrip(b"\\"))) % 2:
+                first += 1
+            self.nested(b"\n".join(lines[first : rows["heredoc_end"]]).decode("utf-8"))
 
 
 def branch_lasts(node, named):
@@ -877,7 +918,9 @@ def emit_deny(reason):
         return
     # Not an installer: the guard could not check this command, so naming the installer entry
     # would only read as a request to download something.
-    hint = PARSE_HINT + " " if reason == PARSE_FAILURE else ""
+    hint = {PARSE_FAILURE: PARSE_HINT + " ", JOINED_LINES: JOINED_HINT + " "}.get(
+        reason, ""
+    )
     emit(
         f"Bashka guard: {reason}. The original command was not run. {hint}"
         "The guard could not confirm this command is safe: rewrite it in a simpler form, "
