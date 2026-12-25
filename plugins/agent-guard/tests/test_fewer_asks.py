@@ -280,6 +280,11 @@ class SandboxSwitchedOff(Fixture):
 
     def test_managed_files_turn_the_sandbox_on(self):
         env = self.settings(self.OFF)
+        # A file where the drop-in directory belongs cannot be read as one.
+        (self.managed / "managed-settings.d").write_text("")
+        self.assertEqual(self.flagged(env), ASK)
+        (self.managed / "managed-settings.d").unlink()
+        self.assertEqual(self.flagged(env), PASS)
         (self.managed / "managed-settings.json").write_text(self.ON)
         self.assertEqual(self.flagged(env), ASK)
         (self.managed / "managed-settings.json").write_text("{}")

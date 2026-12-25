@@ -3658,7 +3658,7 @@ def managed_settings_files():
     files = [os.path.join(folder, "managed-settings.json")]
     try:
         names = sorted(os.listdir(os.path.join(folder, "managed-settings.d")))
-    except (FileNotFoundError, NotADirectoryError):
+    except FileNotFoundError:
         names = []
     files += [
         os.path.join(folder, "managed-settings.d", n) for n in names if n.endswith(".json")
