@@ -40,7 +40,7 @@ class SessionStart(Fixture):
             env={**self.env, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"},
         )
         git("init", "-q")
-        git("-c", "user.email=t@example.invalid", "-c", "user.name=t", "-c", "commit.gpgsign=false",
+        git("-c", "user.email=t@example.invalid", "-c", "user.name=t",
             "commit", "-q", "--allow-empty", "-m", "init")
         git("update-ref", "refs/agent-safety/20260101T000000-0", "HEAD")
         result = self.start(cwd=repo)

@@ -34,7 +34,6 @@ class Git(Fixture):
         self.git(repo, "init", "-q")
         self.git(repo, "config", "user.email", "t@example.invalid")
         self.git(repo, "config", "user.name", "t")
-        self.git(repo, "config", "commit.gpgsign", "false")
         (repo / "a.txt").write_text("one\n")
         (repo / "sub").mkdir()
         (repo / "sub/b.txt").write_text("b\n")
