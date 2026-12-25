@@ -116,6 +116,8 @@ class Rewrite(Fixture):
             # The parser reads the line after a lone backslash as code.
             "cat > run.sh <<'EOF'\n\\\nx=$(grep -rn x src/)\nEOF",
             "grep x -- -r",
+            # Code out of sight may define a grep function.
+            "source ./env.sh; grep -r x .",
         ):
             with self.subTest(command=command):
                 self.passes(command)
@@ -160,6 +162,12 @@ class Rewrite(Fixture):
 
     def test_unreadable_settings_keep_the_denials(self):
         command = "echo x > /tmp/review.json"
+        # A link whose target is gone is a settings file that cannot be read.
+        link = self.home / ".claude" / "settings.json"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(self.root / "gone.json")
+        self.denied(command, "writes under /tmp")
+        link.unlink()
         for text in ("{not json", "", "[]", '{"sandbox": "yes"}', '{"sandbox": {"enabled": "true"}}', "\xff"):
             with self.subTest(settings=text):
                 user = self.home / ".claude" / "settings.json"
@@ -173,6 +181,9 @@ class Rewrite(Fixture):
         self.settings(self.home / ".claude" / "settings.json", '{"sandbox": {"enabled": false}}')
         self.denied("git commit --no-gpg-sign -m x", "signing disabled")
         self.denied("pytest; echo done", "overwritten by a later command")
+        self.denied("set -u; set -e; set +e; pytest; echo done", "overwritten by a later command")
+        self.denied("set +o errexit; pytest; echo done", "overwritten by a later command")
+        self.passes("set -u; set -o errexit; pytest; echo done")
         self.denied("pytest || true", "discarded with || true")
         self.passes("git push 2>&1 | tail -n 3")
 
@@ -268,9 +279,11 @@ class Rewrite(Fixture):
         (tree / ".git").write_text("gitdir: ../main/.git/worktrees/wt\n")
         self.denied(command, "writes under /tmp", cwd=str(tree))
         # A .git file that cannot be followed keeps the rules on.
-        (tree / ".git").write_text("not a gitdir line")
         (main / ".claude" / "settings.local.json").unlink()
-        self.denied(command, "writes under /tmp", cwd=str(tree))
+        for text in ("not a gitdir line", "gitdir:", "gitdir: ../gone/.git/worktrees/wt"):
+            with self.subTest(text=text):
+                (tree / ".git").write_text(text)
+                self.denied(command, "writes under /tmp", cwd=str(tree))
 
     def test_any_file_enabling_wins_over_a_higher_false(self):
         command = "echo x > /tmp/review.json"

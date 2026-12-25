@@ -109,20 +109,22 @@ at a command position of the parsed top-level code, inside branches, loops, func
 subshells and `$(...)`, and after the reserved word `time` with its options and `NAME=value` words
 when it starts the pipeline. Left alone: heredoc bodies, strings, code handed to another shell
 (`bash -c`, a heredoc fed to a shell) or to `eval`, `a | time grep -r`, an external `time`, a
-command that defines a `grep` function, a Monitor command, and every other agent.
+command that defines a `grep` function or runs code the hook does not see (`source`, `eval`, `trap`,
+…, see below), a Monitor command, and every other agent.
 
 **Pipefail, a closed list.** A test, lint, type-check or build whose exit status is hidden by a pipe
 gets `set -o pipefail; ` in front only when hidden statuses are the sole issue, nothing at the top
 level runs code the hook does not see (`eval`, `source`, `.`, `trap`, `builtin`, or a compound
-command after `!` or `time`, which the parser misreads), pipefail is not turned off anywhere, the
-check itself is the first stage (alone in its group if it has one; a list, loop or branch may end
-with a guard's status), and either
+command after `!` or `time`, which the parser misreads), the text does not mention the option itself
+(`pipefail`, `SHELLOPTS`, a bare `set -o`), the check itself is the first stage (alone in its group
+if it has one; a list, loop or branch may end with a guard's status, a background job always with
+0), no later stage has its input redirected, and either
 
 1. every pipeline of the command, substitutions included, is a check followed only by `tail` stages
    that take counts and no file (such a `tail` reads everything and returns 0, so the pipeline's
    status becomes the check's and nothing else changes; position does not matter), or
-2. the command has exactly one pipeline, of exactly two stages (a check and another pager such as
-   `head`, `grep`, `rg`), and it is the last thing the command does: only the program, `&&`/`||`
+2. the command has exactly one pipeline, of exactly two stages (a check and `head`, `grep`, `rg` or
+   such a `tail`), and it is the last thing the command does: only the program, `&&`/`||`
    lists and redirections above it, last in each, not in the background.
 
 Everything else keeps the deny, as on `main`. What the prefix does not do is the same as after a
@@ -131,8 +133,8 @@ resend with pipefail:
 - Without `set -e` a failing check does not stop later statements: `pytest | tail -3; git status`
   still ends with the status of `git status`.
 - A status nothing reads stays unread: a background job, `export X=$(pytest | tail -1)`.
-- A pager that stops reading early (`head`, `grep -q`) or never reads (`tail FILE`) can end a
-  passing check with 141, or 120 for Python.
+- A pager that stops reading early (`head`, `grep -q`) can end a passing check with 141, or 120 for
+  Python.
 
 The PreToolUse matcher is `Bash|Monitor`, so the hook also sees commands started by the Monitor
 tool (Claude Code applies `updatedInput` there when the matcher includes Monitor). This hook

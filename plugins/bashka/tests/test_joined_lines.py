@@ -62,6 +62,9 @@ class JoinedLines(Fixture):
             command = f"bash <<'EOF'{rest}\n\\git commit --no-gpg-sign -m x\nEOF"
             with self.subTest(command=command):
                 self.assertIn("signing disabled", self.reason(command) or "")
+        # A backslash that ends a comment does not continue the line.
+        command = "bash <<'EOF' # \\\ngit commit --no-gpg-sign -m x\nEOF"
+        self.assertIn("signing disabled", self.reason(command) or "")
 
     def test_real_line_breaks_pass(self):
         for command in (

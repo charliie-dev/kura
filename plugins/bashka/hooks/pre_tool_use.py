@@ -164,6 +164,11 @@ TAIL_COUNTS = re.compile(
     r"(?:(?:-[nc] ?[+-]?[1-9]\d*|-[1-9]\d*|--(?:lines|bytes)[= ][+-]?[1-9]\d*)(?: |$))*"
 )
 MASKERS = {"echo", "printf", "true", ":", "pwd", "date", "cat", "ls"}
+# Text that reads, lists or changes the option (or exports it): with `set -o pipefail;` in front
+# it would do something else.
+OPTION_STATE = re.compile(
+    rb"pipe_?fail|shellopts|\bset\s+[-+]o\s*(?:[;&|)\n]|$)", re.IGNORECASE
+)
 # Reading these after a pipeline reports every stage, as pipefail does.
 PIPE_STATUS = {"PIPESTATUS", "pipestatus"}
 # tree-sitter-bash 0.25.1 (grammar) rejects these valid forms; most refused transcript commands
@@ -242,7 +247,7 @@ class Info:
     drains: bool = False  # a tail that reads all of its input and no file
     masker: bool = False
     noop: bool = False
-    errexit: bool = False
+    errexit: bool | None = None  # what a `set` leaves it at, None when it says nothing
     shellopt: bool = False  # set, setopt or shopt
     # Anywhere below: reads $? or PIPESTATUS.
     reads_status: bool = False
@@ -375,7 +380,7 @@ def executable(words):
 
 def time_end(words, index):
     """Where the command behind `time` starts, or None at an option this does not know:
-    -p -l -h -a -v -q, -o/-f with a value, and NAME=value words."""
+    -p -l -h -a -v -q, -o/-f with a value, GNU time's long ones, and NAME=value words."""
     while index < len(words):
         value = words[index]
         if value is None:
@@ -384,8 +389,10 @@ def time_end(words, index):
             return index + 1
         if value in {"-p", "-l", "-h", "-a", "-v", "-q"}:
             index += 1
-        elif value in {"-o", "-f"}:
+        elif value in {"-o", "-f", "--output", "--format"}:
             index += 2
+        elif value.startswith("--"):
+            index += 1
         elif value.startswith("-"):
             return None
         elif "=" in value:
@@ -686,7 +693,6 @@ class Classifier:
         # Byte edits (start, end, text) of the top-level source: each bare recursive grep.
         self.rewrites = []
         self.defines_grep = False
-        self.pipefail_turned_off = False
         # Whether code this does not see (UNSEEN_CODE) runs at the top level.
         self.unseen_code = False
         # The top-level pipelines (node, stage infos), for the pipefail prefix.
@@ -759,10 +765,11 @@ class Classifier:
         return info
 
     def settle_rewrites(self, heredocs, source):
-        """A function named grep in the command makes a bare grep that function: leave it.
+        """A function named grep makes a bare grep that function, and unseen code may define one:
+        leave it.
         Heredoc data is never edited: nothing on the lines between a heredoc and its terminator
         is, whatever the parser made of them."""
-        if self.defines_grep:
+        if self.defines_grep or self.unseen_code:
             self.rewrites = []
             return
         lengths = (len(line) + 1 for line in source.split(b"\n"))
@@ -774,15 +781,18 @@ class Classifier:
         ]
 
     def prefix_allowed(self):
-        """Whether `set -o pipefail;` only makes a check's failure visible: no unseen code,
-        pipefail not turned off, the check itself as the first stage, and either every pipeline is
+        """Whether `set -o pipefail;` only makes a check's failure visible: no unseen code, the
+        check itself as the first stage, later stages that read the pipe, and either every pipeline is
         a check followed only by `tail` stages that take counts and no file (they read everything
         and return 0, so the status becomes the check's), or the command has exactly one pipeline,
         of two stages, that is the last thing it does (a pager that stops early then shows as 141
         or 120)."""
-        if self.unseen_code or self.pipefail_turned_off:
+        if self.unseen_code:
             return False
-        if not all(lone_command(node.children[0]) for node, _ in self.pipelines):
+        if not all(
+            lone_command(node.children[0]) and not reads_elsewhere(node)
+            for node, _ in self.pipelines
+        ):
             return False
         if all(
             stages[0].check and all(i.drains for i in stages[1:])
@@ -791,7 +801,8 @@ class Classifier:
             return True
         if len(self.pipelines) == 1:
             node, stages = self.pipelines[0]
-            return len(stages) == 2 and last_thing(node)
+            reads = stages[-1].drains or stages[-1].pager != "tail"
+            return len(stages) == 2 and reads and last_thing(node)
         return False
 
     def visit(self, node, source, depth):
@@ -800,9 +811,9 @@ class Classifier:
         children = [
             (child, self.visit(child, source, depth + 1)) for child in node.children
         ]
-        if node.type in {"subshell", "command_substitution"}:
-            # Turned off in a child shell, it is still on in this one.
-            self.pipefail[-1] |= pipefail
+        if node.type in {"subshell", "command_substitution", "process_substitution"}:
+            # What a child shell sets does not reach this one.
+            self.pipefail[-1] = pipefail
         named = [(child, info) for child, info in children if child.is_named]
         text = source[node.start_byte : node.end_byte].decode("utf-8")
         info = Info(
@@ -961,16 +972,8 @@ class Classifier:
             self.pipefail[-1] = True
         elif pipefail_off(name, operands):
             self.pipefail[-1] = self.reads_stages[-1]
-            self.pipefail_turned_off = True
         info.shellopt = name in {"set", "setopt", "shopt"}
-        info.errexit = name == "set" and any(
-            w is not None
-            and (
-                (w.startswith("-") and not w.startswith("--") and "e" in w)
-                or w == "errexit"
-            )
-            for w in operands
-        )
+        info.errexit = errexit_state(operands) if name == "set" else None
         if name in UNSEEN_CODE and not self.nesting:
             self.unseen_code = True
         if words[offset - 1 : offset] == [APPLE_DIFF] and any(
@@ -1052,12 +1055,15 @@ class Classifier:
     def sequence(self, children):
         """`check; echo …` ends with the output command's status, unless set -e is first."""
         statements = [(c, i) for c, i in children if c.type != "comment"]
-        # set -e among the leading set/setopt/shopt statements covers everything after them.
+        # set -e left on by the leading set/setopt/shopt statements covers everything after them.
+        errexit = False
         for _, leading in statements:
             if not leading.shellopt:
                 break
-            if leading.errexit:
-                return
+            if leading.errexit is not None:
+                errexit = leading.errexit
+        if errexit:
+            return
         for (node, info), (_, after) in itertools.pairwise(statements):
             if (
                 node.type != "function_definition"
@@ -1110,11 +1116,12 @@ class Classifier:
             return
         rows = {child.type: child.start_point[0] for child in node.children}
         if "heredoc_end" in rows:
-            # By lines, since the parser can take the first one for words of the command. A
-            # backslash at the end continues the command's own line.
+            # By lines, since the parser can take the first one for words of the command. When the
+            # command's own line ends in a backslash (it goes on, or that is a comment) the parser
+            # knows where the data starts.
             lines, first = source.split(b"\n"), rows["heredoc_start"] + 1
-            while (len(lines[first - 1]) - len(lines[first - 1].rstrip(b"\\"))) % 2:
-                first += 1
+            if lines[first - 1].endswith(b"\\"):
+                first = rows.get("heredoc_body", first)
             self.nested(b"\n".join(lines[first : rows["heredoc_end"]]).decode("utf-8"))
 
 
@@ -1137,6 +1144,16 @@ def branch_lasts(node, named):
     return ([then_last] if then_last is not None else []) + lasts
 
 
+def errexit_state(operands):
+    """Whether the words of a `set` leave errexit on (True), off (False) or alone (None)."""
+    state = None
+    for option, value in itertools.zip_longest(operands, operands[1:]):
+        if option is not None and re.match(r"[-+][A-Za-z]", option):
+            if "e" in option or "o" in option and value == "errexit":
+                state = option[0] == "-"
+    return state
+
+
 def pipefail_on(name, operands):
     """set -o pipefail, set -euo pipefail, setopt pipe_fail."""
     if name == "setopt":
@@ -1157,7 +1174,8 @@ def pipefail_on(name, operands):
 
 def lone_command(stage):
     """Whether a pipeline's first stage is one simple command, alone in its group if it has one:
-    the status of a list, loop or branch may be a guard's. tree-sitter hangs the redirect of
+    the status of a list, loop or branch may be a guard's, and that of a background job is always
+    0. tree-sitter hangs the redirect of
     `cd x && pytest 2>&1 | tail` on the whole list, of which only the last command is the stage."""
     grouped = False
     while stage is not None and stage.type != "command":
@@ -1165,11 +1183,33 @@ def lone_command(stage):
             stage = stage.child_by_field_name("body")
         elif stage.type == "list" and not grouped:
             stage = stage.named_children[-1]
-        elif stage.type in {"subshell", "compound_statement"} and len(stage.named_children) == 1:
+        elif (
+            stage.type in {"subshell", "compound_statement"}
+            and len(stage.named_children) == 1
+            and all(c.type != "&" for c in stage.children)
+        ):
             grouped, stage = True, stage.named_children[0]
         else:
             return False
     return stage is not None
+
+
+def reads_elsewhere(pipeline):
+    """Whether a redirect gives a stage after the first another standard input than the pipe
+    (`| tail <<< x`). One behind the last stage hangs on the whole pipeline, or on the list that
+    ends in it."""
+    holders, last = pipeline.named_children[1:], pipeline
+    while last.parent.type == "list" and last.parent.named_children[-1] == last:
+        last = last.parent
+    if last.parent.type == "redirected_statement":
+        holders.append(last.parent)
+    return any(
+        redirect.type in {"heredoc_redirect", "herestring_redirect"}
+        or redirect.type == "file_redirect"
+        and any(c.type in {"<", "<>", "<&", "<&-"} for c in redirect.children)
+        for holder in holders
+        for redirect in holder.children
+    )
 
 
 def last_thing(node):
@@ -1193,9 +1233,8 @@ def last_thing(node):
 
 
 def pipefail_off(name, operands):
-    """set +o pipefail (any clustering, `+eo`), shopt -u -o pipefail (`-uo`, `-ou`, `-u -o`),
-    unsetopt pipefail, setopt nopipefail / no_pipefail. A rewrite that prefixes `set -o pipefail;`
-    must not be made when the command turns it off anywhere."""
+    """set +o pipefail (any clustering, `+eo`, `+oe`), shopt -u -o pipefail (`-uo`, `-ou`, `-u -o`),
+    unsetopt pipefail, setopt nopipefail / no_pipefail."""
     words = [w for w in operands if w is not None]
     normal = [w.lower().replace("_", "") for w in words]
     if name == "unsetopt":
@@ -1213,7 +1252,7 @@ def pipefail_off(name, operands):
         word == "pipefail"
         and option is not None
         and option.startswith("+")
-        and option.endswith("o")
+        and "o" in option
         for option, word in itertools.pairwise(operands)
     )
 
@@ -1283,12 +1322,15 @@ def main_checkout(marker):
             line = handle.readline().strip()
         if not line.startswith("gitdir:"):
             return None
-        base = os.path.dirname(marker)
-        gitdir = os.path.join(base, line.split(":", 1)[1].strip())
+        target = line.split(":", 1)[1].strip()
+        gitdir = os.path.join(os.path.dirname(marker), target)
         common = os.path.join(gitdir, "commondir")
         if os.path.isfile(common):
             with open(common, encoding="utf-8") as handle:
-                gitdir = os.path.join(gitdir, handle.readline().strip())
+                target = handle.readline().strip()
+            gitdir = os.path.join(gitdir, target)
+        if not target or not os.path.isdir(gitdir):
+            return None
         return os.path.dirname(os.path.normpath(gitdir))
     except (OSError, ValueError, IndexError):
         return None
@@ -1333,6 +1375,8 @@ def sandbox_enabled(cwd=None, env=os.environ):
             with open(path, "rb") as handle:
                 settings = json.loads(handle.read(MAX_BYTES + 1))
         except FileNotFoundError:
+            if os.path.islink(path):
+                return True
             continue
         except (OSError, ValueError):
             return True
@@ -1421,7 +1465,7 @@ def rewrite(classifier, command, parser, budget, sandbox):
         text = text[:start] + new + text[end:]
     issues = classifier.sandbox_issues
     if issues:
-        if not classifier.prefix_allowed():
+        if OPTION_STATE.search(command) or not classifier.prefix_allowed():
             return False, None
         text = b"set -o pipefail; " + text
     if text == command:

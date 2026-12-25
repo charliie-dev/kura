@@ -72,6 +72,8 @@ DENIED = (
     "pytest | tail -1; ls | tail -1",
     "pytest | head -3 &",
     "make | tail -5 build.log; act next",
+    "make | tail -5 build.log",
+    "cd x && make | tail -5 < build.log",
     'make | tail -n "$N"; act next',
     "pytest | head -3; act next",
     "x=$(pytest | head -3); act \"$x\"",
@@ -82,6 +84,19 @@ DENIED = (
     "([ -f Makefile ] && make) 2>&1 | head -5",
     "[ -d x ] && { [ -f Makefile ] && make; } 2>&1 | tail -5",
     "if [ -f p ]; then npm test; else grep -q x y; fi | tail -3",
+    "(pytest -q &) 2>&1 | tail -3",
+    "{ pytest & } | tail -3",
+    # a later stage that does not read the pipe
+    'pytest | tail <<< "x" && act next',
+    "pytest | tail -5 < build.log; act next",
+    # the option itself is read, listed, exported or set
+    "shopt -q -o pipefail && act marker; pytest | tail",
+    "[[ -o pipefail ]] && act marker; pytest | tail",
+    "export SHELLOPTS; pytest | tail",
+    "set -o; pytest | tail",
+    "(set -o pipefail); pytest | tail",
+    "set +oe pipefail; pytest | tail",
+    "set -o pipefail; set +oe pipefail; pytest | tail",
     # code from elsewhere at the top level, and pipefail turned off
     'eval "$x"; pytest | tail',
     "source env.sh && pytest -q 2>&1 | tail -5",
