@@ -47,6 +47,7 @@ LABEL_FIRST = [
     "我沒測已刪除使用者的情境。",
     "我還沒實際開 Codex 確認它載入了。",
     "我並沒有驗證這個假設。",
+    "可能是這次升版造成的，不過我還沒在本機重現。",
     # 還沒 negates a verb, so what follows is its object and not a compound noun
     "我還沒測試資料庫遷移。",
     "我還沒測試檔案上傳。",
@@ -166,6 +167,13 @@ LABEL_STATUS = [
     "Windows 未驗證 → 下一輪再補",
     "## 未驗證項目",
     "未確認事項：甲。",
+    "目前剩下沒驗證的只有兩項：",
+    "還沒實際測過的情況：真實瀏覽器。",
+    "這次的修改還沒重跑。",
+    "AI 故事選項還沒用新模型測過，套用後要一起驗證。",
+    "250 MB 上傳也還沒用正式帳號實測，可以一起試。",
+    "我讀程式碼確認過，但還沒實際重現。",
+    "這是推出來的原因，沒有在本機重現，因為記憶體不夠。",
     "沒有實際測試的部分列在下面。",
     "Routine 的執行環境也沒查過。",
     "費用的單價沒有另外查核。",
@@ -174,6 +182,8 @@ LABEL_RUN = [
     "單元測試過了，還沒跑完整測試。",
     "尚未執行完整測試。",
     "未執行 `pytest`。",
+    "目前可以合併，但還沒跑過 Copilot review。",
+    "被駁回過一次後重做，但沒有跑過 Fable 審查。",
     "我還沒跑測試。",
     "我沒有跑測試。",
     "我沒有執行測試。",
@@ -339,6 +349,7 @@ CLEAN = [
     "這些 hook 一次都沒執行，符合預期。",
     "那幾個函式都沒有測試，已補上。",
     "其他檔案都沒檢查。",
+    "opengrep 跑三次都沒重現。",
     # inference in the machine-learning or type sense, a push, and guesses that were confirmed
     "這個 commit 是由 Renovate 推的。",
     "那個 tag 是從本機推的。",
@@ -859,11 +870,13 @@ class Options(unittest.TestCase):
                 "用官方工具",
                 "用那個指令",
                 "用同一支腳本",
+                "用新模型",
+                "用正式帳號",
             )
         )
         self.label(
             f"我沒有{verb}這個假設。"
-            for verb in ("查證", "驗證", "確認", "實測", "測試", "試過", "測過", "跑過", "核對", "核實", "檢查", "實際執行", "實際打開", "實際開", "測")
+            for verb in ("查證", "驗證", "確認", "實測", "重現", "測試", "試過", "測過", "跑過", "核對", "核實", "檢查", "實際執行", "實際打開", "實際開", "測")
         )
         self.label(["我沒跑。", "我沒有在遠端主機跑，只在本機看過。"])
         self.clean(f"我沒有{noun}。" for noun in ("驗證碼", "驗證器", "確認信", "確認鍵", "確認框", "檢查清單", "檢查表", "檢查點", "檢查工具"))
@@ -894,10 +907,10 @@ class Options(unittest.TestCase):
         self.label(f"未{verb}與推論的部分。" for verb in ("查證", "驗證", "實測"))
         self.label(f"## 未驗證{noun}{end}" for noun in ("項目", "事項", "部分") for end in ("", "："))
         self.clean(["未驗證項目會自動略過。", "未驗證事項的格式如下。"])
-        self.label(f"時間{no}{verb}。" for no in ("還沒有", "還沒", "還未", "尚未", "仍未", "並未", "未") for verb in ("確認", "測試", "執行", "核對", "檢查", "跑", "測", "查"))
+        self.label(f"時間{no}{verb}。" for no in ("還沒有", "還沒", "還未", "尚未", "仍未", "並未", "未") for verb in ("確認", "測試", "執行", "核對", "檢查", "重現", "跑", "測", "查"))
         self.label(f"時間未{verb}。" for verb in ("經確認", "經過測試", "確認到", "跑成功過", "查詢", "查核", "實跑"))
         self.label(f"那段{no}{verb}。" for no in ("並沒有", "並沒", "沒有", "沒") for verb in ("驗證", "確認過", "測試過", "重新確認", "重新測試", "重新核對", "經過驗證" if "有" in no else "驗證過"))
-        self.clean(f"訂單{no}{verb}。" for no in ("沒有", "沒") for verb in ("確認", "測試", "核對", "執行", "檢查", "執行過", "檢查過", "實際執行"))
+        self.clean(f"訂單{no}{verb}。" for no in ("沒有", "沒") for verb in ("確認", "測試", "核對", "重現", "執行", "檢查", "執行過", "檢查過", "實際執行"))
         self.label(["修正尚未測試。", "行為還沒直接確認。", "行為還沒用測試確認。", "時間尚未確認過。", "時間尚未確認完成。", "時間尚未確認完畢。"])
         self.label(f"這個組合{no}測過。" for no in ("還未", "尚未", "沒有", "沒", "還沒有", "還沒"))
         self.label(f"這個組合沒{verb}。" for verb in ("測試過", "測過", "跑過", "試過"))
@@ -982,8 +995,8 @@ class Options(unittest.TestCase):
         self.assertEqual(kinds(f"這點還沒驗證，被{cjk[:11]}擋下了。"), [("label", False)])
 
     def test_words_that_make_an_object_a_test(self):
-        self.label(f"還沒跑 {word}。" for word in ("pytest", "vitest", "unittest", "tests", "make test", "CI", "e2e", "lint", "typecheck", "build"))
-        self.label(["還沒跑格式檢查。", "還沒執行驗證。", "還沒跑測試。"])
+        self.label(f"還沒跑 {word}。" for word in ("pytest", "vitest", "unittest", "tests", "make test", "CI", "e2e", "lint", "typecheck", "build", "review", "reviews"))
+        self.label(["還沒跑格式檢查。", "還沒執行驗證。", "還沒跑測試。", "還沒跑審查。"])
         self.clean(["還沒跑 migration。", "還沒跑 latest。", "還沒跑 contest。", "還沒跑 testing。", "還沒跑 builder。"])
         # the place where it ran is no object: only what was run counts
         self.clean(["我沒有在 CI 上跑 migration。", "還沒在測試環境裡執行遷移。"])
@@ -1260,6 +1273,20 @@ class Release(Base):
         self.assertEqual(self.stop(BAD, session="other")["decision"], "block")
         self.assertFalse((self.gate / "old.json").exists())
 
+    def test_one_pruning_pass_looks_at_500_files(self):
+        self.gate.mkdir(parents=True)
+        past = time.time() - finish_gate.STALE - 60
+        for i in range(520):
+            (self.gate / f"old{i}.json").write_text("{}")
+            os.utime(self.gate / f"old{i}.json", (past, past))
+        left = []
+        for _ in range(2):
+            self.stop(GOOD)
+            left.append(len(list(self.gate.glob("old*.json"))))
+        self.assertGreaterEqual(left[0], 20)
+        self.assertLess(left[0], 520)
+        self.assertEqual(left[1], 0)
+
     def test_stale_state_and_temp_files_are_pruned_and_nothing_else(self):
         self.stop(BAD, session="old")
         self.stop(BAD, session="recent")
@@ -1391,6 +1418,7 @@ class Passes(Base):
         msg = "帶憑證的實際呼叫還沒驗證，卡點：拿不到 API key。"
         self.assertIsNone(self.stop(msg))
         self.assertEqual(self.last()["action"], "pass")
+        self.assertLess(abs(self.last()["ts"] - time.time()), 60)
         self.assertEqual(self.last()["excused"], ["帶憑證的實際呼叫還沒驗證，卡點：拿不到 ***。"])
 
     def test_skips(self):
