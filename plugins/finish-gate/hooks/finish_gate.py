@@ -60,25 +60,27 @@ agent 接著二選一：用現有工具與授權當場查證或收尾，或在�
      已刪除」這種受詞子句裡的「已…」也不算；
    - 「符合／證實了我的推測」；
    - 命中後面（同一子句、10 個單位內，不跨過「但／不過／可是／然而」）接「：無」（未驗證：無、
-     還留著的分支：無）；只有標題而下一行是「無」；兩格的表格列第二格是「無」，而第一格本身就是
-     標題（見下面「標題」，標點、空白與數字不算），或是修飾名詞的片語：動詞（刪、清、關、移除、
-     切回、留著、跑、執行、驗證、確認、測試、推論等，可帶「過／完／完成／完畢」）緊接「的」，再接
-     「項目／事項／部分／地方／內容／檔案／目錄／資料夾」、OBJ（暫存檔、/tmp/demo 這種完整的名詞
-     也算）或測試類的詞；第二格之後的欄都留空時仍算兩格；名詞可以用「與／和／及／或／跟」、頓號、
-     逗號或斜線並列，最後可以有冒號；片語裡沒有「是」、逗號、分號或冒號（放行的例子：
-     「| 未驗證、未實測： | 無 |」「| 還沒刪的分支和 worktree | 無 |」「| 還沒跑的測試 | 無 |」；
-     「| 測試還沒跑 | 無 |」「| 還留著 feat/x 的分支 | 無 |」「| 這是從設定推論的內容 | 無 |」
-     是完整的說法，那裡的「無」答的是別欄）。「無」也可以寫成「沒有／none／N/A／0」，後面可以接
-     句讀或括號說明（未驗證：無（以上皆已實測））。下一行開頭只認清單、引用、表格、括號與粗體
-     記號，「0」後面不能接數字，所以「10. …」「1.0.55 …」「0.5 秒」不是「無」，清單編號「0. …」
-     「0) …」也不是；
+     還留著的分支：無）；整句是標題（見下面）而下一行是「無」；兩格的表格列，第一格是標題而第二格
+     是「無」（後面的欄都留空時仍算兩格；「無」只答第一格，第二格自己的說法照樣比對）。「無」也
+     可以寫成「沒有／none／N/A／0」，後面可以接句讀或括號說明（未驗證：無（以上皆已實測））。
+     下一行與第二格的開頭只認清單、引用、表格、括號與粗體記號，「0」後面不能接數字，所以
+     「10. …」「1.0.55 …」「0.5 秒」不是「無」，清單編號「0. …」「0) …」也不是；
    - 表格的表頭列：以直線開頭，而且下一行是分隔列（至少一條直線，每一格只有連字號，前後
      可以有冒號）。
-   標題＝整句只有標記詞（可用「與／和／及／或／跟」、頓號或斜線並列，例如「推論與未驗證」），
-   後面可以加「的」與「項目／事項／部分／地方／內容」。標記詞是「推論／推測／假設」，或否定詞
-   （還沒有、還沒、還未、尚未、仍未、並未、未、沒有、沒，可接「經／經過」）加查證動詞（查證、查、
-   驗證、實測、實跑、確認、測試、測、試、執行、跑，可帶「過／到／完成／完畢」），不帶主詞，所以
-   「尚未測試」「未經驗證」是標題，「我沒有在本機實測」不是。開頭的中文序號（二、未驗證）不算。
+   標題有兩種：
+   - 只有標記詞（標點、空白與數字不算；可用「與／和／及／或／跟」、頓號或斜線並列，例如「推論與
+     未驗證」），後面可以加「的」與「項目／事項／部分／地方／內容」。標記詞是「推論／推測／假設」，
+     或否定詞（還沒有、還沒、還未、尚未、仍未、並未、未、沒有、沒，可接「經／經過」）加查證動詞
+     （查證、查詢、查核、查、驗證、實測、實跑、確認、測試、測、試、執行、跑，可帶「成功過／過／到／
+     完成／完畢」），不帶主詞，所以「尚未測試」「未經驗證」是標題，「我沒有在本機實測」不是。開頭
+     的中文序號（二、未驗證）不算。
+   - 修飾名詞的片語：動詞（刪、清、關、移除、切回、留著、跑、執行、驗證、確認、測試、推論等，可帶
+     「過／完／完成／完畢」）緊接「的」，再接「項目／事項／部分／地方／內容／檔案／目錄／資料夾」、
+     OBJ（暫存檔、/tmp/demo 這種完整的名詞也算）或測試類的詞，名詞寫成行內程式碼也算；名詞可以用
+     「與／和／及／或／跟」、頓號、逗號或斜線並列，最後可以有冒號；片語裡沒有「是」、逗號、分號或
+     冒號。「還沒刪的分支和 worktree」「還沒跑的測試：」是標題；「測試還沒跑」「還留著 feat/x 的
+     分支」「這是從設定推論的內容」是完整的說法，表格同一列的「無」答的是別欄。片語寫在清單項目裡
+     時是那一項的內容，不是下面各項的標題。
    已交代卡點（EXCUSE）的句子不擋，記在 log 的 excused 欄。卡點要落在句型命中的範圍之外，
    缺憑證的說法例外：句型吃掉它的「沒有」時，憑證名詞收尾子句、而且是「權限」或接在「驗證用的／
    查證用的／實測用的／所需的」後面，那句照樣算缺（我沒有測試權限、我沒有驗證新 token 的權限、
@@ -185,9 +187,9 @@ agent 接著二選一：用現有工具與授權當場查證或收尾，或在�
    Claude Code 2.1.356 實測：執行中的背景 shell 會列在 background_tasks（type=shell、
    status=running），它跑完會再觸發一輪 Stop，那時才判定；已經回覆、待命中的 teammate 不在
    background_tasks 裡，所以「teammate 還沒關」會被判定。
-   OBJ 與分支名看整句、測試類的詞看「跑／執行」後面的受詞，兩者都含行內程式碼，因為路徑、
-   分支名與指令常寫在裡面；句型與卡點看遮掉引號與行內程式碼後的句子（遮掉的字仍佔位置，
-   所以寫成行內程式碼的受詞還是受詞）。
+   OBJ 與分支名看整句，測試類的詞看「跑／執行」後面的受詞，標題看片語的名詞，三者都含行內
+   程式碼，因為路徑、分支名與指令常寫在裡面；句型與卡點看遮掉引號與行內程式碼後的句子（遮掉的字
+   仍佔位置，所以寫成行內程式碼的受詞還是受詞）。
 """
 
 from __future__ import annotations
@@ -404,7 +406,6 @@ _CONFIRMED = re.compile(r"(?:符合|證實了?|印證了?|(?<!例)如|和|跟|�
 _NONE_AFTER = re.compile(
     r"(?:\s*(?!但|不過|可是|然而)" + _unit(_D) + r"){0,10}?\s*[:：]\s*" + _NONE + _NONE_END, re.I
 )
-_NONE_CELL = re.compile(_NONE + r"[。.]?", re.I)
 _NONE_LINE = re.compile(
     r"^[\s>]*(?:(?:[-*+]|\d+[.)])\s+)?(?:[*|｜（(]\s*)*" + _NONE + _NONE_END, re.I
 )  # 開頭只能是引用、清單、表格、括號與粗體記號；相鄰的重複不會吃同一段空白
@@ -554,10 +555,11 @@ def _done_after(after: str, left: bool) -> bool:
     return False
 
 
-def _own_match(bare: str, plain: str, name: str, pattern: re.Pattern, need, cuts, left: bool):
-    """First match that is the agent's own open claim: not negated, not "none", not done, not a back-reference."""
+def _own_match(bare: str, plain: str, name: str, pattern: re.Pattern, need, cuts, left: bool, begin: int = 0):
+    """First match from begin on that is the agent's own open claim: not negated, not "none", not done, not a
+    back-reference."""
     starts, hard_ends = cuts
-    for m in itertools.islice(pattern.finditer(bare), MAX_MATCHES):
+    for m in itertools.islice(pattern.finditer(bare, begin), MAX_MATCHES):
         if need == "test" and not TEST.search(plain, m.start("obj"), m.end("obj")):
             continue
         i = bisect.bisect_right(hard_ends, m.start())
@@ -591,31 +593,41 @@ _VERB_END = (
 )
 # 修飾名詞的片語：動詞緊接「的」再接並列的名詞。「還留著 feat/x 的分支」的「的」在受詞裡，
 # 「這是從設定推論的內容」是判斷句，兩者都是完整的說法
-_CELL_PHRASE = re.compile(
-    r"[^，,；;：:。是]*" + _VERB_END + r"的" + _NOUN + r"(?:[" + _SEP + r"]?" + _NOUN + r")*[:：]?", re.I
+_PHRASE = re.compile(
+    r"[^，,；;：:。是|｜]*" + _VERB_END + r"的" + _NOUN + r"(?:[" + _SEP + r"]?" + _NOUN + r")*[:：]?", re.I
 )
+_CODE_NOUN = re.compile(r"`+\s*" + _NOUN + r"+\s*`+", re.I)  # 一串名詞：暫存檔＝暫存＋檔
 
 
-def _names_a_column(cell: str) -> bool:
-    """The cell names what the none answers: label words alone, as a heading, or a 的 noun phrase."""
-    return bool(
-        _HEADING.fullmatch(_LETTERS.sub("", cell.replace(MASK, "x")))
-        or _CELL_PHRASE.fullmatch(re.sub(r"[\s*_`]+", "", cell))
-    )
+def _show_noun(quoted: re.Match) -> str:
+    """A quoted span is MASK, except inline code that holds one of the nouns (還沒刪的 `/tmp/demo`)."""
+    span = quoted.group(0)
+    return span if _CODE_NOUN.fullmatch(span) else MASK * len(span)
 
 
-def classify(sent: str, first: bool) -> dict | None:
+def _is_heading(text: str, item: bool = False) -> bool:
+    """text names what follows it, a list or the next cell: label words alone, or a 的 noun phrase. In a list
+    item the phrase is that item's own content (- 還沒刪的 worktree)."""
+    if _HEADING.fullmatch(_LETTERS.sub("", text.replace(MASK, "x"))):
+        return True
+    return not item and bool(_PHRASE.fullmatch(re.sub(r"[\s*_`]+", "", text)))
+
+
+def classify(sent: str, first: bool, item: bool = False) -> dict | None:
     """{"kind", "excused", "heading"} when the sentence is an unverified label or a leftover, else None."""
     plain, bare = masked(sent)
-    cells = [c.strip() for c in re.split(r"[|｜]", bare)]
+    shown = QUOTED.sub(_show_noun, plain)
+    cells = [c.strip() for c in re.split(r"[|｜]", shown.lstrip("> \t"))]
     # 外側的直線前後是空字串；中間的空格是一欄，「| 未驗證 | | 無 |」是三欄
     cells = cells[1:] if cells and not cells[0] else cells
     cells = cells[:-1] if cells and not cells[-1] else cells
     if len(cells) > 2 and not any(cells[2:]):
         cells = cells[:2]  # 後面留空的欄不算：「| 未驗證 | 無 | |」答的仍是第一格
-    # 「| 未驗證 | 無 |」答的是第一格；第一格是完整的說法時（| 測試還沒跑 | 無 |），「無」答的是另一欄
-    if len(cells) == 2 and _NONE_CELL.fullmatch(cells[1]) and _names_a_column(cells[0]):
-        return None
+    # 「| 未驗證 | 無 |」答的是第一格；第一格是完整的說法時（| 測試還沒跑 | 無 |），「無」答的是另一欄。
+    # 答過的只有第一格：「| 未驗證 | 無（CI 還沒跑） |」的第二格另有說法
+    answered = 0
+    if len(cells) == 2 and _NONE_LINE.match(cells[1]) and _is_heading(cells[0]):
+        answered = shown.index(cells[0]) + len(cells[0])
     # a clause ends at any of these; looking back, the enumeration comma does not end it
     starts, hard_ends = [], []
     for c in _CLAUSE.finditer(bare):
@@ -627,7 +639,7 @@ def classify(sent: str, first: bool) -> dict | None:
     for name, pattern, need in LABELS:
         if name == "heading" and not first:
             continue
-        hit = _own_match(bare, plain, name, pattern, need, cuts, False)
+        hit = _own_match(bare, plain, name, pattern, need, cuts, False, answered)
         if hit:
             kind = "label"
             break
@@ -637,7 +649,7 @@ def classify(sent: str, first: bool) -> dict | None:
                 continue
             if need == "place" and not PLACE.search(plain):
                 continue
-            hit = _own_match(bare, plain, name, pattern, need, cuts, True)
+            hit = _own_match(bare, plain, name, pattern, need, cuts, True, answered)
             if hit:
                 kind = "leftover"
                 break
@@ -651,9 +663,9 @@ def classify(sent: str, first: bool) -> dict | None:
             rest[m.start() : m.end()] = " " * (m.end() - m.start())
     for m in itertools.islice(LACK_WHOLE.finditer(bare), MAX_MATCHES):
         rest[m.start() : m.end()] = bare[m.start() : m.end()]
+    excused = bool(EXCUSE.search("".join(rest)))
     # 「我沒有在本機實測」整句都被句型吃掉，前後沒有別的字，但它是說法，不是標題
-    heading = bool(_HEADING.fullmatch(_LETTERS.sub("", bare.replace(MASK, "x"))))
-    return {"kind": kind, "excused": bool(EXCUSE.search("".join(rest))), "heading": heading, "at": hit.start()}
+    return {"kind": kind, "excused": excused, "heading": _is_heading(shown, item), "at": hit.start()}
 
 
 def _excerpt(sent: str, at: int) -> str:
@@ -703,9 +715,9 @@ def scan(text: str) -> list[dict]:
         nxt = lines[n + 1] if n + 1 < len(lines) else ""
         if _TABLE_ROW.match(line) and _table_rule(nxt):
             continue  # a table's header row names columns, it claims nothing
-        parts = sentences(line)
+        parts, item = sentences(line), bool(_LIST_ITEM.match(line))
         for k, sent in enumerate(parts):
-            found = classify(sent, k == 0)
+            found = classify(sent, k == 0, item)
             if not found:
                 continue
             if found.pop("heading") and k == len(parts) - 1:

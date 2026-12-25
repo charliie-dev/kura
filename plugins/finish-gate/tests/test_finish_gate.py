@@ -603,7 +603,8 @@ class Detection(unittest.TestCase):
         self.assertEqual(kinds("未驗證。其他都跑過了。\n無。"), [("label", False)])
         self.assertEqual(kinds("未驗證\n無法在本機重現的有兩項"), [("label", False)])
         self.assertEqual(kinds("| 未驗證 | 無 | 甲 |"), [("label", False)])
-        # the "none" of a two-cell row answers the first cell only when that cell is a heading or a 的 phrase
+        # the "none" of a two-cell row answers the first cell only when that cell is a heading: label words
+        # alone, or a 的 phrase
         self.assertEqual(kinds("| 驗證狀態 | 卡點 |\n|---|---|\n| 測試還沒跑 | 無 |"), [("label", False)])
         self.assertEqual(kinds("| 未驗證：CI 還沒跑 | 無 |"), [("label", False)])
         self.assertEqual(kinds("| 沒跑測試 | 無 |"), [("label", False)])
@@ -611,10 +612,15 @@ class Detection(unittest.TestCase):
         self.assertEqual(kinds("| 未驗證 | | 無 |"), [("label", False)])
         self.assertEqual(kinds("| 測試還沒跑 | 無 | |"), [("label", False)])
         self.assertEqual(kinds("| 測試還沒跑，還留著的分支 | 無 |"), [("label", False)])
+        self.assertEqual(kinds("| 測試還沒跑；還留著的分支 | 無 |"), [("label", False)])
         self.assertEqual(kinds("| 未驗證：還沒跑的測試 | 無 |"), [("label", False)])
         self.assertEqual(kinds("| 還沒刪的 /tmp 我也沒驗證 | 無 |"), [("label", False)])
         self.assertEqual(kinds("| 還留著 feat/x 的分支 | 無 |"), [("leftover", False)])
+        self.assertEqual(kinds("| 還留著 `/tmp/demo` 的分支 | 無 |"), [("leftover", False)])
         self.assertEqual(kinds("| 這是從設定推論的內容 | 無 |"), [("label", False)])
+        # it answers that cell only: what else its own cell says is read
+        self.assertEqual(kinds("| 未驗證 | 無（CI 還沒跑） |"), [("label", False)])
+        self.assertEqual(kinds("| 還留著的分支 | 無，但 `/tmp/demo` 還沒刪 |"), [("leftover", False)])
         for row in (
             "| 還留著的分支 | 無 |",
             "| 還留著的 worktree | 無 |",
@@ -626,7 +632,13 @@ class Detection(unittest.TestCase):
             "| 我還沒跑過的 e2e 測試 | 無 |",
             "| 還留著的分支、worktree、暫存檔 | 無 |",
             "| 還沒刪的 /tmp/demo | 無 |",
+            "| 還沒刪的 `/tmp/a`、`` /tmp/b `` | 無 |",
+            "| 還沒跑的 `CI` | 無 |",
+            "| 用 `a:b` 開的、還沒刪的分支 | 無 |",
             "| 尚未測試 | 無 |",
+            "> | 未驗證 | 無 |",
+            "| 未驗證 | 無（以上皆已實測） |",
+            "| 未驗證 | （無） |",
             "| 未驗證 | 無 | |",
             "| 未驗證 | 無 | | |",
         ):
@@ -702,6 +714,15 @@ class Detection(unittest.TestCase):
         self.assertEqual(kinds("## 推論與未驗證\n- 甲元件的行為"), [("label", False)])
         self.assertEqual(kinds("## 效能與未驗證\n- 無"), [("label", False)])
         self.assertEqual(kinds("## 未驗證與效能\n- 無"), [])  # 未驗證 is followed by a word that is no label
+        # a 的 phrase that names leftovers or checks is a heading too, a statement about them is not
+        for head in ("## 還沒刪的分支", "**還沒清的暫存檔：**", "## 還沒刪的 `/tmp/demo`"):
+            self.assertEqual(kinds(head + "\n- 無"), [])
+            self.assertEqual(kinds(head + "\n- 甲，要等 PR 合併後再刪"), [("leftover", True)])
+            self.assertEqual(kinds(head + "\n- 甲，要等 PR 合併後再刪\n- 乙"), [("leftover", False)])
+        self.assertEqual(kinds("這條分支還沒刪\n- 無"), [("leftover", False)])
+        self.assertEqual(kinds("| 甲 | 還沒刪的分支\n- 無"), [("leftover", False)])
+        # in a list the phrase is one of the items, and the next item's blocker is not about it
+        self.assertEqual(kinds("- 還沒刪的 worktree\n- 還沒刪的分支，要等 PR 合併後再刪"), [("leftover", False), ("leftover", True)])
         # each heading speaks through the run of items right below it, not through a later run
         self.assertEqual(
             kinds("## 未驗證\n" + blocker + "\n## 推論\n- 甲元件的行為\n## 推測\n" + blocker),
@@ -1025,11 +1046,12 @@ class Options(unittest.TestCase):
         self.label(f"## {head}\n- 甲" for head in heads)
         self.clean(f"## {head}\n- 無" for head in heads)
 
-    def test_table_cell_nouns(self):
+    def test_heading_nouns(self):
         nouns = ("項目", "事項", "部分", "地方", "內容", "檔案", "暫存檔", "目錄", "資料夾", "分支", "日誌", "背景工作", "背景程式")
         nouns += ("容器", "測試訊息", "測試資料", "測試", "branch", "/tmp/demo")
-        self.left(f"| 還沒刪的 worktree 和{noun} | 甲 |" for noun in nouns)
-        self.clean(f"| 還沒刪的 worktree 和{noun} | 無 |" for noun in nouns)
+        for text in ("| 還沒刪的 worktree 和{} | {} |", "| 還沒刪的 worktree 和 `{}` | {} |", "## 還沒刪的 worktree 和{}\n- {}"):
+            self.left(text.format(noun, "甲") for noun in nouns)
+            self.clean(text.format(noun, "無") for noun in nouns)
 
     def test_missing_credential_after_a_claim_verb(self):
         for lack in ("驗證用的", "查證用的", "實測用的", "驗證所需的"):
