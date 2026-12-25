@@ -160,6 +160,15 @@ class HeadIsKept(Base):
                 self.assertEqual(self.snapshots(repo), [])
         self.assertIsNone(self.decision('git -C "$d" checkout -Bfix origin/main', cwd=repo))
 
+    def test_a_path_that_looks_like_an_option_is_a_path_after_two_dashes(self):
+        repo = self.repo(self.root / "dashed", dirty=False)
+        (repo / "-backup").write_text("one\n")
+        self.git(repo, "add", "--", "-backup")
+        self.git(repo, "commit", "-q", "-m", "dashed")
+        (repo / "-backup").write_text("two\n")
+        self.assertIsNone(self.decision("git checkout -- -backup", cwd=repo))
+        self.assertEqual(len(self.snapshots(repo)), 1)
+
     def test_checkout_with_force_is_a_discard_in_every_spelling(self):
         for serial, command in enumerate(("git checkout -qf", "git checkout -f -b new HEAD", "git checkout -fb new")):
             with self.subTest(command=command):

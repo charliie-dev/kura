@@ -118,6 +118,8 @@ class GitHooks(Fixture):
             [
                 # A real hooks directory would run its post-checkout.
                 ("git -c core.hooksPath=/tmp/evil checkout main", ASK),
+                ("git -c core.hooksPath=/DEV/NULL checkout main", ASK),
+                ("git -c CORE.HOOKSPATH=/dev/null checkout main", PASS),
                 ("git -c core.hooksPath=.githooks status", ASK),
                 ("git -c hook.post-checkout.command=x checkout main", ASK),
                 ("git -c core.hooksPath=/dev/null -c hook.x.command=y status", ASK),
@@ -163,6 +165,7 @@ class GoRunPinned(Fixture):
                 (f"go run example.com/o/tool/cmd/tool@{SHA} ./...", PASS),
                 ("go run example.com/o/tool/cmd/tool@v2.30.0-rc.1 ./...", PASS),
                 ("go run -tags integration example.com/o/tool/v2@v2.30.0 ./...", PASS),
+                ("go run --tags integration example.com/o/tool@v2.30.0 ./...", PASS),
             ]
         )
 
@@ -177,6 +180,7 @@ class GoRunPinned(Fixture):
                 ("go run example.com/o/tool/cmd/tool@ ./...", ASK),
                 ("go run -exec ./wrap example.com/o/tool/cmd/tool@v2.30.0", ASK),
                 ("go run ./cmd/tool example.com/o/other@v1.0.0", ASK),
+                ("go run --tags x@v1.0.0 example.com/o/tool@latest", ASK),
                 ("go install example.com/o/tool/cmd/tool@v2.30.0", ASK),
             ]
         )
@@ -277,6 +281,12 @@ class SandboxSwitchedOff(Fixture):
         (self.managed / "managed-settings.json").write_text("{}")
         (self.managed / "managed-settings.d").mkdir()
         (self.managed / "managed-settings.d" / "10-box.json").write_text(self.ON)
+        self.assertEqual(self.flagged(env), ASK)
+        # A drop-in directory that cannot be listed may hold one that turns it on.
+        (self.managed / "managed-settings.d" / "10-box.json").write_text("{}")
+        self.assertEqual(self.flagged(env), PASS)
+        (self.managed / "managed-settings.d").chmod(0)
+        self.addCleanup((self.managed / "managed-settings.d").chmod, 0o700)
         self.assertEqual(self.flagged(env), ASK)
 
     def test_worktree_reads_the_main_checkout(self):
@@ -453,6 +463,7 @@ class ReviewGaps(Fixture):
                 (f"bash -s x {code}", ASK),
                 (f"bash -eo pipefail {code}", ASK),
                 (f"bash /dev/stdin {code}", ASK),
+                (f"bash /dev/fd/3 3{code}", ASK),
                 (f"bash $OPTS {code}", ASK),
                 (f"zsh --emulate sh {code}", ASK),
             ]
@@ -480,6 +491,7 @@ class ReviewGaps(Fixture):
                 ("git config core.hooksPath --get", ASK),
                 ("git config get core.hooksPath", PASS),
                 ("git config --file cfg --get core.hooksPath", PASS),
+                ("git config --file --get-regexp core.hooksPath /tmp/hooks", ASK),
                 ('git config "$SCOPE" --get core.hooksPath', PASS),
             ]
         )

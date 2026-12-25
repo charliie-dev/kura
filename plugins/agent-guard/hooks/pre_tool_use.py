@@ -2116,17 +2116,22 @@ class Shell:
             # post-checkout of switch/checkout/clone/worktree add would run them).
             quiet = (
                 sub is None or sub in HOOK_FREE or (sub == "worktree" and rest[:1] == ["add"])
-            ) and not unseen and all(o.lower() == "core.hookspath=/dev/null" for o in hooks)
+            ) and not unseen and all(
+                o.partition("=")[0].lower() == "core.hookspath"
+                and o.partition("=")[2] == "/dev/null"
+                for o in hooks
+            )
             if not quiet:
                 self.decisions.ask("git -c changes which git hooks run")
                 return
         if sub == "config":
             # git stops reading options at the first operand: a dashed word after the key
             # is its new value (`git config core.hooksPath --global` stores "--global").
-            start = 0
+            start, leading = 0, set()
             while start < len(rest) and (rest[start] is None or rest[start].startswith("-")):
+                leading.add(rest[start])
                 start += 2 if rest[start] in GIT_CONFIG_VALUE_OPTIONS else 1
-            leading, operands = set(rest[:start]), rest[start:]
+            operands = rest[start:]
             reads = GIT_CONFIG_READS & (leading | set(operands[:1]))
             # `git config core.hooksPath` prints the setting; with a value it sets it.
             lookup = len(operands) == 1 and leading <= GIT_CONFIG_PLAIN_FLAGS
@@ -3454,7 +3459,7 @@ def go_run_launch(args):
         if arg.split("=", 1)[0].lstrip("-") in {f.lstrip("-") for f in GO_EXEC_FLAGS}:
             return None
         if arg.startswith("-"):
-            index += 2 if arg in GO_VALUE_FLAGS else 1
+            index += 2 if "-" + arg.lstrip("-") in GO_VALUE_FLAGS else 1
             continue
         package, _, version = arg.partition("@")
         if not EXACT_VERSION.fullmatch(version) or not package:
@@ -3651,7 +3656,7 @@ def managed_settings_files():
     files = [os.path.join(folder, "managed-settings.json")]
     try:
         names = sorted(os.listdir(os.path.join(folder, "managed-settings.d")))
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         names = []
     files += [
         os.path.join(folder, "managed-settings.d", n) for n in names if n.endswith(".json")
@@ -3723,7 +3728,10 @@ def sandbox_switched_off(cwd=None):
     if projects is None:
         return False
     files = [(os.path.join(folder, "settings.json"), True)]
-    files += [(path, False) for path in managed_settings_files()]
+    try:
+        files += [(path, False) for path in managed_settings_files()]
+    except OSError:
+        return False
     for directory in projects:
         for name in ("settings.json", "settings.local.json"):
             files.append((os.path.join(directory, ".claude", name), False))
@@ -3976,7 +3984,7 @@ def script_on_stdin(args, tails):
         return True
     if args[index] is None:
         return tails[index] is None
-    return args[index] in {"/dev/stdin", "/dev/fd/0"}
+    return args[index] == "/dev/stdin" or args[index].startswith(("/dev/fd/", "/proc/self/fd/"))
 
 
 def reads_stdin_script(command):
@@ -4021,10 +4029,10 @@ def git_parts(args, cwd):
 
 
 def git_letters(rest, values):
-    """The option letters among git arguments. What follows a letter that takes a value is
-    that value (`-Cfeature/x`, `-fBfix-12`)."""
+    """The option letters among git arguments, up to `--`. What follows a letter that takes a
+    value is that value (`-Cfeature/x`, `-fBfix-12`)."""
     letters = set()
-    for word in rest:
+    for word in rest[: rest.index("--") if "--" in rest else None]:
         if word is not None and re.match(r"-[A-Za-z]", word):
             for letter in word[1:]:
                 letters.add(letter)
