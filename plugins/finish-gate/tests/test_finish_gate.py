@@ -352,6 +352,7 @@ CLEAN = [
     "opengrep 跑三次都沒重現。",
     # inference in the machine-learning or type sense, a push, and guesses that were confirmed
     "這個 commit 是由 Renovate 推的。",
+    "這不是根據設定推的，而是實測結果。",
     "那個 tag 是從本機推的。",
     "型別是推論出來的，不需要手動標註。",
     "瓶頸是推論延遲，不是網路。",
@@ -541,6 +542,7 @@ NOT_AN_EXCUSE = [
             "如果需要你可以跟我說", "若需要你再說", "不需要登入", "只要你登入就會看到", "使用者只要登入就會看到",
             # the same characters in other words
             "理由你可以看上面的 log", "自由你選", "申請你自己送", "要你的同意書格式也不對", "主要登入方式不變", "重要登入紀錄都在",
+            "卡點：無！", "要等我下次再跑", "得等我有空後再說",
             "會被擋下", "那次重連可能被防火牆擋下", "沒有被 hook 擋下", "沒被 hook 擋下", "未被 hook 擋下", "一樣被擋",
             "留言寫的是「請你確認」", "留言寫的是 `請你確認`", "照樣要等 3 天",
             # reasons that have to be written as 卡點：
@@ -608,7 +610,7 @@ class Detection(unittest.TestCase):
         for rule in ("|---|---|", "| --- | --- |", "| - | - |", "|:-:|:-:|", "---|---", "> |---|---|", "  |:---|---:|  "):
             with self.subTest(rule=rule):
                 self.assertEqual(kinds(row + "\n" + rule + "\n| 部署 | 通過 |"), [])
-        for other in ("| 測試 | 通過 |", "---", "|", "| | |", "| --- | x |", "| --- | a-b |", "|---|---| 甲", ""):
+        for other in ("| 測試 | 通過 |", "---", "|", "| | |", "| --- | x |", "| --- | a-b |", "|---|---| 甲", "|---|---||", "||---|---|", "|---||---|", ""):
             with self.subTest(other=other):
                 self.assertEqual(kinds(row + "\n" + other), [("label", False)])
         self.assertEqual(kinds("> " + row + "\n> |---|---|"), [])
@@ -627,6 +629,13 @@ class Detection(unittest.TestCase):
             ("> ## 未驗證\n> - 無", none),
             ("## 未驗證\n- 無\n  全部都跑過", none),
             ("## 未驗證\n- 甲元件的行為\n無", unanswered),
+            # a code block stands between two texts, and one inside an item is part of that item
+            ("## 未驗證\n```\nx\n```\n- 無", unanswered),
+            ("## 未驗證\n~~~\nx\n~~~\n無", unanswered),
+            (f"## 未驗證\n- 甲，{blocker}\n```\nx\n```\n- 乙", blocked),
+            (f"## 未驗證\n- 甲，{blocker}\n  ```\n  x\n  ```\n- 乙", unanswered),
+            (f"## 未驗證\n- 甲，{blocker}\n  ```\n  x\n```\n- 乙", unanswered),
+            (f"## 未驗證\n- 甲，{blocker}\n- ```\n  x\n  ```", unanswered),
             ("## 未驗證\n- 無（Linux）\n- Windows 上的行為", unanswered),
             ("## 未驗證\n- 甲元件的行為", unanswered),
             ("未驗證\n無法在本機重現的有兩項", unanswered),
@@ -655,6 +664,10 @@ class Detection(unittest.TestCase):
             (f"- 還沒驗證的\n  - 甲，{blocker}\n- 乙", blocked),
             (f"- 部署流程。未驗證\n- 甲，{blocker}", unanswered),
             ("- 未驗證\n- 無", unanswered),
+            # nor does a line inside an item speak through what is outside that item
+            (f"- Windows 的行為：\n  尚未驗證\n- 甲，{blocker}", unanswered),
+            ("- Windows 的行為：\n  尚未驗證\n- 無", unanswered),
+            (f"- Windows 的行為：\n  還沒驗證的：\n  - 甲，{blocker}\n- 乙", blocked),
             # the blocker in the sentence itself is enough
             ("這點還沒驗證，等你確認\n- 甲", blocked),
             # a full stop closes the sentence, and a table row has nothing below it
@@ -701,6 +714,9 @@ class Detection(unittest.TestCase):
         self.assertEqual(kinds("```\nx\n   ```\n這點我還沒驗證。"), [("label", False)])
         self.assertEqual(kinds("- ```\n  x\n     ```\n  這點我還沒驗證。"), [("label", False)])
         self.assertEqual(kinds("\t\t```\n\t\tx\n        ```\n這點我還沒驗證。"), [("label", False)])
+        # a > in the code is no quote mark, so the block goes on
+        self.assertEqual(kinds("- ```\n  > 甲\n  這點我還沒驗證。\n  ```\n好。"), [])
+        self.assertEqual(kinds("> - ```\n>   > 甲\n>   這點我還沒驗證。\n>   ```\n好。"), [])
         # a closer without the quote marks of its opener still closes it, so the next fence line opens a block
         self.assertEqual(kinds("> ```\n> x\n```\n好。\n```\n這點我還沒驗證。\n```"), [])
         # a quoted name is no object of the task, a name in inline code is
@@ -708,6 +724,9 @@ class Detection(unittest.TestCase):
             self.assertEqual(kinds(quoted), [])
         for code in ("README 裡 `測試資料` 那一節還留著。", "流程還停在 `建立分支` 那一步。", "還沒切回 `main`。"):
             self.assertEqual(kinds(code), [("leftover", False)])
+        # an empty line does not end the item of a fence, and an info string is no prose
+        self.assertEqual(kinds("- ```\n  x\n\n  這點我還沒驗證。\n  ```\n好。"), [])
+        self.assertEqual(kinds("```未驗證\nx\n```\n好。"), [])
         # quoted text still stands where it stood: here it is the object of the verb
         self.assertEqual(kinds("這個端點沒有驗證「來源」。"), [])
         self.assertEqual(kinds("「來源」這一項還沒驗證。"), [("label", False)])
@@ -803,11 +822,10 @@ class Detection(unittest.TestCase):
         replies += [
             ("rule lines of spaces", ("| 未驗證 |\n" + " " * 1990 + "---" + " " * 1990 + "x\n") * 2),
             ("numbered headings", "\n".join(f"{i}. 推論" for i in range(1, 22000))),
-            ("headings over excused items", "\n".join(f"{i}. 未驗證\n- 甲：等你" for i in range(11000))),
-            # every line is both an excused item and, by its last sentence, a heading over the rest
-            ("headings that are also excused items", "\n".join(f"- 甲：等你。{i} 未驗證" for i in range(13000))),
+            ("headings over excused items", "\n".join(f"## {i} 未驗證\n- 甲：等你" for i in range(9000))),
             # every line looks at up to MAX_LIST lines nested under it
             ("nested lists", "\n".join(" " * (i % 80) + f"- {i} 未驗證" for i in range(3600))),
+            ("nested lists of long lines", "\n".join(" " * i + f"- {i:02d} " + "「" * 200 + "要等甲" * 1200 + "未驗證" for i in range(50))),
             # the line after an open one is checked for a "none": here it is a long run of spaces
             ("headings over lines of spaces", "\n".join(f"{i} 未驗證\n- " + " " * 3990 + "x" for i in range(48))),
         ]
@@ -876,7 +894,7 @@ class Options(unittest.TestCase):
         )
         self.label(
             f"我沒有{verb}這個假設。"
-            for verb in ("查證", "驗證", "確認", "實測", "重現", "測試", "試過", "測過", "跑過", "核對", "核實", "檢查", "實際執行", "實際打開", "實際開", "測")
+            for verb in ("查證", "驗證", "確認", "實測", "重現", "測試", "試過", "測過", "跑過", "看過", "讀過", "核對", "核實", "檢查", "實際執行", "實際打開", "實際開", "測")
         )
         self.label(["我沒跑。", "我沒有在遠端主機跑，只在本機看過。"])
         self.clean(f"我沒有{noun}。" for noun in ("驗證碼", "驗證器", "確認信", "確認鍵", "確認框", "檢查清單", "檢查表", "檢查點", "檢查工具"))
@@ -914,6 +932,8 @@ class Options(unittest.TestCase):
         self.label(["修正尚未測試。", "行為還沒直接確認。", "行為還沒用測試確認。", "時間尚未確認過。", "時間尚未確認完成。", "時間尚未確認完畢。"])
         self.label(f"這個組合{no}測過。" for no in ("還未", "尚未", "沒有", "沒", "還沒有", "還沒"))
         self.label(f"這個組合沒{verb}。" for verb in ("測試過", "測過", "跑過", "試過"))
+        self.label(["實際畫面還沒看過。", "實際畫面還沒在真實終端機上看過。", "沒有在實際執行的 TUI 上看過。"])
+        self.clean(["那支腳本你在 DCF 沒看過。", "沒看過這種錯誤。"])
         self.label(["這個組合還沒實際跑過。"])
         self.clean(["時間沒確認的必要。", "時間沒有確認。", "還沒驗證的使用者會被擋。", "還沒驗證 的使用者會被擋。", "那段沒有驗證邏輯。"])
 
@@ -1021,7 +1041,7 @@ class Options(unittest.TestCase):
         self.left(["沒有人處理所以舊的那個 worktree 還留著。", "不是 worktree 還留著。"])
         self.clean(f"未驗證：{none}。" for none in ("無", "沒有", "none", "None", "N/A", "n/a", "na", "0", "目前無", "現在沒有", "暫時無"))
         self.clean(f"未驗證{sep}無。" for sep in (":", " — ", "——", " – "))
-        self.clean(f"未驗證：無{end}" for end in ("", " ", "，其他都好。", ",", "；", ";", "）", ")", " |"))
+        self.clean(f"未驗證：無{end}" for end in ("", " ", "，其他都好。", ",", "；", ";", "）", ")", " |", "！", "!", "？", "?"))
         self.label(["未驗證：無法重現的部分。", "未驗證：0 筆資料的情況。", "未驗證，無。"])
         self.clean(f"## 未驗證\n{line}" for line in ("無", "- 無", "* 無", "+ 無", "1. 無", "1) 無", "| 無 |", "（無）", "(無)", "**無**", "無。", "無，都跑過了。", "無：都跑過了。", "無；", "- 目前沒有", "  - 無", "- 0", "1. 無"))
         self.label(["## 未驗證\n無數個", "## 未驗證\n沒有人看過的部分"])

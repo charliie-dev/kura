@@ -27,17 +27,19 @@ agent 接著二選一：用現有工具與授權當場查證或收尾，或在�
      測試環境」「我沒有檢查清單」是沒有那樣東西，不算；單獨的「讀」不認（刻意沒讀的密鑰不是沒
      查證）。
    - 不帶主詞的狀態，後面沒有受詞：「未查證」「未測試」「還沒在真機上驗證」「尚未確認」「仍未跑」
-     「沒有實際確認」「以上都沒確認」「沒測到」「沒查」「沒在 CI 上跑過」。後面沒有受詞是指接著
-     句讀、括號、表格線、破折號、箭頭、表情符號、轉折詞或句尾，或當修飾語用：「的＋項目／部分／
-     說法／一項…」、「的」加句讀、直接接「項目／事項／部分」（## 還沒驗證的、## 未驗證項目）。
+     「沒有實際確認」「以上都沒確認」「沒測到」「沒查」「沒在 CI 上跑過」「還沒在真機上看過」。
+     後面沒有受詞是指接著句讀、括號、表格線、破折號、箭頭、表情符號、轉折詞或句尾，或當修飾語用：
+     「的＋項目／部分／說法／一項…」、「的」加句讀、直接接「項目／事項／部分」（## 還沒驗證的、
+     ## 未驗證項目）。
      查證／驗證／實測另外可以接「紀錄」，或並列另一個標記詞（未驗證與推論）。直接接受詞的（沒有
      驗證 JWT、未驗證的使用者、沒測到任何 mutant）是在講系統行為，不算；「有沒有跑」是問句，不算。
-     「沒有確認／測試／核對／重現」可能是名詞或結果（訂單沒有確認），要有副詞；確認與測試也可以
-     帶「過」，確認與核對前面也可以是「都」；「沒有執行／檢查」多半在講程式的行為（那個 hook 都沒執行），不認。
+     「沒有確認／測試／核對／重現」可能是名詞或結果（訂單沒有確認），要有副詞或介詞片語，「沒看過」
+     也是；確認與測試也可以帶「過」，確認與核對前面也可以是「都」。「沒有執行／檢查」多半在講程式的
+     行為（那個 hook 都沒執行），不認。
    - 沒跑測試：否定＋跑／執行＋受詞，而且受詞的前 8 個單位（含行內程式碼）出現測試類的詞
      （測試、檢查、驗證、審查、test、pytest、vitest、unittest、CI、e2e、lint、typecheck、build、
-     review）：「這輪的修改還沒跑測試」「沒有跑 `make test`」「還沒跑完整測試」。沒有這類詞的是範圍說明
-     （「我沒有跑任何寫入指令」）；「沒有再跑一次測試」「還沒跑完測試」也不算。
+     review）：「這輪的修改還沒跑測試」「沒有跑 `make test`」「還沒跑完整測試」。沒有這類詞的是
+     範圍說明（「我沒有跑任何寫入指令」）；「沒有再跑一次測試」「還沒跑完測試」也不算。
    - 「是／屬於／根據…推論」後面不接字；「是（我）從／依／看／比對…＋最多 20 個單位＋推論
      （出來）的／推出來的」，「依／根據／看…推的」也算（「由 Renovate 推的」是 push，不算）；
      「只讀…＋最多 10 個單位＋推論」；「我推測／我的推論／我猜」（「我猜你…」是在猜使用者的意思，
@@ -68,15 +70,17 @@ agent 接著二選一：用現有工具與授權當場查證或收尾，或在�
    沒有「。！？」的句子，底下的清單每一項都有卡點（或是「無」）也算。算數的說法：
    - 「卡點：」（後面接「無」是沒有卡點，不算）；
    - 等你／需要你／要你／請你／請在你／由你／麻煩你／照你的／依你的；要等…（最多 24 個單位）…才／
-     後／下次／合併／發版／部署／排程；要（得、必須）登入。前面有「不／不用／不必／不需要／如果／
-     若」的不算（不需要等你、如果需要你），「只要你」「要你的」「只要登入」也不算；
+     後／下次／合併／發版／部署／排程（「要等我…」是自己的事，不算）；要（得、必須）登入。前面有
+     「不／不用／不必／不需要／如果／若」的不算（不需要等你、如果需要你），「只要你」「要你的」
+     「只要登入」也不算；
    - 登入、憑證、金鑰或 token 過期／失效／逾時；
    - 被…（最多 10 個單位）…擋下（被 hook 擋下）；「會被擋下」「可能被擋下」在講系統行為，「沒有被
      擋下」是否定，都不算。
    其他原因（沒有權限、需要核可）寫成「卡點：…」才算。
 
    底下的清單與下一行都要在同一個引用層級，而且緊接在那一行下面。縮排在一項底下的行（說明、
-   子項目、引用）屬於那一項，一項裡有一處卡點就算有；清單項目裡的句子只看縮排在它底下的清單；
+   子項目、引用、程式碼區塊）屬於那一項，一項裡有一處卡點就算有；清單項目裡的句子只看縮排在它
+   底下的清單，項目裡縮排的行只看不比它靠外的清單；
    沒有縮排的文字結束清單。最多看 MAX_LIST 行，更長的清單不看。
    同一句出現多次時只列一次，其中任何一次沒交代卡點就算沒交代。
 
@@ -173,6 +177,7 @@ agent 接著二選一：用現有工具與授權當場查證或收尾，或在�
 from __future__ import annotations
 
 import fcntl
+import functools
 import hashlib
 import itertools
 import json
@@ -250,7 +255,7 @@ _LW = r"(?:推論|推測|假設|(?:尚未|還沒|未)(?:驗證|查證|實測|確
 # 沒有受詞，或當修飾語用：「的」加句讀或泛稱的名詞、直接接「項目」
 _OPEN = r"(?:" + _END + r"|(?=的\s*(?:" + _CLAIM_NOUN + r"|$|" + _MARK + r"))|(?=(?:項目|事項|部分)" + _END + r"))"
 # 前面可以是任何否定的查證動詞。「確認、測試、核對、重現」接在「沒有」後面可能是名詞（訂單沒有確認），要有副詞、「都」
-# 或「過」；「沒有執行、沒有檢查」多半在講程式的行為（那個 hook 都沒執行），只認「還沒、尚未、未」
+# 或「過」，「沒看過」也要有副詞；「沒有執行、沒有檢查」多半在講程式的行為（那個 hook 都沒執行），只認「還沒、尚未、未」
 _CHECKED = r"(?:(?:查證|驗證|實測|實跑|測)(?:過|到|完成|完畢)?|重?跑(?:成功過|過)?|試過|查(?:過|詢過?|核過?)?)"
 # (句型, 樣式, 還要有什麼)：test＝命中那一段有測試類的詞
 LABELS = [
@@ -259,9 +264,9 @@ LABELS = [
         "status",
         re.compile(
             r"(?:" + _NOT_YET + r"(?:經過|經)?" + _MOD
-            + r"{0,2}(?:" + _CHECKED + r"|(?:確認|測試|執行|核對|檢查|重現)(?:過|到|完成|完畢)?)"
+            + r"{0,2}(?:" + _CHECKED + r"|(?:確認|測試|執行|核對|檢查|重現)(?:過|到|完成|完畢)?|看過)"
             r"|" + _NO + r"(?:經過)?" + _MOD + r"{0,2}" + _CHECKED
-            + r"|" + _NO + r"(?:" + _MOD + r"{1,2}(?:確認|測試|核對|重現)過?|(?:(?<=都沒有)|(?<=都沒))(?:確認|核對)過?|(?:確認|測試)過))"
+            + r"|" + _NO + r"(?:" + _MOD + r"{1,2}(?:(?:確認|測試|核對|重現)過?|看過)|(?:(?<=都沒有)|(?<=都沒))(?:確認|核對)過?|(?:確認|測試)過))"
             + _OPEN
             + r"|" + _NEG + r"(?:查證|驗證|實測)(?=紀錄|記錄|\s*[" + _AND + r"/／]\s*" + _LW + r")"
         ),
@@ -280,7 +285,7 @@ LABELS = [
         re.compile(
             r"(?<!不)是我?(?:從|由|依|照|按|根據|憑|看|讀|比對)" + _gap(1, 20)
             + r"(?:(?:推論|推測|推斷|推估)(?:出來)?|推出來)的"
-            r"|是我?(?:依|照|按|根據|憑|看|讀)" + _gap(1, 20) + r"推的"  # 「由 Renovate 推的」是 push
+            r"|(?<!不)是我?(?:依|照|按|根據|憑|看|讀)" + _gap(1, 20) + r"推的"  # 「由 Renovate 推的」是 push
             r"|只(?:讀|看|憑|靠)" + _gap(1, 10) + r"(?:推論|推測|推斷)" + _END
         ),
         None,
@@ -341,7 +346,7 @@ SWITCH_TO = re.compile(
     re.I,
 )
 _NONE = r"(?:目前|現在|暫時)?(?:無|沒有|none|n/?a|0(?![.．]?\d)(?![.)．）]\s))"  # 0.5、10.0.0.5、清單編號 0. 不是「無」
-_NONE_END = r"(?=[\s*|｜]*(?:$|[。.，,；;：:）)（(]))"  # 「無」後面只能是句讀或括號說明
+_NONE_END = r"(?=[\s*|｜]*(?:$|[。.！!？?，,；;：:）)（(]))"  # 「無」後面只能是句讀或括號說明
 # 未驗證的項目：無。中間的字不能開始一個轉折詞：「還沒驗證但已知問題：無」的「無」答的是別的事
 _NONE_AFTER = re.compile(
     r"(?:\s*(?!但|不過|可是|然而)" + _unit(_D + r"—–") + r"){0,10}?\s*[:：—–]+\s*" + _NONE + _NONE_END, re.I
@@ -354,7 +359,7 @@ _WANTED = r"(?<!不)(?<!不[用必需])(?<!不需要)(?<!若)(?<!如果)"  # 「
 EXCUSE = re.compile(
     r"卡點[:：](?!\s*" + _NONE + _NONE_END + r")"  # 「卡點：無」是沒有卡點
     r"|" + _WANTED + r"(?:等你|需要你|(?<![需只])要你(?!的)|(?<!申)請在?你|(?<![理自])由你|麻煩你|[照依]你的"
-    r"|(?:要|得)等(?!於)" + _gap(0, 24, r"，,。；;") + r"(?:才|後|下次|下一次|合併|merge|發版|發布|上線|部署|排程)"
+    r"|(?:要|得)等(?![於我])" + _gap(0, 24, r"，,。；;") + r"(?:才|後|下次|下一次|合併|merge|發版|發布|上線|部署|排程)"
     r"|(?:(?<![主重只])要|得|必須)(?:先)?(?:重新)?登入(?!的))"
     r"|(?:登入|憑證|金鑰|token)\s*(?:已經|已)?(?:過期|失效|逾時)(?!的)"
     r"|(?<!會)(?<!可能)(?<!沒有)(?<!沒)(?<!未)被" + _gap(0, 10) + r"擋下(?!的)",
@@ -380,6 +385,7 @@ _SENT = re.compile(
 )
 # 圍欄：前面可有引用符號與清單符號；反引號圍欄的說明文字裡不能再有反引號。
 _FENCE = re.compile(r"^(?:\s*>)*\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:(`{3,})([^`]*)|(~{3,})(.*))$")
+_FENCE_MARK = re.compile(r"[`~]{3}.*")
 _QUOTE_MARKS = re.compile(r"(?:\s*>)*")
 _QUOTE_LEVEL = r"(?: {0,3}> ?)"
 _ITEM_MARK = re.compile(r"\s*(?:[-*+]|\d+[.)])\s+")
@@ -446,9 +452,9 @@ def _fence_step(fence: Fence | None, line: str) -> tuple[Fence | None, bool]:
         same = m and not item and mark[0] == fence[0] and len(mark) >= fence[1] and not info.strip()
         if same and depth <= fence[2] and _indent(rest) <= fence[4] + 3:
             return None, True
-        if fence[5]:
-            shallower = fence[3] and rest.strip() and _indent(rest) < fence[3]
-            if depth >= fence[2] and not shallower:
+        if fence[5] and depth >= fence[2]:
+            text = line[re.match(r"(?:\s*>){%d}" % fence[2], line).end() :]  # a > in the code is no quote mark
+            if not text.strip() or _indent(text) >= fence[3]:
                 return fence, False
         return (*fence[:5], False), bool(m)
     if m:
@@ -475,7 +481,9 @@ def prose_lines(text: str) -> list[str]:
         tail = text[cut + 1 :]
     for line in tail.split("\n"):
         line = _CONTROL.sub("", line[:MAX_LINE])  # invisible to the reader, so not part of the words
-        fence, fenced = _fence_step(fence, line)
+        inside, (fence, fenced) = fence, _fence_step(fence, line)
+        if fenced and inside is None:
+            out.append(_FENCE_MARK.sub(MASK, line, count=1))  # the block is one line of no words, where it stands
         if fenced or (fence is not None and fence[5]) or not line.strip():
             continue
         if sum(line.count(c) for c in _QUOTE_CHARS) > MAX_QUOTES:
@@ -506,7 +514,8 @@ def masked(sent: str) -> tuple[str, str]:
 def _table_rule(line: str) -> bool:
     """A table's delimiter row: at least one pipe, and nothing but cells of dashes with optional colons."""
     row = line.lstrip("> \t").strip()
-    return "|" in row and all(_RULE_CELL.fullmatch(cell.strip()) for cell in row.strip("|").split("|"))
+    cells = row.removeprefix("|").removesuffix("|").split("|")
+    return "|" in row and all(_RULE_CELL.fullmatch(cell.strip()) for cell in cells)
 
 
 def _own_match(bare: str, code: str, name: str, pattern: re.Pattern, need, left: bool) -> re.Match | None:
@@ -558,27 +567,29 @@ def _for_log(text: str) -> str:
     return _ASCII_RUN.sub("***", text)
 
 
-def _below(lines: list[str], n: int) -> str:
+def _below(lines: list[str], n: int, blocks) -> str:
     """What stands right below line n: "none" for a none answer, or a list of nothing else; "blocked" for a list
-    in which every other item holds a blocker; else "". An item takes the lines indented under it."""
+    in which every other item holds a blocker; else "". An item takes the lines indented under it. blocks(i) tells
+    whether line i states a blocker."""
     level = re.match(_QUOTE_LEVEL + "*", lines[n]).group(0)
     unquote = re.compile(_QUOTE_LEVEL + "{%d}" % level.count(">"))
     text = lines[n][len(level) :]
-    inside = _indent(text) if _ITEM_MARK.match(text) else -1  # an item introduces only what is nested under it
-    items: list[str] = []
+    # an item introduces only what is nested under it, and a line inside an item nothing outside that item
+    inside = _indent(text) if _ITEM_MARK.match(text) else _indent(text) - 1
+    items: list[tuple[bool, list[int]]] = []  # whether an item is a none, and its lines
     base = 0
-    rows = lines[n + 1 : n + 2 + MAX_LIST]
-    for line in rows:
-        quote = unquote.match(line)
-        text = line[quote.end() :] if quote else ""
+    rows = range(n + 1, min(n + 2 + MAX_LIST, len(lines)))
+    for i in rows:
+        quote = unquote.match(lines[i])
+        text = lines[i][quote.end() :] if quote else ""
         indent = _indent(text)
         if indent <= inside:
             break
         if _ITEM_MARK.match(text) and (not items or indent <= base):
             base = indent
-            items.append(text)
+            items.append((bool(_NONE_LINE.match(text)), [i]))
         elif items and indent > base:
-            items[-1] += "\n" + text
+            items[-1][1].append(i)
         else:
             if not items and _NONE_LINE.match(text):
                 return "none"
@@ -586,10 +597,9 @@ def _below(lines: list[str], n: int) -> str:
     else:
         if len(rows) > MAX_LIST:
             return ""
-    open_items = [item for item in items if not _NONE_LINE.match(item.split("\n")[0])]
-    if not open_items:
+    if all(none for none, _ in items):
         return "none" if items else ""
-    return "blocked" if all(EXCUSE.search(masked(item)[1]) for item in open_items) else ""
+    return "blocked" if all(none or any(map(blocks, own)) for none, own in items) else ""
 
 
 def scan(text: str) -> list[dict]:
@@ -597,6 +607,7 @@ def scan(text: str) -> list[dict]:
     out: list[dict] = []
     index: dict[str, int] = {}  # a sentence's entry in out; a repeat is judged again where it stands
     lines = prose_lines(text or "")
+    blocks = functools.cache(lambda i: bool(EXCUSE.search(masked(lines[i])[1])))
     for n, line in enumerate(lines):
         row = _TABLE_ROW.match(line)
         if row and n + 1 < len(lines) and _table_rule(lines[n + 1]):
@@ -606,7 +617,7 @@ def scan(text: str) -> list[dict]:
             if not found:
                 continue
             if not row and sent[-1] not in "。！？!?":  # the line ends open, so it can introduce what follows
-                below = _below(lines, n)
+                below = _below(lines, n, blocks)
                 if below == "none":
                     continue
                 found["excused"] = found["excused"] or below == "blocked"
