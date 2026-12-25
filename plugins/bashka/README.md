@@ -110,7 +110,7 @@ subshells and `$(...)`, and after the reserved word `time` with its options and 
 when it starts the pipeline. Left alone: heredoc bodies, strings, code handed to another shell
 (`bash -c`, a heredoc fed to a shell) or to `eval`, `a | time grep -r`, an external `time`, a
 command that defines a `grep` function or runs code the hook does not see (`source`, `eval`, `trap`,
-…, see below), a Monitor command, and every other agent.
+…, see below), a Monitor command, auto mode, and every other agent.
 
 **Pipefail, a closed list.** A test, lint, type-check or build whose exit status is hidden by a pipe
 gets `set -o pipefail; ` in front only when hidden statuses are the sole issue, nothing at the top
@@ -141,7 +141,8 @@ The PreToolUse matcher is `Bash|Monitor`, so the hook also sees commands started
 tool (Claude Code applies `updatedInput` there when the matcher includes Monitor). This hook
 chooses not to rewrite a Monitor command: the pipefail case gets its deny, a grep is left alone,
 every other rule applies as for Bash, and a Monitor call without a `command` (a WebSocket watch)
-produces no output.
+produces no output. Nothing is rewritten in auto mode either: it reviews a call before the hooks
+run, and after a rewrite it can refuse other calls of the same reply (claude-code issue 109300).
 Codex, Grok Build and pi (`KURA_AGENT`, `GROK_PLUGIN_ROOT`, `PLUGIN_ROOT`, same order as the
 runner) keep the pipefail deny and never see a grep rule. Hooks run in parallel and Claude Code
 keeps the rewrite of whichever hook finishes last when two hooks rewrite the same call, so no other

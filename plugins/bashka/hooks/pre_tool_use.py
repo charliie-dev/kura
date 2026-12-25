@@ -3,9 +3,10 @@
 Threat model: an honest agent that drifts (pipes a test into tail, writes under /tmp), not an
 adversary. The classification is of shell text parsed by tree-sitter-bash; it does not promise
 complete shell semantics, and it also stops text that only talks about a command. Under Claude
-Code (not for a Monitor command, not for other agents) two rewrites replace a deny or a quirk, never
-an approval: the hook returns no `allow`, and the rewritten call goes through the normal permission
-flow. Only the command field changes, and every rewritten text is classified again.
+Code (not in auto mode, not for a Monitor command, not for other agents) two rewrites replace a
+deny or a quirk, never an approval: the hook returns no `allow`, and the rewritten call goes
+through the normal permission flow. Only the command field changes, and every rewritten text is
+classified again.
 - A bare recursive `grep` this shell runs becomes `command grep`; it is never denied. Not edited:
   heredoc bodies, strings, code for another shell or `eval`, `a | time grep`, an external `time`,
   a command that defines a `grep` function.
@@ -1641,8 +1642,14 @@ def main():
             classifier.parse(command)
             issues = classifier.sandbox_issues
             # Claude Code gets rewrites, except for a Monitor command (its updatedInput is not
-            # used by this hook): that one gets the denies.
-            if claude and tool_name(payload) != "Monitor":
+            # used by this hook) and in auto mode, which reviews a call before the hooks run and can
+            # refuse the rewritten one and others of the same reply
+            # (anthropics/claude-code#109300): those get the denies.
+            if (
+                claude
+                and tool_name(payload) != "Monitor"
+                and payload.get("permission_mode") != "auto"
+            ):
                 ok, rewritten = rewrite(classifier, command, parser, budget, sandbox)
                 if ok:
                     issues = []

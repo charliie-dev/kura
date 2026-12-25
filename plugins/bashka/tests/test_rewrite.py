@@ -18,9 +18,9 @@ from support import Fixture, hook_command  # noqa: E402
 
 
 class Rewrite(Fixture):
-    def call(self, command, agent="claude", env=None, tool="Bash", cwd="", **tool_input):
+    def call(self, command, agent="claude", env=None, tool="Bash", cwd="", mode="default", **tool_input):
         argv = hook_command("PreToolUse")
-        payload = {"tool_name": tool, "tool_input": {"command": command, **tool_input}}
+        payload = {"tool_name": tool, "permission_mode": mode, "tool_input": {"command": command, **tool_input}}
         if cwd is not None:
             payload["cwd"] = str(self.root) if cwd == "" else cwd
         raw = json.dumps(payload).encode()
@@ -210,6 +210,10 @@ class Rewrite(Fixture):
         self.settings(self.home / ".claude" / "settings.json", '{"sandbox": {"enabled": true}}')
         reason = self.denied(command, "writes under /tmp")
         self.assertIn("hidden by | tail", reason)
+
+    def test_auto_mode_is_never_rewritten(self):
+        self.denied("pytest | tail", "hidden by | tail without pipefail", mode="auto")
+        self.passes('grep -rn "p" src/', mode="auto")
 
     def test_monitor_is_never_rewritten(self):
         self.denied("pytest | tail", "hidden by | tail without pipefail", tool="Monitor")
