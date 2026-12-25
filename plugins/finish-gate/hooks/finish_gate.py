@@ -84,7 +84,8 @@ agent 接著二選一：用現有工具與授權當場查證或收尾，或在�
      feat/x 的分支」「這是從設定推論的內容」是完整的說法，表格同一列的「無」答的是別欄。片語寫在
      清單項目裡時是那一項的內容，不是下面各項的標題。
    已交代卡點（EXCUSE）的句子不擋，記在 log 的 excused 欄。卡點要落在句型命中的範圍之外
-   （「沒跑…」命中到測試的詞為止：「還沒跑測試因為要登入」算，「還沒跑需要登入的測試」不算）。
+   （「沒跑…」命中到測試的詞為止：「還沒跑測試因為要登入」算，「還沒跑需要登入的測試」不算；
+   「這點…沒確認」「worktree…還在」中間的字不算命中：「worktree 被 hook 擋下所以還在」算）。
    缺憑證的說法例外：句型吃掉它的「沒有」時，憑證名詞收尾子句、而且是「權限」或接在「驗證用的／
    查證用的／實測用的／所需的」後面，那句照樣算缺（我沒有測試權限、我沒有驗證新 token 的權限、
    我沒有驗證用的 token）；「我沒有驗證 token」「我沒有驗證目前使用的 token」「我沒有確認權限
@@ -273,13 +274,13 @@ _LW = r"(?:推論|推測|假設|(?:尚未|還沒|未)(?:驗證|查證|實測|確
 # 當修飾語用：後面是「的＋名詞」或「的」加句讀
 _OF = r"(?=的\s*(?:" + _CLAIM_NOUN + r"|$|[。．.，,、；;！!？?）)\]】|｜]))"
 _OPEN = r"(?:" + _END + r"|" + _OF + r")"
-# (句型, 樣式, 還要有什麼)：test＝命中那一段有測試類的詞
+# (句型, 樣式, 還要有什麼)：test＝命中那一段有測試類的詞。樣式裡的 why 是夾在中間、可以寫卡點的字
 LABELS = [
     ("first", re.compile(r"我" + _SUBJ_ADV + r"{0,3}" + _NOT + _MOD + r"{0,3}" + _VERB), None),
     (
         "this",
         re.compile(
-            r"(?:這點|這一點|這部分|這項|這件事|這段|以上|上述|以下|其餘)" + _gap(0, 6) + _NOT + _MOD + r"{0,3}"
+            r"(?:這點|這一點|這部分|這項|這件事|這段|以上|上述|以下|其餘)(?P<why>" + _gap(0, 6) + r")" + _NOT + _MOD + r"{0,3}"
             r"(?:確認|測試|核對)(?:過|完成|完畢)?" + _END
         ),
         None,
@@ -339,8 +340,8 @@ LEFTS = [
     (
         "exists",
         re.compile(
-            r"(?:分支|(?<![A-Za-z])(?:branch(?:es)?|worktrees?))(?!保護|策略|規則|名稱)" + _gap(0, 12, r"。；;，,")
-            + r"還在(?!(?:背景)?(?:開發|跑|執行|進行|使用|用|等|審|做))",
+            r"(?:分支|(?<![A-Za-z])(?:branch(?:es)?|worktrees?))(?!保護|策略|規則|名稱)(?P<why>" + _gap(0, 12, r"。；;，,")
+            + r")還在(?!(?:背景)?(?:開發|跑|執行|進行|使用|用|等|審|做))",
             re.I,
         ),
         None,
@@ -650,6 +651,8 @@ def _has_blocker(code: str, bare: str) -> bool:
             if name == "run" and (test := TEST.search(code, m.start("obj"), end)):
                 end = test.end()  # the object takes 8 units, so words after the test can be the blocker
             rest[m.start() : end] = " " * (end - m.start())
+            if "why" in pattern.groupindex:  # worktree 被 hook 擋下所以還在
+                rest[m.start("why") : m.end("why")] = m.group("why")
     for m in itertools.islice(LACK_WHOLE.finditer(bare), MAX_MATCHES):
         rest[m.start() : m.end()] = bare[m.start() : m.end()]
     return bool(EXCUSE.search("".join(rest)))

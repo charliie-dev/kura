@@ -816,6 +816,10 @@ class Detection(unittest.TestCase):
         self.assertEqual(kinds("還沒跑 e2e — 卡點：需要 VPN，已試過跳板機。"), [("label", True)])
         self.assertEqual(kinds("還沒跑測試因為要登入。"), [("label", True)])
         self.assertEqual(kinds("還沒跑需要登入的測試。"), [("label", False)])
+        # the words between a claim's two ends can hold the blocker
+        self.assertEqual(kinds("worktree 被 hook 擋下所以還在。"), [("leftover", True)])
+        self.assertEqual(kinds("這點要登入所以沒確認。"), [("label", True)])
+        self.assertEqual(kinds("以上要登入的都沒確認。"), [("label", False)])
 
     def test_same_text_once_but_numbered_twins_are_two_sentences(self):
         self.assertEqual(len(finish_gate.scan("這點我還沒驗證。\n這點我還沒驗證。")), 1)
