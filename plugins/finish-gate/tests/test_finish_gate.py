@@ -543,6 +543,7 @@ NOT_AN_EXCUSE = [
     "我沒有確認你的帳號。",
     "這點還沒驗證，沒有 token_id。",
     "CI 上還沒驗證（卡點：無）。",
+    "CI 上還沒驗證（卡點： 無）。",
     "這點還沒驗證，使用者只要登入就會看到。",
     "這點還沒驗證，不需要登入。",
     "這點還沒驗證，不需要核可。",
@@ -627,6 +628,7 @@ class Detection(unittest.TestCase):
             "| 還沒刪的 /tmp/demo | 無 |",
             "| 尚未測試 | 無 |",
             "| 未驗證 | 無 | |",
+            "| 未驗證 | 無 | | |",
         ):
             self.assertEqual(kinds(row), [])
         # a "none" answers only the words it follows, not every claim in the sentence
@@ -1012,6 +1014,29 @@ class Options(unittest.TestCase):
         # the place where it ran is no object: only what was run counts
         self.clean(["我沒有在 CI 上跑 migration。", "還沒在測試環境裡執行遷移。"])
         self.label(["我沒有在 CI 上跑測試。", "還沒在測試環境裡執行 `pytest`。"])
+
+    def test_heading_words(self):
+        heads = [f"{no}驗證" for no in ("還沒有", "還沒", "還未", "尚未", "仍未", "並未", "未", "沒有", "沒", "未經", "未經過")]
+        heads += [f"還沒{verb}" for verb in ("查證", "查詢", "查核", "查", "驗證", "實測", "實跑", "確認", "測試", "測", "執行", "跑")]
+        heads += ["還沒試過", "還沒跑過", "還沒跑成功過", "還沒驗證到", "還沒驗證完成", "還沒驗證完畢"]
+        heads += [f"{word}與未驗證" for word in ("推論", "推測", "假設")]
+        heads += [f"{number}、未驗證" for number in ("一", "二", "三", "四", "五", "六", "七", "八", "九", "十", "二十一")]
+        # the pair shows that the heading is what the none answers: without the none it is an open claim
+        self.label(f"## {head}\n- 甲" for head in heads)
+        self.clean(f"## {head}\n- 無" for head in heads)
+
+    def test_table_cell_nouns(self):
+        nouns = ("項目", "事項", "部分", "地方", "內容", "檔案", "暫存檔", "目錄", "資料夾", "分支", "日誌", "背景工作", "背景程式")
+        nouns += ("容器", "測試訊息", "測試資料", "測試", "branch", "/tmp/demo")
+        self.left(f"| 還沒刪的 worktree 和{noun} | 甲 |" for noun in nouns)
+        self.clean(f"| 還沒刪的 worktree 和{noun} | 無 |" for noun in nouns)
+
+    def test_missing_credential_after_a_claim_verb(self):
+        for lack in ("驗證用的", "查證用的", "實測用的", "驗證所需的"):
+            with self.subTest(lack=lack):
+                self.assertEqual(kinds(f"我沒有{lack} token。"), [("label", True)])
+        # the name goes on after token, so the question after it is about that name
+        self.label(f"這點還沒驗證，沒有確認 {name} 是否存在。" for name in ("token2", "token_id", "token-cache", "token/cache", "token.json", "token.0"))
 
     def test_what_does_not_count(self):
         self.clean(f"現在{no}未驗證的項目。" for no in ("沒有", "無", "不是", "並非", "沒有任何", "沒有其他", "並無", "已無"))
