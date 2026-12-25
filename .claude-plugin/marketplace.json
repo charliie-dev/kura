@@ -247,7 +247,7 @@
       "name": "finish-gate",
       "source": "./plugins/finish-gate",
       "version": "0.1.0",
-      "description": "Stop hook that logs final replies labelling their own claims as unverified or inferred, or leaving task leftovers; with FINISH_GATE_MODE=block it sends those sentences back once",
+      "description": "Stop hook for replies in Traditional Chinese: logs the sentences of the final reply that label its own claims as unverified or inferred, or report task leftovers; with FINISH_GATE_MODE=block it also sends them back to the agent, once a turn by default",
       "author": {
         "name": "charliie-dev"
       },
