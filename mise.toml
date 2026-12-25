@@ -47,6 +47,7 @@ run = '''
 set -euo pipefail
 python3 -IS tests/test_run.py
 python3 -IS tests/test_build.py
+python3 -IS tests/test_ask_audit.py
 python3 -IS tests/test_evals.py
 for t in plugins/*/tests/test_*.py; do
   python3 -IS "$t"
