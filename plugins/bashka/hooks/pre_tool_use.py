@@ -7,6 +7,7 @@ STARTED = time.monotonic()
 import itertools
 import json
 import os
+import re
 import shlex
 import signal
 import sys
@@ -54,6 +55,15 @@ JOINED_LINES = "the parser read two lines as one command"
 JOINED_HINT = (
     "End the line before the joined one with `;` (the parser can lose the newline after a "
     "pipeline, or before a line that starts with a backslash) and resend."
+)
+# The parser and the shell can end a here-document at different lines (a delimiter word glued to
+# `;`, a body ending in `$`, a delimiter-like line): the text after the parser's end is then a
+# command no rule sees, or data an edit would change. Every heredoc is checked line by line.
+HEREDOC_MISMATCH = "the parser and the shell would end a here-document at different lines"
+HEREDOC_HINT = (
+    "Put the next command on its own line after the terminator line (which holds only the "
+    "delimiter; with <<- only leading tabs before it), and quote the delimiter (<<'EOF') when "
+    "the text holds $ or backticks."
 )
 # Checks whose exit status the agent reads as pass/fail. Piping one into a pager without
 # pipefail, ending the script with an output command after it, or appending `|| true`
@@ -479,6 +489,77 @@ def shell_long_option_size(value):
     raise Deny("unsupported long shell option while locating command text")
 
 
+@dataclass
+class Heredoc:
+    word: bytes  # the delimiter word as written
+    dash: bool
+    start: tuple  # byte range of the word
+    row: int
+    end_row: int | None  # where the parser ended it
+    body: tuple  # byte range of the parser's body
+    quoted: bool  # any quoting character in the word
+    partial: bool  # quoted, but not as one whole 'word' or "word"
+
+
+def heredoc_delimiter(word):
+    """The delimiter the shell uses (quotes removed), or None when the word is not a plain word:
+    an operator or a blank glued to it (`EOF;`) means the parser read a different word."""
+    plain = re.sub(rb"""'[^']*'|"[^"]*"|\\.""", b"", word)
+    if not word or re.search(rb"""[\s;&|<>()`$'"\\]""", plain):
+        return None
+    out, index = bytearray(), 0
+    while index < len(word):
+        char = word[index : index + 1]
+        if char in (b"'", b'"'):
+            close = word.index(char, index + 1)
+            out += word[index + 1 : close]
+            index = close + 1
+        elif char == b"\\":
+            out += word[index + 1 : index + 2]
+            index += 2
+        else:
+            out += char
+            index += 1
+    return bytes(out)
+
+
+def verify_heredocs(records, source):
+    """Find each here-document's terminator by scanning lines (the shell's rule: a line that is
+    exactly the delimiter, leading tabs allowed with <<-) and require the parser to agree."""
+    lines = source.split(b"\n")
+    ends = []  # (record, terminator line)
+    for record in sorted(records, key=lambda r: r.start):
+        delimiter = heredoc_delimiter(record.word)
+        if delimiter is None:
+            raise Deny(HEREDOC_MISMATCH)
+        # A heredoc written inside another one's body (in $(...)) scans on its own.
+        floor = max(
+            (
+                end + 1
+                for other, end in ends
+                if not (other.body[0] <= record.start[0] < other.body[1])
+            ),
+            default=0,
+        )
+        terminator = next(
+            (
+                row
+                for row in range(max(record.row + 1, floor), len(lines))
+                if lines[row] == delimiter
+                or (record.dash and lines[row].lstrip(b"\t") == delimiter)
+            ),
+            None,
+        )
+        if terminator is None or record.end_row != terminator:
+            raise Deny(HEREDOC_MISMATCH)
+        # In an unquoted body a trailing backslash joins the terminator to the line before it
+        # in some shells.
+        last = lines[terminator - 1] if terminator > record.row + 1 else b""
+        if not record.quoted and (len(last) - len(last.rstrip(b"\\"))) % 2:
+            raise Deny(HEREDOC_MISMATCH)
+        ends.append((record, terminator))
+
+
 class Classifier:
     def __init__(self, parser, budget):
         self.parser = parser
@@ -486,6 +567,8 @@ class Classifier:
         self.sandbox_issues = []
         self.git_ops = []
         self.nesting = 0
+        # One list of heredoc records per source being parsed.
+        self.heredoc_records = []
         # One entry per source being parsed: whether it mentions pipefail or PIPESTATUS.
         self.pipefail = []
 
@@ -528,10 +611,13 @@ class Classifier:
         # `set -o pipefail` turns it on when its command is visited, in source order;
         # `bash -o pipefail -c code` starts the code with it on.
         self.pipefail.append(pipefail or reads_pipe_status(tree.root_node, source))
+        self.heredoc_records.append([])
         try:
             info = self.visit(tree.root_node, source, 0)
         finally:
             self.pipefail.pop()
+            records = self.heredoc_records.pop()
+        verify_heredocs(records, source)
         if not nested:
             self.check_git(tree.root_node)
         return info
@@ -610,6 +696,8 @@ class Classifier:
                 for a, b in itertools.pairwise(node.children)
             ):
                 raise Deny(JOINED_LINES)
+        if node.type == "heredoc_redirect":
+            self.heredoc_redirect(node, source)
         if node.type == "command":
             return self.command(node, named, info)
         if node.type == "pipeline":
@@ -706,6 +794,27 @@ class Classifier:
             plain = offset == 1 and words[0] == "git"
             self.git_ops.append((node, op, self.nesting, plain))
         return info
+
+    def heredoc_redirect(self, node, source):
+        start = next((c for c in node.children if c.type == "heredoc_start"), None)
+        if start is None:
+            return
+        end = next((c for c in node.children if c.type == "heredoc_end"), None)
+        body = next((c for c in node.children if c.type == "heredoc_body"), None)
+        word = source[start.start_byte : start.end_byte]
+        self.heredoc_records[-1].append(
+            Heredoc(
+                word=word,
+                dash=any(c.type == "<<-" for c in node.children),
+                start=(start.start_byte, start.end_byte),
+                row=start.start_point[0],
+                end_row=end.start_point[0] if end is not None else None,
+                body=(body.start_byte, body.end_byte) if body is not None else (0, 0),
+                quoted=bool(set(word) & set(b"'\"\\")),
+                partial=bool(set(word) & set(b"'\"\\"))
+                and not re.fullmatch(rb"""'[^'"\\]*'|"[^'"\\]*\"""", word),
+            )
+        )
 
     def nested(self, text, pipefail=False):
         if text is None:
@@ -918,9 +1027,12 @@ def emit_deny(reason):
         return
     # Not an installer: the guard could not check this command, so naming the installer entry
     # would only read as a request to download something.
-    hint = {PARSE_FAILURE: PARSE_HINT + " ", JOINED_LINES: JOINED_HINT + " "}.get(
-        reason, ""
-    )
+    hint = {
+        PARSE_FAILURE: PARSE_HINT,
+        JOINED_LINES: JOINED_HINT,
+        HEREDOC_MISMATCH: HEREDOC_HINT,
+    }.get(reason, "")
+    hint = hint + " " if hint else ""
     emit(
         f"Bashka guard: {reason}. The original command was not run. {hint}"
         "The guard could not confirm this command is safe: rewrite it in a simpler form, "

@@ -67,7 +67,12 @@ tree-sitter-bash 0.25.1 can drop the newline after a pipeline of three or more s
 it after a command when the next line starts with a backslash (`\git …`). It then reads the next
 line as more words of the command (or of a redirect ending it), which hides that line's command
 from every rule; the hint says to end the earlier line with `;`. A line of assignments read
-together with the command below it (`A=1 B=2`, newline, `make`) hides nothing and passes.
+together with the command below it (`A=1 B=2`, newline, `make`) hides nothing and passes. Every
+here-document is also checked by a line scan independent of the parser (plain delimiter word,
+terminator line exactly the delimiter, same end line as the parser, no trailing backslash before
+the terminator in an unquoted body): a disagreement is denied ("the parser and the shell would
+end a here-document at different lines"), because the text after the parser's end is a command no
+rule sees. This catches the shapes found so far, not every possible disagreement.
 ANSI-C quoting in executable names and static shell/eval code is rejected rather
 than decoded; ordinary ANSI-C-quoted arguments to commands such as printf pass. Claude snake_case
 and Grok camelCase fields are supported together, including `PreToolUse`/`pre_tool_use` and
