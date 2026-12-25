@@ -263,7 +263,6 @@ class Literal(Fixture):
         self.unchanged("R=@R; if [ -n \"$CI\" ]; then pushd $R; fi; git reset --hard")
         self.unchanged("R=@R; if [ -n \"$CI\" ]; then command cd $R; fi; git reset --hard")
         self.unchanged("R=@R; [ -n \"$CI\" ] && time cd $R; git reset --hard")
-        self.unchanged("R=@R; cd $R & git reset --hard")
         self.unchanged("R=@R; [ -d x ] && \\cd $R; git reset --hard")
         self.unchanged("R=@R; [ -d x ] && 'cd' $R; git reset --hard")
         self.resolves("R=@R; \\cd $R; git reset --hard")

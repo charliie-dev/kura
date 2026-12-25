@@ -321,7 +321,6 @@ class Redirects(Permit):
             ">/dev/null --account a@example.invalid",
             "2>&1 --impersonate-service-account sa@x.iam.example.invalid",
             "2>&1 --zone projects/acme-main/zones/z",
-            "2>/dev/null --zone $Z",
             "<<'EOF' --account a@example.invalid\nbody\nEOF",
         ):
             for front, back in self.BEHIND:
@@ -332,6 +331,7 @@ class Redirects(Permit):
         for front, back in self.BEHIND:
             self.denies(f"{front}{DELETE} 2>&1 --zone z1{back}")
             self.denies(f"{front}{DELETE} 2>&1 --project acme-main{back}")
+            self.denies(f"{front}{DELETE} 2>/dev/null --zone $Z{back}")
         self.denies(f"{DELETE} <<'EOF' --project acme-main\nbody\nEOF")
         self.denies(f"cd /tmp && {DELETE} <<-EOF --zone z\nbody\nEOF")
         self.denies(f"{OK} <<< y --zone z1")

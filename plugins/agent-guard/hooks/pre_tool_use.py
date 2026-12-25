@@ -225,6 +225,7 @@ import time
 STARTED = time.monotonic()
 
 import collections
+import contextlib
 import fnmatch
 import functools
 import itertools
@@ -245,6 +246,12 @@ from datetime import datetime
 TOTAL_SECONDS = 8.0
 MAX_BYTES = 1024 * 1024
 MAX_NESTING = 4
+MAX_PLACES = 24
+# Words that open a compound command. Behind `time` and `!` the parser takes them, and what
+# follows, for plain words.
+OPENERS = frozenset(b"{ if for while until".split())
+LOOPS = frozenset("for_statement c_style_for_statement while_statement".split())
+GROUPS = LOOPS | {"compound_statement", "if_statement"}
 HOME = os.environ.get("HOME", "")
 # The prod name list is user configuration, not part of the plugin: see
 # prod-targets.example.toml next to this plugin's README.
@@ -1063,6 +1070,17 @@ def command_segments(text):
     return segments
 
 
+def xargs_command(args):
+    """The words of the command xargs runs, [] when it names none or an option is not known."""
+    index = 0
+    while index < len(args) and args[index] is not None:
+        if not args[index].startswith("-"):
+            return args[index:]
+        takes = option_takes_value(args[index], XARGS_VALUE_LETTERS, XARGS_LONG_VALUES)
+        index += 2 if takes else 1
+    return []
+
+
 def launched_programs(first, base, words, args, depth=0):
     """Words naming the program a launcher runs: xargs's command, find -exec/-ok,
     fd -x/-X/--exec(-batch), an unknown wrapper's first operand, env's command (-S
@@ -1070,17 +1088,8 @@ def launched_programs(first, base, words, args, depth=0):
     command line (chronic, watch, …), plus the first word of any argument that holds a
     whole command string (`watch 'sudo ls'`, `flock f -c 'sudo ls'`)."""
     found = []
-    if base in {"xargs", "gxargs"}:
-        index = 0
-        while index < len(args):
-            a = args[index]
-            if a is None:
-                break
-            if a.startswith("-"):
-                index += 2 if option_takes_value(a, XARGS_VALUE_LETTERS, XARGS_LONG_VALUES) else 1
-                continue
-            found += launch_line(args[index:], depth)
-            break
+    if base in {"xargs", "gxargs"} and xargs_command(args):
+        found += launch_line(xargs_command(args), depth)
     if base in {"find", "fd", "fdfind"}:
         for index, a in enumerate(args[:-1]):
             if a in {"-exec", "-execdir", "-ok", "-okdir", "--exec", "--exec-batch"} or (
@@ -1446,6 +1455,69 @@ def unescape_double(text):
     return "".join(result)
 
 
+class Source(bytes):
+    """The text a tree was read from. negated: where the groups start whose `!` was blanked."""
+
+    negated = frozenset()
+
+
+def without_prefixes(root, data):
+    """The text with blanks for each `time` and `!` in front of a compound command, which the
+    parser then reads right, or None when there is none. Every offset stays."""
+    text, negated = bytearray(data), set(data.negated)
+    for node in _walk(root):
+        if node.type != "command":
+            continue
+        # The parser takes `{ {` for one word.
+        words = [(child.text.split() or [b""])[0] for child in node.children[:3]]
+        size = 2 if words[1:2] == [b"-p"] else 1
+        if words[0] == b"time" and set(words[size : size + 1]) & (OPENERS | {b"!"}):
+            start, end = node.start_byte, node.children[size - 1].end_byte
+        elif words[0] in OPENERS and node.parent.type == "negated_command":
+            start, end = node.parent.start_byte, node.parent.start_byte + 1
+            negated.add(node.start_byte)
+        else:
+            continue
+        text[start:end] = b" " * (end - start)
+    if text == data:
+        return None
+    clearer = Source(text)
+    clearer.negated = frozenset(negated)
+    return clearer
+
+
+# Words that may span lines: a newline in them does not end the command's line.
+MULTILINE = {
+    "string", "raw_string", "ansi_c_string", "expansion", "arithmetic_expansion",
+    "command_substitution", "process_substitution",
+}
+
+
+def in_word(node, at):
+    """Whether the byte `at` is in a string, an expansion, a substitution or `((…))` below the
+    node."""
+    holder = node.descendant_for_byte_range(at, at + 1)
+    while holder is not None and holder != node:
+        if holder.type in MULTILINE or holder.child_count and holder.children[0].type == "((":
+            return True
+        holder = holder.parent
+    return False
+
+
+def data_row(redirect, data):
+    """The line a heredoc's data starts on, by newlines, since the parser takes a first line that
+    starts with a backslash for words of the command. A newline in a word does not end the
+    command's line, nor does one behind a backslash that is in no token."""
+    start = next(c for c in redirect.children if c.type == "heredoc_start")
+    row, end = start.start_point[0] + 1, data.index(b"\n", start.end_byte)
+    while in_word(redirect, end) or (
+        data[end - 1 : end] == b"\\"
+        and redirect.descendant_for_byte_range(end - 1, end).child_count
+    ):
+        row, end = row + 1, data.index(b"\n", end + 1)
+    return row
+
+
 class Shell:
     """Static view of a Bash command: words per simple command, in source order."""
 
@@ -1453,7 +1525,6 @@ class Shell:
         self.parser = parser
         self.decisions = decisions
         self.targets = targets
-        self.cwd = cwd
         # Claude Code runs this call inside its sandbox (see sandboxed_claude).
         self.sandboxed = sandboxed
         # Counts the remote scripts being walked (Remote.script): their paths are the host's.
@@ -1462,25 +1533,84 @@ class Shell:
         # Directories an earlier command in this call creates (mkdir, git clone/init,
         # git worktree add), so their absence now is expected rather than a failed cd.
         self.created = set()
-        # An exported or assigned GIT_DIR/GIT_WORK_TREE earlier in the call.
-        self.git_elsewhere = False
+        # Those of them that are repositories of their own (git clone/init/worktree add).
+        self.repositories = set()
+        # Where the shell may be: (directory, whether GIT_DIR or GIT_WORK_TREE was set earlier in
+        # the call). None is a directory the text does not tell; nothing at all, code behind an
+        # exit. A discard is snapshotted in all of them.
+        self.at = frozenset({(cwd, False)})
+        # Where it is if the command just read failed, None for the same places.
+        self.failed = None
+        # Where each loop and function around the code being read was left (break, return).
+        self.leaves, self.returns = [], []
+        # Bodies of the functions defined so far, read where they are called; defining holds the
+        # definitions being read.
+        self.functions, self.defining = {}, []
+        # Where the shell was after a loop or function body, per place it was read from. The node
+        # is kept with it, so that no other tree gets its id.
+        self.known = {}
+        # Code of `trap` with what it knows, and the places the shell was in since.
+        self.traps, self.visited = [], frozenset()
+        # The left side of the list being read, once it was read itself.
+        self.walked = None
+
+    @contextlib.contextmanager
+    def child(self):
+        """A child shell: where it goes and what it defines ends with it."""
+        saved = self.at, self.functions, self.leaves, self.returns
+        self.functions, self.leaves, self.returns = dict(self.functions), [], []
+        try:
+            yield
+        finally:
+            if self.traps:
+                self.visited |= self.at
+            self.at, self.functions, self.leaves, self.returns = saved
+            self.failed = None
+
+    def lost(self):
+        """The places after a cd to somewhere the text does not tell."""
+        return frozenset((None, elsewhere) for _, elsewhere in self.at)
+
+    def elsewhere(self):
+        """The places after GIT_DIR or GIT_WORK_TREE was set."""
+        return frozenset((place, True) for place, _ in self.at)
+
+    @staticmethod
+    def under(path, directories):
+        return any(path == d or path.startswith(d + "/") for d in directories)
 
     def is_created(self, path):
-        return any(path == c or path.startswith(c + "/") for c in self.created)
+        return self.under(path, self.created)
 
-    def resolve(self, path):
-        if path is None or self.cwd is None:
-            return None
-        return posixpath.normpath(posixpath.join(self.cwd, expand_home(path)))
+    @staticmethod
+    def seen_from(place, path):
+        """The absolute path a word names from a directory, None when the text does not tell."""
+        path = expand_home(path)
+        if not path.startswith("/"):
+            if place is None:
+                return None
+            path = posixpath.join(place, path)
+        return posixpath.normpath(path)
+
+    def absolutes(self, path):
+        """Every absolute path a word may name here."""
+        return {self.seen_from(place, path) for place, _ in self.at or {(None, False)}}
 
     # -- parsing -----------------------------------------------------------------
 
     def parse(self, source):
-        data = source.encode("utf-8")
-        tree = self.parser.parse(data)
-        if tree is None or tree.root_node.has_error:
-            return None
-        return tree.root_node, data
+        """(root node, text it was read from), None when the parser cannot read it."""
+        data, read = Source(source.encode("utf-8")), None
+        while data is not None:
+            tree = self.parser.parse(data)
+            if tree is None or tree.root_node.has_error:
+                if read is not None:
+                    # Read as plain words, an `exit` in it would seem to run for sure.
+                    self.decisions.ask("what `time` or `!` runs here cannot be read")
+                break
+            read = tree.root_node, data
+            data = without_prefixes(*read)
+        return read
 
     def text(self, node, data):
         return data[node.start_byte : node.end_byte].decode("utf-8")
@@ -1518,6 +1648,9 @@ class Shell:
             return None if any(v is None for v in values) else "".join(values)
         if kind in {"simple_expansion", "expansion"} and text in {"$HOME", "${HOME}"}:
             return HOME
+        if kind == "simple_expansion" and text[1:2].isspace():
+            # A lone `$` at the end of a line or word: the parser reads on for a name.
+            return text
         return None
 
     def static_words(self, root, data):
@@ -1533,7 +1666,9 @@ class Shell:
         return found
 
     def commands(self, node, data, redirects=(), outer=None, handled=False):
-        """Yield (words, assignments, redirect nodes) for each simple command in order.
+        """Yield (words, assignments, redirect nodes) for each simple command, with self.at set to
+        where the shell may be then; the reader moves it on for a cd. At the end self.at is where
+        the shell is if the node succeeded, and the value returned is where it is if it failed.
 
         Every redirect is checked, wherever the parser hangs it: those of a command and of a
         redirected_statement as before, any other `file_redirect` (on `$(< f)`, on a function
@@ -1542,24 +1677,17 @@ class Shell:
         if kind == "file_redirect" and not handled:
             self.redirect_writes("a redirect", (node,), data)
             self.redirect_reads("a redirect", (node,), data)
+        left, walked = self.left(node), self.walked
+        if left is not None and left != walked:
+            # The left side of a list first, then the node again for the rest of it.
+            failed = yield from self.commands(left, data)
+            self.walked = left
+            operator = left.next_sibling.type
+            failed = yield from self.right(operator, node, failed, data, redirects, outer)
+            self.walked = walked
+            return failed
         if kind == "redirected_statement":
-            body = node.child_by_field_name("body")
-            extra = tuple(c for c in node.named_children if c != body)
-            if body is not None:
-                yield from self.commands(body, data, redirects + extra, node)
-                if body.type != "command":
-                    # tree-sitter-bash hangs `cd x && echo > f`'s redirect on the whole
-                    # list; Bash applies it to the last command, so it resolves against
-                    # the directory the list ends in, which self.cwd now holds.
-                    self.redirect_writes("a redirect", extra, data)
-                    self.redirect_reads("a redirect", extra, data)
-            else:
-                # A bare `> f` truncates f with no command at all.
-                self.redirect_writes("a redirect", extra, data)
-                self.redirect_reads("a redirect", extra, data)
-            for child in extra:
-                yield from self.commands(child, data, handled=True)
-            return
+            return (yield from self.redirected(node, data, redirects))
         if kind == "command":
             words, assignments, inner = Words(), [], []
             words._data, words._start = data, node.start_byte
@@ -1577,13 +1705,19 @@ class Shell:
                     )
                 elif child.type.endswith("redirect"):
                     inner.append(child)
+            for redirect in redirects:
+                for late in self.late_words(redirect, data):
+                    words.append(self.literal(late, data))
+                    words.tails.append(None)
+            before, self.failed = self.at, None
             yield words, assignments, tuple(redirects) + tuple(inner)
+            after, failed = self.at, self.at if self.failed is None else self.failed
+            # Substitutions run first.
+            self.at = before
             for child in node.children:
                 yield from self.nested_substitutions(child, data)
-            return
-        # A subshell and each pipeline stage run in a child shell, so a cd inside does
-        # not move the commands that follow. The consumer handles each yielded command
-        # before the generator resumes, so restoring after the children is in order.
+            self.at = after
+            return failed
         if kind in {"declaration_command", "variable_assignment"}:
             names = {
                 self.text(c.child_by_field_name("name"), data)
@@ -1593,35 +1727,211 @@ class Shell:
                 if c.type == "variable_assignment" and c.child_by_field_name("name")
             }
             if names & {"GIT_DIR", "GIT_WORK_TREE"}:
-                self.git_elsewhere = True
-        saved = (self.cwd, self.git_elsewhere)
+                self.at = self.elsewhere()
         if kind == "pipeline":
-            # Every stage runs in its own child shell, so a cd in one stage moves neither
-            # the next stage nor what follows the pipeline.
+            # Each stage runs in a child shell of its own; zsh runs the last one in this shell.
+            start = failed = self.at
             for child in node.children:
-                self.cwd, self.git_elsewhere = saved
-                yield from self.commands(child, data)
-            self.cwd, self.git_elsewhere = saved
-            return
-        for child in node.children:
-            # `cat <<EOF > f` nests the file redirect in the heredoc's.
-            yield from self.commands(child, data, handled=handled and kind == "heredoc_redirect")
-        if kind == "function_definition":
-            # The body runs only if the function is called later in the call, which is
-            # not tracked: a cd or export inside it makes the directory or repository
-            # unknown from here on instead of moving or keeping it.
-            cwd, elsewhere = self.cwd, self.git_elsewhere
-            self.cwd = saved[0] if cwd == saved[0] else None
-            self.git_elsewhere = saved[1] or elsewhere
-        elif kind in {"subshell", "command_substitution", "process_substitution"}:
-            self.cwd, self.git_elsewhere = saved
+                self.at = start
+                last = (redirects, outer) if child == node.children[-1] else ()
+                failed = yield from self.commands(child, data, *last)
+            self.at |= start | failed
+            return self.at
+        if kind == "negated_command":
+            failed = yield from self.commands(node.children[-1], data, redirects, outer)
+            self.at, failed = failed, self.at
+            return failed
+        if kind == "list":
+            return (yield from self.commands(node.children[-1], data, redirects, outer))
+        if kind == "test_command" and self.is_there(node, data):
+            return frozenset()
+        if kind in {"subshell", "command_substitution", "process_substitution"}:
+            with self.child():
+                yield from self.sequence(node.children, data)
+            return self.at
+        if kind in {"program", "compound_statement", "do_group"}:
+            failed = yield from self.sequence(node.children, data)
+        elif kind == "if_statement":
+            failed = yield from self.branches(node, data)
+        elif kind in LOOPS:
+            failed = yield from self.loop(node, data)
+        elif kind == "case_statement":
+            start, ends, failed = self.at, self.at, frozenset()
+            for child in node.children:
+                if child.type != "case_item":
+                    yield from self.commands(child, data)
+                    continue
+                self.at = start
+                failed |= yield from self.sequence(child.children, data)
+                ends |= self.at
+            self.at = ends
+        else:
+            if kind == "function_definition":
+                # Read here for what it may ask about, and again where it is called.
+                name, body = node.child_by_field_name("name"), node.child_by_field_name("body")
+                self.defining.append(body)
+                with self.child():
+                    for child in node.children:
+                        yield from self.commands(child, data)
+                self.defining.pop()
+                self.functions[self.text(name, data)] = (body, data)
+            else:
+                for child in node.children:
+                    yield from self.commands(child, data)
+            failed = self.at
+        if node.start_byte in data.negated and kind in GROUPS:
+            self.at, failed = failed, self.at
+        return failed
+
+    def sequence(self, nodes, data):
+        """Statements one after the other, each from where the one before may have ended."""
+        failed, before, listed = frozenset(), self.at, False
+        for node in nodes:
+            if node.type == "&":
+                # In the background, so in a child shell; of `a && b &` zsh runs only b there.
+                self.at, failed = before | (self.at | failed if listed else before), frozenset()
+            elif node.is_named:
+                self.at |= failed
+                before, listed = self.at, self.left(node) is not None
+                failed = yield from self.commands(node, data)
+        return failed
+
+    def right(self, operator, node, failed, data, redirects=(), outer=None):
+        """The right side of `&&` or `||`, from where its left side succeeded or failed."""
+        if operator == "&&":
+            return failed | (yield from self.commands(node, data, redirects, outer))
+        passed, self.at = self.at, failed
+        failed = yield from self.commands(node, data, redirects, outer)
+        self.at |= passed
+        return failed
+
+    def branches(self, node, data):
+        """An if statement: each clause starts where the conditions before it failed."""
+        clauses = [c for c in node.children if c.type in {"elif_clause", "else_clause"}]
+        ends = failed = frozenset()
+        for clause in (node, *clauses):
+            parts = [c for c in clause.children if c not in clauses]
+            split = next((i for i, c in enumerate(parts) if c.type == "then"), 0)
+            refused = yield from self.sequence(parts[:split], data)
+            failed |= yield from self.sequence(parts[split:], data)
+            ends |= self.at
+            self.at = refused
+        self.at |= ends
+        return failed
+
+    def loop(self, node, data):
+        """A loop, read once from the same places. Where a `break 2` or `return` in it leaves
+        counts for what is around it each time."""
+        key = node.id, self.at, bool(self.defining)
+        if key not in self.known:
+            leaves, returns = self.leaves, self.returns
+            self.leaves, self.returns = [frozenset()], [frozenset() for _ in returns[-1:]]
+            yield from self.rounds(node, data)
+            self.known[key] = self.at, (*self.leaves, *self.returns), node
+            self.leaves, self.returns = leaves, returns
+        self.at, (broken, *returned), _ = self.known[key]
+        self.leaves = [places | broken for places in self.leaves]
+        if returned:
+            self.returns[-1] |= returned[0]
+        return self.at
+
+    def rounds(self, node, data):
+        """Rounds of a loop until one starts nowhere new. It may end before each of them."""
+        body = node.child_by_field_name("body")
+        head = [c for c in node.children if c != body]
+        condition = head[0].type in {"while", "until"}
+        if not condition:
+            yield from self.sequence(head, data)
+        self.leaves.append(frozenset())
+        start, ends, settled = self.at, frozenset(), False
+        while not settled:
+            start |= ends
+            endless = len(start) > MAX_PLACES
+            if endless:
+                # Each round makes a directory in the last one.
+                start |= {(None, False)}
+            self.at = over = start
+            if condition:
+                over = yield from self.sequence(head, data)
+                if head[0].type == "until":
+                    self.at, over = over, self.at
+            failed = yield from self.commands(body, data)
+            ends = self.at | failed | self.leaves[-1]
+            settled = endless or ends <= start
+        self.at = over | self.leaves.pop()
+
+    def is_there(self, node, data):
+        """Whether `[ -d dir ]` surely holds: the directory is there now."""
+        test = node.named_children[0] if node.named_children else node
+        if test.type != "unary_expression" or test.children[0].text != b"-d":
+            return False
+        path = self.literal(test.children[-1], data)
+        return path is not None and all(p and os.path.isdir(p) for p in self.absolutes(path))
+
+    @staticmethod
+    def left(node):
+        """The left side of a list, None for anything else. The redirect of `cd x && a 2>&1 | b` and
+        the heredoc of `cd x && a <<E | b` hang on the whole list, which the parser then takes for
+        the first stage of the pipeline: that is a list too, of `cd x` and the pipeline."""
+        while node is not None and node.type in {"pipeline", "redirected_statement"}:
+            node = (
+                node.children[0]
+                if node.type == "pipeline"
+                else node.child_by_field_name("body")
+            )
+        return node.children[0] if node is not None and node.type == "list" else None
+
+    def redirected(self, node, data, redirects=()):
+        body = node.child_by_field_name("body")
+        extra = tuple(c for c in node.named_children if c != body)
+        before = failed = self.at
+        if body is not None:
+            failed = yield from self.commands(body, data, redirects + extra, node)
+        # tree-sitter-bash hangs the redirect of `cd x && echo > f` or `a | b > f` on the whole
+        # statement; Bash applies it to the last command.
+        last = body
+        while last is not None and last.type in {"list", "pipeline", "negated_command"}:
+            last = last.children[-1]
+        if last is None or last.type != "command":
+            # A bare `> f` truncates f with no command at all; a group's is opened before it runs.
+            after, self.at = self.at, before
+            self.redirect_writes("a redirect", extra, data)
+            self.redirect_reads("a redirect", extra, data)
+            self.at = after
+        for redirect in extra:
+            if redirect.type != "heredoc_redirect":
+                yield from self.commands(redirect, data, handled=True)
+                continue
+            # What follows a heredoc on its line (`a <<E && b`, `a <<E | b`) hangs under it.
+            operator = None
+            for child in redirect.children:
+                if child.type in {"&&", "||"}:
+                    operator = child.type
+                elif operator:
+                    failed = yield from self.right(operator, child, failed, data)
+                    operator = None
+                elif child.type == "pipeline":
+                    # The command before it is a stage too, so it moved nothing.
+                    self.at = before
+                    failed = yield from self.commands(child, data)
+                else:
+                    yield from self.commands(child, data, handled=True)
+        return failed
+
+    @staticmethod
+    def late_words(redirect, data):
+        """The command's words behind a redirect, which the parser gives to the redirect:
+        `git 2>/dev/null reset --hard`, `git commit -F - <<EOF --no-verify`."""
+        if redirect.type == "file_redirect":
+            return redirect.children_by_field_name("destination")[1:]
+        words = redirect.children_by_field_name("argument")
+        row = data_row(redirect, data) if words else 0
+        return [c for c in words if c.start_point[0] < row and c.text[:1] != b"\n"]
 
     def nested_substitutions(self, node, data):
-        if node.type in {"command_substitution", "process_substitution"}:
-            saved = self.cwd
-            for child in node.children:
-                yield from self.commands(child, data)
-            self.cwd = saved
+        # `time (…)` is a command with a subshell in it.
+        if node.type in {"command_substitution", "process_substitution", "subshell"}:
+            yield from self.commands(node, data)
             return
         for child in node.children:
             yield from self.nested_substitutions(child, data)
@@ -1639,8 +1949,12 @@ class Shell:
         drops the backslash before `$`, a backtick, a backslash and a newline."""
         for redirect in redirects:
             if redirect.type == "heredoc_redirect":
-                parts = {c.type: self.text(c, data) for c in redirect.named_children}
+                nodes = {c.type: c for c in redirect.named_children}
+                parts = {kind: self.text(c, data) for kind, c in nodes.items()}
                 body = parts.get("heredoc_body", "")
+                if {"heredoc_start", "heredoc_end"} <= set(nodes):
+                    rows = slice(data_row(redirect, data), nodes["heredoc_end"].start_point[0])
+                    body = b"\n".join([*data.split(b"\n")[rows], b""]).decode("utf-8")
                 if not re.search(r"[\"'\\]", parts.get("heredoc_start", "")):
                     body = re.sub(r"\\(?:([$`\\])|\n)", lambda m: m[1] or "", body)
                 return body
@@ -1667,7 +1981,27 @@ class Shell:
         root, data = parsed
         words_seen = self.static_words(root, data)
         self.imp_permit(root, data, words_seen)
-        for words, assignments, redirects in self.commands(root, data):
+        self.run(root, data, words_seen)
+        # A trap runs at the end, or wherever the shell is when the signal comes.
+        places = self.at | self.visited
+        for code, seen, functions in self.traps:
+            self.at, self.functions = places, functions
+            self.nested(code, seen)
+        # What a definition said does not count once its function was read where it is called.
+        called = {node for node, _, defining in self.known if not defining}
+        self.decisions.discards = [
+            (repos, operation, moves, not any(body.id in called for body in definition))
+            for repos, operation, moves, definition in self.decisions.discards
+        ]
+
+    def run(self, node, data, words_seen):
+        """Check every simple command of the node; returns what commands() returns."""
+        walk = self.commands(node, data)
+        while True:
+            try:
+                words, assignments, redirects = next(walk)
+            except StopIteration as end:
+                return end.value
             self.local(words, assignments, redirects, data, words_seen)
 
     def imp_permit(self, root, data, words_seen):
@@ -1939,24 +2273,31 @@ class Shell:
         )
 
     def nested(self, code, words_seen):
+        """Check shell code given as text; returns where the shell is if it failed."""
         if code is None:
-            return
+            return self.at
         if self.nesting >= MAX_NESTING:
             self.decisions.ask("shell code nested too deeply to check")
-            return
+            return self.at
         self.nesting += 1
         try:
             parsed = self.parse(code)
             if parsed is None:
                 # An unparseable script (`echo 5$; sudo id`) cannot be checked.
                 self.decisions.ask("shell code that cannot be parsed cannot be checked")
-                return
+                return self.at
             root, data = parsed
-            seen = words_seen | self.static_words(root, data)
-            for words, assignments, redirects in self.commands(root, data):
-                self.local(words, assignments, redirects, data, seen)
+            return self.run(root, data, words_seen | self.static_words(root, data))
         finally:
             self.nesting -= 1
+
+    def own_shell(self, code, words_seen, elsewhere=False):
+        """Check code that a new shell runs: it knows no function of this one."""
+        with self.child():
+            self.functions = {}
+            if elsewhere:
+                self.at = self.elsewhere()
+            self.nested(code, words_seen)
 
     @staticmethod
     def privilege(words, name, args):
@@ -2028,22 +2369,39 @@ class Shell:
                 (words[0] if words else None) or "a redirect", redirects, data
             )
             return
+        while name == "builtin" and args and args[0] is not None:
+            name, args = args[0], args[1:]
+        if self.traps:
+            self.visited |= self.at
+        if name in self.functions:
+            self.call(name, words_seen)
+        elif name in {"exit", "return", "break", "continue"}:
+            self.leave(name, args)
         base = posixpath.basename(name)
         self.prod_assignments(assignments, words, base, args)
         if base == "gcloud" and any(a in {"auth", "config"} for a in args):
             self.decisions.identity = True
-        if base in {"cd", "pushd"}:
-            self.change_directory(args, base)
-            return
-        if base == "popd":
-            # The directory stack is not tracked.
-            self.cwd = None
+        if base in {"cd", "pushd", "popd"}:
+            self.redirect_writes(base, redirects, data)
+            self.redirect_reads(base, redirects, data)
+            before = self.at
+            if base == "popd":
+                # The directory stack is not tracked.
+                self.at, self.failed = self.lost(), before
+            else:
+                self.change_directory(args, base)
+            if "command" in words[: len(words) - len(args) - 1]:
+                # zsh runs `command cd` as a program, which moves nothing.
+                self.at |= before
             return
         if base == "mkdir":
             for operand in positional(args, set("m"), {"--mode"}):
-                created = self.resolve(operand)
-                if created is not None:
-                    self.created.add(created)
+                if operand is not None:
+                    self.created |= self.absolutes(operand) - {None}
+        # GIT_DIR/GIT_WORK_TREE point git at another repository than the directory.
+        elsewhere = any(n in {"GIT_DIR", "GIT_WORK_TREE"} for n, _ in assignments) or any(
+            w is not None and w.startswith(("GIT_DIR=", "GIT_WORK_TREE=")) for w in words
+        )
         if base in SHELLS:
             code = shell_code(args)
             if code is DYNAMIC:
@@ -2054,22 +2412,16 @@ class Shell:
                 tails = getattr(words, "tails", [None] * len(words))
                 if script_on_stdin(args, tails[len(words) - len(args) :]):
                     code = self.heredoc_body(redirects, data)
-            # A child shell's cd and exports end with it (eval below runs in this one).
-            saved = (self.cwd, self.git_elsewhere)
-            self.nested(code, words_seen)
-            self.cwd, self.git_elsewhere = saved
+            self.own_shell(code, words_seen, elsewhere)
         elif base == "eval" and args and all(a is not None for a in args):
-            self.nested(" ".join(args), words_seen)
+            self.failed = self.nested(" ".join(args), words_seen)
+        elif base == "trap" and len(args) > 1:
+            code = args[1] if args[0] == "--" else args[0]
+            self.traps.append((code, words_seen, self.functions))
+        elif base in {"xargs", "gxargs"} and xargs_command(args):
+            # Its operands come from stdin.
+            self.local([*xargs_command(args), None], assignments, (), data, words_seen)
         if base == "git":
-            # GIT_DIR/GIT_WORK_TREE point git at another repository than the directory.
-            elsewhere = (
-                self.git_elsewhere
-                or any(n in {"GIT_DIR", "GIT_WORK_TREE"} for n, _ in assignments)
-                or any(
-                    w is not None and w.startswith(("GIT_DIR=", "GIT_WORK_TREE="))
-                    for w in words
-                )
-            )
             replaced = any(n in GIT_CONFIG_ENV for n, _ in assignments) or any(
                 w is not None and w.split("=", 1)[0] in GIT_CONFIG_ENV for w in words
             )
@@ -2104,13 +2456,35 @@ class Shell:
         tails = tails[len(tails) - len(args) :] if len(tails) == len(words) else []
         self.switch_writes(base, args, redirects, data, tails)
 
-    # -- human-controlled switches ---------------------------------------------------
+    def call(self, name, words_seen):
+        """Read a function's body from where it is called."""
+        body, data = self.functions[name]
+        key = body.id, self.at, bool(self.defining)
+        if key not in self.known:
+            # A call of itself from the same places adds nothing.
+            self.known[key] = self.at, self.at, body
+            leaves, self.leaves = self.leaves, []
+            self.returns.append(frozenset())
+            failed = self.run(body, data, words_seen)
+            left = self.returns.pop()
+            self.leaves = leaves
+            self.known[key] = self.at | left, failed | left, body
+        self.at, self.failed, _ = self.known[key]
 
-    def absolute(self, path):
-        path = expand_home(path)
-        if path.startswith("/"):
-            return posixpath.normpath(path)
-        return self.resolve(path)
+    def leave(self, name, args):
+        """exit, return, break, continue: nothing behind it runs from here. Outside a function or
+        loop the last three do nothing."""
+        if name != "exit":
+            around = self.returns if name == "return" else self.leaves
+            if not around:
+                return
+            around[-1] |= self.at
+            if name != "return" and args and args[0] != "1":
+                # `break 2` leaves the loop around this one as well.
+                around[:] = [places | self.at for places in around]
+        self.at = frozenset()
+
+    # -- human-controlled switches ---------------------------------------------------
 
     def redirect_targets(self, redirects, data, operators=WRITE_REDIRECTS):
         targets = []
@@ -2231,10 +2605,9 @@ class Shell:
             if len(operands) < 2 or operands[-1] is None:
                 return False, []
             directory, sources = operands[-1], operands[:-1]
-            resolved = self.absolute(directory)
             if (
                 not directory.endswith("/")
-                and not (resolved is not None and os.path.isdir(resolved))
+                and not any(p and os.path.isdir(p) for p in self.absolutes(directory))
                 and not any(s is not None and contents(s) for s in sources)
             ):
                 return False, []
@@ -2261,11 +2634,13 @@ class Shell:
         for target in targets:
             if target is None:
                 continue
-            path = self.absolute(target)
             # Where a relative path lands is unknown after an untracked cd; a settings
             # file name is enough to ask then.
-            if human_switch(path) or (
-                path is None and posixpath.basename(target).casefold() in SETTINGS_NAMES
+            if any(
+                human_switch(path)
+                or path is None
+                and posixpath.basename(target).casefold() in SETTINGS_NAMES
+                for path in self.absolutes(target)
             ):
                 self.decisions.ask(
                     f"{base} writes {target}, a Claude setting or hook switch the user "
@@ -2274,6 +2649,11 @@ class Shell:
                 return
 
     def change_directory(self, args, base="cd"):
+        """cd or pushd from each place the shell may be in. A directory that is there now, or that
+        the call creates, is reached. One that is missing may be a glob, `~user` or made out of
+        sight, so where the shell is then is unknown; but if it is there from another of the
+        places, this is the one where the cd fails. From a place that is not known the cd may do
+        either."""
         target = next((a for a in args if a is None or not a.startswith("-")), None)
         if (
             args[-1:] == ["-"]
@@ -2282,28 +2662,41 @@ class Shell:
         ):
             # cd - ($OLDPWD) and pushd without a directory or with +N use the directory
             # stack, which is not tracked.
-            self.cwd = None
-        elif target is None:
-            self.cwd = HOME
-        elif self.cwd is not None:
-            moved = posixpath.normpath(posixpath.join(self.cwd, expand_home(target)))
-            # A cd into a directory that is missing and not created earlier in the call
-            # fails (or is a glob or ~user), so where later commands run is unknown.
-            exists = os.path.isdir(moved) or self.is_created(moved)
-            self.cwd = moved if exists else None
+            self.at, self.failed = self.lost(), self.at
+            return
+        reached, missed = set(), set()
+        for place, elsewhere in self.at:
+            there = self.seen_from(place, HOME if target is None else target)
+            found = there is not None and (os.path.isdir(there) or self.is_created(there))
+            if found or there is None:
+                reached.add((there, elsewhere))
+            if not found:
+                missed.add((place, elsewhere))
+        self.at, self.failed = frozenset(reached) or self.lost(), frozenset(missed)
 
     # -- H4: git ---------------------------------------------------------------------
 
     def git(self, args, elsewhere=False, replaced=False):
-        repo, sub, rest = git_parts(args, self.cwd)
+        sub, rest = git_parts(args, None)[1:]
         if sub is None:
             # A subcommand that cannot be told may be one that runs the hooks: a hook option
             # spelled out before it asks, unless it is core.hooksPath=/dev/null.
             self.git_hooks(args, None, [], set())
+            # `git --git-dir="$X" reset --hard`: what looks like a discard behind a word known
+            # only at run time.
+            for index, word in enumerate(args if None in args else []):
+                if word in {"checkout", "restore", "reset", "switch", "stash"}:
+                    rest = args[index + 1 :]
+                    operation = git_discard(word, rest, {a for a in rest if a is not None})
+                    if operation is not None:
+                        self.discard({None}, operation, False)
+                    break
             return
-        if elsewhere:
-            repo = None
-        self.record_created(repo, sub, rest)
+        repos = {
+            None if elsewhere or other else git_parts(args, place)[0] for place, other in self.at
+        }
+        for repo in repos - {None}:
+            self.record_created(repo, sub, rest)
         flags = {a for a in rest if a is not None}
         if replaced and sub in HOOKED:
             self.decisions.ask(
@@ -2329,11 +2722,22 @@ class Shell:
             )
             return
         operation = git_discard(sub, rest, flags)
-        if operation is not None:
-            created = repo is not None and self.is_created(repo)
-            self.decisions.discards.append(
-                (repo, operation, created, moves_branch(sub, rest))
-            )
+        if operation is None:
+            return
+        self.discard(repos, operation, moves_branch(sub, rest))
+
+    def discard(self, repos, operation, moves):
+        """Note a git command that discards work in one of these repositories, None for one that is
+        not known."""
+        found = set()
+        for repo in repos:
+            fresh = repo is not None and self.is_created(repo)
+            if fresh and not self.under(repo, self.repositories):
+                # `mkdir new && cd new && git reset --hard` reaches the repository around it.
+                while not os.path.isdir(repo):
+                    repo = posixpath.dirname(repo)
+            found.add((repo, fresh))
+        self.decisions.discards.append((found, operation, moves, self.defining[:1]))
 
     def git_hooks(self, args, sub, rest, flags):
         """Skipping or rerouting git hooks (main-pre-push among them) asks."""
@@ -2393,8 +2797,6 @@ class Shell:
 
     def record_created(self, repo, sub, rest):
         """Remember the directory git clone/init/worktree add creates."""
-        if repo is None:
-            return
         target = None
         if sub == "clone":
             operands = positional(rest, set("bocj"), GIT_CLONE_VALUES)
@@ -2410,9 +2812,9 @@ class Shell:
             operands = positional(rest[1:], set("bB"), {"--reason"})
             target = operands[0] if operands else None
         if target:
-            self.created.add(
-                posixpath.normpath(posixpath.join(repo, expand_home(target)))
-            )
+            path = posixpath.normpath(posixpath.join(repo, expand_home(target)))
+            self.created.add(path)
+            self.repositories.add(path)
 
     # -- H1: prod over ssh, scp/rsync, script arguments --------------------------------
 
@@ -2566,7 +2968,8 @@ class Shell:
         if base != "gcloud":
             self.decisions.ask(reason)
             return
-        state, project = gcloud_facts(words, assignments, self.cwd)
+        facts = {gcloud_facts(words, assignments, place) for place, _ in self.at}
+        state, project = facts.pop() if len(facts) == 1 else ("hard", None)
         self.decisions.ask_cloud(
             reason,
             {"state": state, "project": project, "summary": gcloud_command_name(words)},
@@ -2800,7 +3203,7 @@ class Shell:
                 if body is None:
                     self.decisions.ask("nix develop's shell reads commands from a file")
                 else:
-                    self.nested(body, words_seen)
+                    self.own_shell(body, words_seen)
         if base == "nix-shell":
             # nix-shell --run/--command 'cmd' runs cmd in the shell, -p or not.
             for index, a in enumerate(args):
@@ -2809,7 +3212,7 @@ class Shell:
                     if code is None:
                         self.decisions.ask(f"nix-shell {a} runs code built at run time")
                     else:
-                        self.nested(code, words_seen)
+                        self.own_shell(code, words_seen)
         if reason is None:
             return
         if launched is not NOT_EPHEMERAL and self.sandboxed:
@@ -2835,7 +3238,7 @@ class Shell:
             if body is None:
                 self.decisions.ask(f"{reason}, and its shell reads commands from a file")
             else:
-                self.nested(body, words_seen)
+                self.own_shell(body, words_seen)
 
     def mise(self, args, words_seen, redirects=(), data=b""):
         # Global options with values come first (`mise -C infra x -- terraform …`).
@@ -2863,7 +3266,7 @@ class Shell:
                 if code is None:
                     self.decisions.ask(f"mise {sub} -c runs code built at run time")
                 else:
-                    self.nested(code, words_seen)
+                    self.own_shell(code, words_seen)
             elif split < len(args):
                 inner = args[split + 1 :]
                 self.local(inner, [], redirects, data, words_seen)
@@ -2888,17 +3291,12 @@ class Shell:
 
         for arg in words:
             path = arg.split("=", 1)[-1] if arg.startswith("-") else arg
-            path = expand_home(path)
-            if not path.startswith("/") and self.cwd is not None:
-                path = posixpath.join(self.cwd, path)
-            if not path.startswith("/"):
-                continue
             # `~/.ssh/config.d/../id_x` is ~/.ssh/id_x, as Read sees it.
-            path = posixpath.normpath(path)
-            if exception_holds(path):
-                continue
             if any(
-                under(p, roots) and not under(p, allowed) for p in path_aliases(path)
+                under(p, roots) and not under(p, allowed)
+                for path in self.absolutes(path)
+                if path is not None and not exception_holds(path)
+                for p in path_aliases(path)
             ):
                 self.decisions.ask(f"{base} touches credential path {arg}")
                 return
@@ -2975,12 +3373,13 @@ class Remote:
         self.nesting += 1
         self.shell.remote += 1
         try:
-            for words, _assignments, redirects in self.shell.commands(root, data):
-                if not self.read_only(words, redirects, data):
-                    self.shell.decisions.ask(
-                        f"write on prod host {self.host}: {summary(words)}"
-                    )
-                    return
+            with self.shell.child():
+                for words, _assignments, redirects in self.shell.commands(root, data):
+                    if not self.read_only(words, redirects, data):
+                        self.shell.decisions.ask(
+                            f"write on prod host {self.host}: {summary(words)}"
+                        )
+                        return
         finally:
             self.nesting -= 1
             self.shell.remote -= 1
@@ -4579,7 +4978,21 @@ def moves_branch(sub, rest):
     return resets_branch(sub, rest)
 
 
-def snapshot(repo, operation, stamp, decisions, created=False, moves=False, command=""):
+def work_tree(path):
+    """The root of the repository around a directory, the path itself when it is in none or not
+    there."""
+    at, parent = None, os.path.realpath(path)
+    while parent != at and os.path.isdir(parent):
+        at, parent = parent, os.path.dirname(parent)
+        if os.path.lexists(os.path.join(at, ".git")):
+            return at
+    return path
+
+
+def snapshot(repo, operation, stamp, moves=False, command="", fresh=False):
+    """Keep what a discard in repo loses. None once that is safe, else (whether git finds no work
+    tree there, so that nothing is lost, and why nothing was kept). fresh: made in this call."""
+
     def git(*args, env=None):
         return subprocess.run(
             [GIT, "-c", "core.hooksPath=/dev/null", "-C", repo, *args],
@@ -4591,31 +5004,26 @@ def snapshot(repo, operation, stamp, decisions, created=False, moves=False, comm
         )
 
     if not os.path.isdir(repo):
-        if created:
-            # An earlier command in the same call creates it (git clone, mkdir), so it
-            # holds no uncommitted work yet.
-            return
-        decisions.ask(
+        return None if fresh else (
+            True,
             f"{repo} does not exist, so where git {operation} runs is unknown and "
-            "nothing was snapshotted"
+            "nothing was snapshotted",
         )
-        return
     if git("rev-parse", "--is-inside-work-tree").returncode != 0:
         # Either the tracked directory is wrong or git will fail anyway; asking is
         # cheap, a discard without a snapshot is not.
-        decisions.ask(
+        return None if fresh else (
+            True,
             f"{repo} is not a git work tree, so nothing was snapshotted before "
-            f"git {operation}"
+            f"git {operation}",
         )
-        return
     if git("rev-parse", "--verify", "-q", "HEAD").returncode != 0:
         # An unborn branch has no commit for git stash create to build on.
-        return
+        return None
     if operation.startswith("stash"):
         listed = git("stash", "list", "--format=%H")
         if listed.returncode != 0:
-            decisions.ask(f"could not list stashes before git {operation}")
-            return
+            return False, f"could not list stashes before git {operation}"
         commits = listed.stdout.split()
     else:
         # git stash create refreshes the index under .git/index.lock; a timeout would
@@ -4630,14 +5038,13 @@ def snapshot(repo, operation, stamp, decisions, created=False, moves=False, comm
             private = os.path.join(scratch, "index")
             if os.path.isfile(index):
                 shutil.copy2(index, private)
+            # A file with only a new timestamp makes stash create fail until it is refreshed.
+            git("update-index", "-q", "--refresh", env={"GIT_INDEX_FILE": private})
             created = git("stash", "create", env={"GIT_INDEX_FILE": private})
         if created.returncode != 0:
             unmerged = git("ls-files", "-u").stdout.strip()
             state = " while a merge or rebase has unmerged paths" if unmerged else ""
-            decisions.ask(
-                f"could not snapshot local changes before git {operation}{state}"
-            )
-            return
+            return False, f"could not snapshot local changes before git {operation}{state}"
         commits = created.stdout.split()[:1]
     for index, commit in enumerate(commits):
         ref = f"refs/agent-safety/{stamp}" + (f"-{index}" if len(commits) > 1 else "")
@@ -4645,8 +5052,7 @@ def snapshot(repo, operation, stamp, decisions, created=False, moves=False, comm
             "update-ref", "-m", f"agent-guard before git {operation}", ref, commit
         )
         if updated.returncode != 0:
-            decisions.ask(f"could not record a snapshot before git {operation}")
-            return
+            return False, f"could not record a snapshot before git {operation}"
         log(f"{repo} {ref} {commit} before git {operation}")
     if moves:
         # The discard moves a branch, maybe not the checked-out one (`git checkout main
@@ -4658,8 +5064,7 @@ def snapshot(repo, operation, stamp, decisions, created=False, moves=False, comm
             saved.append(("HEAD", "head", git("rev-parse", "--verify", "-q", "HEAD").stdout.strip()))
         listed = git("for-each-ref", "--format=%(objectname) %(refname:lstrip=2)", "refs/heads")
         if listed.returncode != 0:
-            decisions.ask(f"could not list the branches before git {operation}")
-            return
+            return False, f"could not list the branches before git {operation}"
         for line in listed.stdout.splitlines():
             commit, _, name = line.partition(" ")
             # `-Cmain` and `-Bmain` name main too.
@@ -4672,10 +5077,9 @@ def snapshot(repo, operation, stamp, decisions, created=False, moves=False, comm
                 "update-ref", "-m", f"agent-guard before git {operation}", ref, commit
             )
             if not commit or updated.returncode != 0:
-                decisions.ask(f"could not record {label} before git {operation}")
-                return
+                return False, f"could not record {label} before git {operation}"
             log(f"{repo} {ref} {commit} before git {operation} ({label})")
-
+    return None
 
 def log(line):
     try:
@@ -5375,9 +5779,13 @@ def _runs_its_arguments(nodes):
 def _certain(node, parents):
     """Whether the node's statement runs for sure: nothing runs before it inside the
     statement, it sits directly in one of the parent types, and it is not backgrounded."""
+    listed = False
     while node.parent.type in {"variable_assignments", "redirected_statement"} or (
-        node.parent.type == "list" and node.parent.children[0] == node
+        # The first of `a && b 2>&1 | c`, which the parser reads as one pipeline (Shell.left).
+        (node.parent.type == "list" or node.parent.type == "pipeline" and listed)
+        and node.parent.children[0] == node
     ):
+        listed |= node.parent.type == "list"
         node = node.parent
     after = node.next_sibling
     return node.parent.type in parents and not (after is not None and after.type == "&")
@@ -5632,17 +6040,26 @@ def analyse(payload, decisions):
     if decisions.denies:
         return
     stamp = datetime.now().strftime("%Y%m%dT%H%M%S") + f"-{os.getpid()}"
-    for number, (repo, operation, created, moves) in enumerate(decisions.discards):
-        if repo is None:
-            decisions.ask(
-                f"cannot tell which repository git {operation} runs in to snapshot it"
-            )
-        else:
-            # One ref name per discard, so a later snapshot in the same call does not
-            # overwrite an earlier one (a dropped stash would be lost).
-            snapshot(
-                repo, operation, f"{stamp}-{number}", decisions, created, moves, command
-            )
+    kept = {}
+    for number, (repos, operation, moves, runs) in enumerate(decisions.discards):
+        problems = []
+        if any(repo is None for repo, _ in repos):
+            unknown = f"cannot tell which repository git {operation} runs in to snapshot it"
+            repos, problems = set(), [(False, unknown)]
+        for repo, fresh in sorted(repos):
+            # The directories of a repository share a snapshot.
+            key = work_tree(repo), operation, moves, fresh
+            if key not in kept:
+                # One ref name per discard, so a later snapshot in the same call does not
+                # overwrite an earlier one (a dropped stash would be lost).
+                kept[key] = snapshot(repo, operation, f"{stamp}-{number}", moves, command, fresh)
+            problems += filter(None, [kept[key]])
+        # git loses nothing where it finds no work tree, so that is only worth asking about when it
+        # is so in every place: then the hook may look in the wrong ones.
+        if len(problems) < len(repos) or not all(nowhere for nowhere, _ in problems):
+            problems = [problem for problem in problems if not problem[0]]
+        for _, reason in problems if runs else []:
+            decisions.ask(reason)
     if decisions.clouds:
         settle_cloud(
             decisions, command, targets.get("values", []), read_reliably(shell.parser, command)
