@@ -210,6 +210,29 @@ class Gate(unittest.TestCase):
         self.assertPasses("gh pr create -R upstream/proj --fill --title t --body-file clean.md")
         self.assertAsks("gh pr create -R upstream/proj --fill --title t --body acme-internal", OUTSIDE)
 
+    def test_every_file_flag_is_read(self):
+        for command in (
+            "gh issue edit 5 -R upstream/proj --body-file body.md",
+            "gh pr comment 5 -R upstream/proj --body-file body.md",
+            "gh pr edit 5 -R upstream/proj --body-file body.md",
+            "gh pr review 5 -R upstream/proj --comment --body-file body.md",
+            "gh pr merge 5 -R upstream/proj --squash --body-file body.md",
+            "gh pr revert 5 -R upstream/proj --body-file body.md",
+            "gh release edit v1 -R upstream/proj --notes-file body.md",
+        ):
+            self.assertAsks(command, OUTSIDE, "acme-internal")
+        for command in (
+            'gh issue comment 5 -R upstream/proj --body "$B"',
+            'gh issue edit 5 -R upstream/proj --title "$B"',
+            'gh issue reopen 5 -R upstream/proj --comment "$B"',
+            'gh pr edit 5 -R upstream/proj --title "$B"',
+            'gh pr review 5 -R upstream/proj --comment --body "$B"',
+            'gh pr close 5 -R upstream/proj --comment "$B"',
+            'gh pr reopen 5 -R upstream/proj --comment "$B"',
+            'gh release edit v1 -R upstream/proj --title "$B"',
+        ):
+            self.assertDenied(command, "標題或內文含")
+
     def test_new_is_create(self):
         self.assertAsks("gh issue new -R upstream/proj --title bug --body acme-internal", "upstream/proj" + OUTSIDE)
         self.assertAsks("gh pr new -R upstream/proj --title bug --body acme-internal", OUTSIDE)
@@ -247,6 +270,8 @@ class Gate(unittest.TestCase):
         self.assertAsks("cat <<'EOF' | gh issue comment 9 -R upstream/proj -F - && echo ok\nacme-internal\nEOF")
         self.assertAsks("cat <<'EOF' | gh issue comment 9 -R upstream/proj -F - && echo ok > log\nacme-internal\nEOF")
         self.assertAsks("gh issue comment 9 -R upstream/proj -F - 3< clean.md < body.md 4< clean.md", "acme-internal")
+        self.assertAsks("gh issue comment 9 -R upstream/proj < body.md -F - 2>&1", "acme-internal")
+        self.assertAsks("gh issue comment 9 -R upstream/proj 2>/dev/null < body.md --body-file - > log", "acme-internal")
         self.assertDenied(f'{POST} --body "$(some-tool && cat clean.md 2>/dev/null)"')
         self.assertDenied(f"cat clean.md 2> errors.md; {POST} --body-file errors.md", "同一個指令才寫入")
         self.assertAsks(f'{POST} --body-file "$PWD/body.md"', "acme-internal")
@@ -335,6 +360,8 @@ class Gate(unittest.TestCase):
         self.assertAsks(f"(cd {outside} && {post})", "upstream", cwd=own)
         self.assertAsks(f"pushd {outside} >/dev/null && {post}", "判不出的工作目錄", UNKNOWN_TARGET, cwd=own)
         self.assertAsks(f"cd && {post}", "讀不到 remote", UNKNOWN_TARGET, cwd=own)
+        self.assertAsks(f"popd; {post}", "判不出的工作目錄", cwd=own)
+        self.assertAsks(f"cd - && {post}", "判不出的工作目錄", cwd=own)
         self.assertAsks(f"if true; then cd {outside}; fi; {post}", "判不出的工作目錄", cwd=own)
         self.assertAsks(post, "判不出的工作目錄", cwd="relative/dir")
         # Where a non-literal cd lands cannot be told: a term asks, unreadable text passes.
@@ -361,11 +388,16 @@ class Gate(unittest.TestCase):
         self.assertAsks("gh issue comment https://github.com/upstream/proj/issues/3 --body acme-internal", OUTSIDE, cwd=own)
         self.assertPasses("gh pr comment https://github.com/me/tool/pull/3 --body acme-internal", cwd=outside)
         self.assertAsks("gh issue comment https://ghe.example.com/corp/x/issues/1 --body acme-internal", "corp/x" + OUTSIDE, cwd=own)
+        self.assertAsks("gh pr comment https://github.com/upstream/proj/pull/3 -R me/tool --body acme-internal", "upstream/proj" + OUTSIDE)
+        # An api path outside repos/ and orgs/ is not the working directory's repository.
+        self.assertAsks("gh api -X POST user/repos -f name=acme-internal", "user/repos" + UNKNOWN_TARGET, cwd=own)
         # A URL names its owner although the repository or the number is a variable.
         self.assertAsks('gh pr comment "https://github.com/upstream/proj/pull/$N" --body acme-internal', "upstream/proj" + OUTSIDE, cwd=own)
         self.assertAsks('gh pr comment "https://github.com/upstream/$R/pull/$N" --body acme-internal', "upstream/$…" + OUTSIDE, cwd=own)
         # A variable may hold a URL, so an own working directory does not settle it; -R and GH_REPO do.
         self.assertAsks('gh pr comment "$PR_URL" --body acme-internal', UNKNOWN_TARGET, cwd=own)
+        self.assertAsks('gh pr comment "https://github.com/$OWNER/$REPO/pull/5" --body acme-internal', UNKNOWN_TARGET, cwd=own)
+        self.assertPasses('gh pr comment "feature-$X" --body acme-internal', cwd=own)
         self.assertPasses('gh pr comment "$PR_URL" --body "$BODY"', cwd=own)
         self.assertPasses('gh pr comment "$N" -R me/tool --body acme-internal', cwd=outside)
         self.assertPasses('GH_REPO=me/tool gh pr comment "$N" --body acme-internal', cwd=outside)
@@ -593,9 +625,17 @@ class Gate(unittest.TestCase):
             f"case $x in a) B='plain' ;; esac; {post}",
             f"for n in 1; do B='plain'; done; {post}",
             f"while read -r n; do B='plain'; done < clean.md; {post}",
+            f"for ((i = 0; i < 0; i++)); do B='plain'; done; {post}",
         ):
             self.assertDenied(command)
         self.assertDenied(f"if true; then cat > new.md <<'EOF'\nplain\nEOF\nfi; {POST} --body-file new.md", "同一個指令才寫入")
+        # One branch does not see what another one set.
+        self.assertDenied(f"if [ -n \"$X\" ]; then B='plain'; else {post}; fi")
+        self.assertDenied(f"if [ -n \"$X\" ]; then B='plain'; elif true; then {post}; fi")
+        self.assertDenied(f"case $1 in a) B='plain' ;; b) {post} ;; esac")
+        elsewhere = self.repo("elsewhere", origin="upstream/proj")
+        self.assertDenied("if true; then cd /; else gh pr create --fill; fi", cwd=elsewhere)
+        self.assertPasses("if true; then cd /; else true; fi; gh pr create --fill", cwd=elsewhere)
         # The right side of `||` stays uncertain when a redirect or a heredoc hangs on the list.
         kept = f"cat > body.md <<'EOF'\nplain\nEOF\n{POST} --body-file body.md"
         self.assertPasses(kept)
@@ -653,6 +693,9 @@ class Gate(unittest.TestCase):
         log = (self.state / "outbound-post-gate.jsonl").read_text()
         self.assertEqual(log.count("\n"), 1)
         self.assertNotIn("\\n", log)
+        reason = self.assertAsks("gh \\\n -R upstream/proj\u202e issue create --body 'acme-internal", "解析不了")
+        self.assertNotIn("\n", reason)
+        self.assertNotIn("\u202e", reason)
 
     def test_a_reassigned_variable_is_no_longer_known(self):
         post = f'{POST} --body "$B"'
@@ -661,6 +704,10 @@ class Gate(unittest.TestCase):
             f"B='plain'; B=\"$OTHER\"; {post}",
             f"B='plain'; read -r B < body.md; {post}",
             f"B='plain'; unset B; {post}",
+            f"B='plain'; mapfile -t B < body.md; {post}",
+            f"B='plain'; readarray -t B < body.md; {post}",
+            f"B='plain'; getopts a: B; {post}",
+            f"B='plain'; printf -v B %s \"$OTHER\"; {post}",
             f"B='plain'; for B in $(ls); do {post}; done",
             # A line of a heredoc that looks like an assignment is not one.
             f"cat > /dev/null <<'EOF'\nB=plain\nEOF\n{post}",
@@ -685,11 +732,16 @@ class Gate(unittest.TestCase):
         # The file on disk is clean, but the command replaces it before gh reads it.
         self.assertAsks(f"cat body.md > clean.md && {create} clean.md", "acme-internal")
         self.assertPasses(f"cat clean.md > body.md && {create} body.md")
+        self.assertAsks(f"cat body.md >| clean.md && {create} clean.md", "acme-internal")
         for command in (
             f"sed 's/a/b/' body.md > clean.md; {create} clean.md",
             f"some-tool | tee clean.md; {create} clean.md",
             f"some-tool >> clean.md; {create} clean.md",
             f"cat body.md >> clean.md; {create} clean.md",
+            f"cat clean.md | tee -a body.md; {create} body.md",
+            f"some-tool &> clean.md; {create} clean.md",
+            f"some-tool &>> clean.md; {create} clean.md",
+            f"some-tool >& clean.md; {create} clean.md",
         ):
             self.assertDenied(command, "同一個指令才寫入")
         # A path held in a variable nobody can resolve still names one file.

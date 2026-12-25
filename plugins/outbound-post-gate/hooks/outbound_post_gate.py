@@ -43,7 +43,7 @@ gist、`gh api` 寫入），而那段文字含使用者設定檔列出的私有�
     `--notes-from-tag`、標題或內文裡查不出值的變數或命令替換、讀不到或同一個指令才產生的檔案）
     → deny，訊息要 agent 改成讀得到的寫法重送；不問使用者。回放 2026-11-24 起一個月的真實 gh 指令
     時，這一格若用 ask 會問 59 次而字樣命中 0 次，所以改成由 agent 自己重寫。
-  - 目標判不出來（變數、判不出的工作目錄；沒寫 `-R` 而 issue／PR 引數整個是變數，它可能是別處的
+  - 目標判不出來（變數、判不出的工作目錄；沒寫 `-R` 而 issue／PR 引數整個是變數，或是 owner 為變數的
     URL）：有字樣 → ask；讀不到或沒有字樣 → 放行。
   - `gh api` 的方法判不出來（`-X "$M"`）而帶有欄位或 `--input` → 當成寫入。`gh api` 的每個欄位都算
     內文，所以 `-f commit_id="$(git rev-parse HEAD)"` 這種值也算讀不到。
@@ -224,6 +224,7 @@ OUTPUT_OPERATORS = frozenset({">", ">>", ">|", "&>", "&>>", ">&"})
 SETS_VARIABLES = frozenset({"read", "mapfile", "readarray", "getopts"})
 # Constructs whose body may run or not, so what it assigns or writes is uncertain afterwards.
 MAY_NOT_RUN = frozenset({"if_statement", "case_statement", "while_statement", "for_statement", "c_style_for_statement"})
+OTHER_BRANCH = frozenset({"elif_clause", "else_clause", "case_item"})
 
 
 def state_dir() -> Path:
@@ -674,14 +675,22 @@ class Scan:
             # `a || b` runs b only when a fails; `a && b` is read as the sequence it is meant to be.
             alternative = kind == "list" and any(c.type == "||" for c in node.children)
             before = self.snapshot() if kind in MAY_NOT_RUN else None
+            moved = False
             for i, child in enumerate(children):
                 last = i == len(children) - 1
+                if before is not None and child.type in OTHER_BRANCH:
+                    # Another branch starts where the statement did, not where the one before it ended.
+                    moved = moved or self.cwd != before[0]
+                    self.settle(before)
+                    self.cwd = before[0]
                 if alternative and last:
                     before = self.snapshot()
                 # `cat f | a && b`: the grammar pipes into the whole list.
                 self.walk(child, stdin if last or kind == "list" else None, extra if last else ())
             if before is not None:
                 self.settle(before)
+                if moved:
+                    self.cwd = None
         return UNKNOWN
 
     def redirected(self, node, stdin: str | None, extra: tuple[str, ...]) -> str:
@@ -699,15 +708,16 @@ class Scan:
             body = parts[-1] if parts else None
         queue = [c for c in node.children if c.type.endswith("_redirect")]
         words = list(extra)
-        if body is not None and queue:
-            # The grammar drops a lone `-` that stands between a command and its redirect.
-            if self.between(body.end_byte, queue[0].start_byte).strip() == "-":
-                words.append("-")
+        previous = body
         text = stdin
         outputs: list[tuple[str, str | None, bool]] = []
         piped, then = [], []
         while queue:
             redirect = queue.pop(0)
+            # The grammar drops a lone `-` that stands in front of a redirect.
+            if previous is not None and self.between(previous.end_byte, redirect.start_byte).strip() == "-":
+                words.append("-")
+            previous = redirect
             if redirect.type == "heredoc_redirect":
                 text = self.heredoc(redirect)
                 # `cmd <<EOF | next`, `cmd <<EOF && next`, `cmd <<EOF > file` and `cmd <<EOF arg`
@@ -931,7 +941,12 @@ class Scan:
                 # The issue or pull request may be given as a URL, which then names the repository.
                 threads = positionals(args, value_flags)
                 # "$PR" may hold a URL; a discussion comment's node id says nothing of its repository.
-                post.unsure = bool(threads) and threads[0].startswith(("\x00", "DC_") if group == "discussion" else "\x00")
+                thread = threads[0] if threads else ""
+                post.unsure = (
+                    thread.startswith("\x00")
+                    or ("://" in thread and not known(thread))
+                    or (group == "discussion" and thread.startswith("DC_"))
+                )
                 for word in threads:
                     found = THREAD_URL.match(word)
                     if found:
@@ -991,7 +1006,7 @@ def fallback_posts(command: str, cwd: str | None) -> list[Post]:
     elif post.kind != "api":
         post.owners = Scan(b"", cwd).remote_owners(cwd)
     post.gist = post.kind == "gist"
-    post.where = "解析不了的指令（" + found.group(0).strip() + "）"
+    post.where = "解析不了的指令（" + shown(" ".join(found.group(0).split())) + "）"
     post.text.append(command)
     return [post]
 

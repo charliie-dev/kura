@@ -56,7 +56,8 @@ the environment); the git remotes of the directory gh runs in, which is the sess
 directory moved by any literal `cd` in the command. A remote owned by someone else makes it an
 outside target; a `cd` to a path that is not literal, or a `gh api` path outside `repos/` and
 `orgs/`, makes it unknown. So does an argument that is only a variable (`gh pr comment "$PR"`) in a
-repository of your own when no `-R` or `GH_REPO` is given, since it may hold a URL.
+repository of your own when no `-R` or `GH_REPO` is given, since it may hold a URL, or a URL whose owner is
+a variable.
 
 The text is the gh command's own words, except the path of a body file, and whatever it is fed:
 
