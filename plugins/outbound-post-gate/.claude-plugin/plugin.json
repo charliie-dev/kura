@@ -1,0 +1,18 @@
+{
+  "name": "outbound-post-gate",
+  "version": "0.1.0",
+  "description": "Asks before a gh command posts text that names your private terms to a repository outside your own owners; the terms and owners come from your own config file",
+  "author": {
+    "name": "charliie-dev"
+  },
+  "homepage": "https://github.com/charliie-dev/kura/tree/main/plugins/outbound-post-gate",
+  "repository": "https://github.com/charliie-dev/kura",
+  "license": "MIT",
+  "keywords": [
+    "hooks",
+    "github",
+    "privacy",
+    "gh",
+    "guard"
+  ]
+}
