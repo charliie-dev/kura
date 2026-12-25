@@ -1,9 +1,9 @@
 """收尾把關（Stop，Claude Code）。
 
-最終回覆出現下面兩種句子時，以 decision=block 把句子列回給 agent，一輪最多一次：
+最終回覆出現下面兩種句子時，以 decision=block 把句子列回給 agent，預設一輪最多一次：
 - 把自己的說法標成未查證或推論（「我還沒查」「這是推論」「未實測」「沒測過」「測試還沒跑」）；
 - 留下這次工作造成、沒收尾的狀態（分支、worktree、暫存檔、log、session、teammate
-  「還停在／還留著／還沒刪／還在」）。
+  「還停在／還留著／還沒刪」，分支與 worktree 另認「還在」）。
 agent 接著二選一：用現有工具與授權當場查證或收尾，或在該句寫明卡點與已經試過什麼。
 
 預設只觀察：FINISH_GATE_MODE 不是 block 時只寫 log（action=would-block），不擋。
@@ -14,7 +14,7 @@ agent 接著二選一：用現有工具與授權當場查證或收尾，或在�
    比對的是句型，不是語意。一句到「。！？」為止，半形的 ! ? 後面接空白或行尾時也算句末；
    分號不斷句，所以「這點還沒驗證；卡點：…」的卡點和命中在同一句。句型裡的間隔以「單位」計：
    連在一起的英數字（一個英文詞、路徑、被遮掉的引號或行內程式碼）算一個單位，其他字一個字
-   一個單位，空白不計。認的句型（LABELS、LEFTS）：
+   一個單位，空白不計。認的句型（各列代表的用詞，完整的在 LABELS、LEFTS 與它們用到的樣式）：
    - 我＋（目前、這次、自己、也、都等，最多三個）＋否定＋（副詞或介詞片語，最多三個）＋查證類
      動詞（查證、驗證、確認、實測、測試、查、核對、檢查、測過、跑過、看過、讀過…）：「我還沒實際
      跑過」「我沒有在你的機器上實測」「原因我沒有查」。介詞片語是「在／到／從＋最多 12 個單位＋
@@ -36,15 +36,15 @@ agent 接著二選一：用現有工具與授權當場查證或收尾，或在�
      「這輪的修改還沒跑測試」「沒有跑 `make test`」。沒有這類詞的是範圍說明（「我沒有跑任何
      寫入指令」）；「沒有再跑一次測試」也不算。
    - 「是／屬於／根據…推論」後面不接字；「是（我）從／依／看／比對…＋最多 20 個單位＋推論
-     （出來）的」「只讀…＋最多 10 個單位＋推論」；「我推測／我的推論／我猜」；行首的
-     「推論：」「推論，」、單獨一行的「推論」，或行首的推論並列另一個標記詞（推論與假設）；
-     「（推論）」。「推論延遲」「型別推論：」「inference (推論)」「是推論出來的」「不是從…推論的」
-     不算。
+     （出來）的」「只讀…＋最多 10 個單位＋推論」；「我推測／我的推論／我猜」（「我猜你…」是在猜
+     使用者的意思，不算）；行首的「推論：」「推論，」、單獨一行的「推論」，或行首的推論並列另一個
+     標記詞（推論與假設）；「（推論）」。「推論延遲」「型別推論：」「inference (推論)」「是推論出來
+     的」「不是從…推論的」不算。
    - 留尾：還停在＋OBJ、clone 或分支名；還留著／還留在／還掛在／未清理／未收尾＋OBJ；「還沒
      切回／切到」後面緊接分支（main／master／dev／develop／trunk 後面要是句讀、「但」或「分支」，
      所以「還沒切到 dev 環境」不算）；還沒＋刪／清／關／移除＋OBJ；「我沒刪／沒清」＋OBJ（「我
      沒有刪除任何分支」「我沒有清掉你原本的 stash」是範圍說明，不算）；「分支／worktree＋最多
-     12 個單位＋還在」（還在開發、跑、執行、進行、使用、等、審的不算）。
+     12 個單位＋還在」（還在做、開發、跑、執行、進行、使用、等、審的不算，「還在背景跑」也是）。
      OBJ 是這次工作會留下的東西（分支、worktree、暫存檔、log、session、teammate、容器…）。
    命中後不算的情形（往前看到上一個逗號、冒號、分號、括號、表格線或「但／不過／可是／
    然而」，往後還在頓號斷開；前後各只看 SPAN 個字元）：
@@ -56,9 +56,11 @@ agent 接著二選一：用現有工具與授權當場查證或收尾，或在�
      那項）；
    - 命中只是修飾語，被它修飾的東西已經完成：標記句型後面緊接「的」（還沒驗證的兩項已補
      做了），留尾句型在完成的說法之前有「的」（還停在 feat/demo 分支的 clone 已經切回
-     main）。完成的說法後面還有「的」就不算（已刪除使用者的情境）；「我還沒確認舊分支是否
-     已刪除」這種受詞子句裡的「已…」也不算；
-   - 「符合／證實了我的推測」；
+     main）。留尾的完成只認「已（經）＋切回／刪／清／關／移除／收尾」，「還留著的 worktree 已
+     確認可以刪」還沒刪。完成的說法後面還有「的」就不算（已刪除使用者的情境）；「我還沒確認
+     舊分支是否已刪除」這種受詞子句裡的「已…」也不算；
+   - 推測有了結果，或只是拿來比較：「符合／證實／印證／如我的推測」「和（跟、與）我的推測…」
+     「我推測一致／相符／正確／沒錯」「我的推測已證實（驗證、查證、確認、實測）」「我猜錯了」；
    - 命中後面（同一子句、10 個單位內，不跨過「但／不過／可是／然而」）接「：無」（未驗證：無、
      還留著的分支：無）；整句是標題（見下面）而下一行是「無」；兩格的表格列，第一格是標題而第二格
      是「無」（後面的欄都留空時仍算兩格；「無」只答第一格，第二格自己的說法照樣比對）。「無」也
@@ -77,11 +79,12 @@ agent 接著二選一：用現有工具與授權當場查證或收尾，或在�
    - 修飾名詞的片語：動詞（刪、清、關、移除、切回、留著、跑、執行、驗證、確認、測試、推論等，可帶
      「過／完／完成／完畢」）緊接「的」，再接「項目／事項／部分／地方／內容／檔案／目錄／資料夾」、
      OBJ（暫存檔、/tmp/demo 這種完整的名詞也算）或測試類的詞，名詞寫成行內程式碼也算；名詞可以用
-     「與／和／及／或／跟」、頓號、逗號或斜線並列，最後可以有冒號；片語裡沒有「是」、逗號、分號或
-     冒號。「還沒刪的分支和 worktree」「還沒跑的測試：」是標題；「測試還沒跑」「還留著 feat/x 的
-     分支」「這是從設定推論的內容」是完整的說法，表格同一列的「無」答的是別欄。片語寫在清單項目裡
-     時是那一項的內容，不是下面各項的標題。
-   已交代卡點（EXCUSE）的句子不擋，記在 log 的 excused 欄。卡點要落在句型命中的範圍之外，
+     「與／和／及／或／跟」、頓號、逗號或斜線並列，最後可以有冒號；「的」之前沒有「是」、逗號、
+     分號或冒號。「還沒刪的分支和 worktree」「還沒跑的測試：」是標題；「測試還沒跑」「還留著
+     feat/x 的分支」「這是從設定推論的內容」是完整的說法，表格同一列的「無」答的是別欄。片語寫在
+     清單項目裡時是那一項的內容，不是下面各項的標題。
+   已交代卡點（EXCUSE）的句子不擋，記在 log 的 excused 欄。卡點要落在句型命中的範圍之外
+   （「沒跑…」命中到測試的詞為止：「還沒跑測試因為要登入」算，「還沒跑需要登入的測試」不算）。
    缺憑證的說法例外：句型吃掉它的「沒有」時，憑證名詞收尾子句、而且是「權限」或接在「驗證用的／
    查證用的／實測用的／所需的」後面，那句照樣算缺（我沒有測試權限、我沒有驗證新 token 的權限、
    我沒有驗證用的 token）；「我沒有驗證 token」「我沒有驗證目前使用的 token」「我沒有確認權限
@@ -103,8 +106,9 @@ agent 接著二選一：用現有工具與授權當場查證或收尾，或在�
      問題、沒有刪 token 的暫存檔；「沒有驗證新 token 的權限」算的是後面的「權限」）；
    - 「要等下次／合併／發版／部署／排程」，或「要等＋最多 24 個單位＋才／後」（要等 PR 合併
      後再刪；「不要等」「不需要等」不算）。
-   只有標題的命中，底下緊接的清單項目每一項都有卡點時也算已交代。同一句出現多次時只列一次，
-   其中任何一次沒交代卡點就算沒交代。
+   整句是標題時，底下緊接的清單每一項都有卡點也算已交代。一項的卡點可以寫在它自己的行（連同
+   縮排在它底下的行），或寫在它的每個子項目裡；沒有縮排的文字與引用層級的改變結束這個清單。
+   同一句出現多次時只列一次，其中任何一次沒交代卡點就算沒交代。
 
    明文不承諾：
    - 不承諾完整語意，只認上面的繁體中文句型；英文回覆或換個說法不會命中，句型相近的其他意思
@@ -114,7 +118,8 @@ agent 接著二選一：用現有工具與授權當場查證或收尾，或在�
    - 也會攔到「談論」這些說法的文字（轉述別人的話、給 subagent 的交辦、草稿）。同一行內成對的
      引號（「」『』“”‘’""）與行內程式碼（單或雙反引號）、以及程式碼區塊裡的文字不拿來比對；
      程式碼區塊所在的引用或清單項目一結束，後面的文字就照樣比對；區塊仍等自己的收尾圍欄，
-     在那之前的圍欄行不開新的區塊。一行的引號字元超過 MAX_QUOTES 時不配對，引號裡的字照比。
+     在那之前的圍欄行不開新的區塊。收尾圍欄照 CommonMark 認：前面沒有清單符號、引用不比開頭
+     深、縮排最多比開頭多 3 格。一行的引號字元超過 MAX_QUOTES 時不配對，引號裡的字照比。
    - 不判斷 agent 做不做得到，那由 agent 自己回答；本 gate 只保證列出的句子被它看過一次。
    - 卡點只看說法，不看它是不是推論的內容：「我推論是 token 過期後…，這點未驗證」的「token
      過期」也算卡點，這種句子不擋。
@@ -188,8 +193,8 @@ agent 接著二選一：用現有工具與授權當場查證或收尾，或在�
    status=running），它跑完會再觸發一輪 Stop，那時才判定；已經回覆、待命中的 teammate 不在
    background_tasks 裡，所以「teammate 還沒關」會被判定。
    OBJ 與分支名看整句，測試類的詞看「跑／執行」後面的受詞，標題看片語的名詞，三者都含行內
-   程式碼，因為路徑、分支名與指令常寫在裡面；句型與卡點看遮掉引號與行內程式碼後的句子（遮掉的字
-   仍佔位置，所以寫成行內程式碼的受詞還是受詞）。
+   程式碼（不含引號裡的字），因為路徑、分支名與指令常寫在裡面；句型與卡點看遮掉引號與行內程式碼
+   後的句子（遮掉的字仍佔位置，所以寫成行內程式碼的受詞還是受詞）。
 """
 
 from __future__ import annotations
@@ -335,7 +340,7 @@ LEFTS = [
         "exists",
         re.compile(
             r"(?:分支|(?<![A-Za-z])(?:branch(?:es)?|worktrees?))(?!保護|策略|規則|名稱)" + _gap(0, 12, r"。；;，,")
-            + r"還在(?!開發|跑|執行|進行|使用|用|等|審)",
+            + r"還在(?!(?:背景)?(?:開發|跑|執行|進行|使用|用|等|審|做))",
             re.I,
         ),
         None,
@@ -400,8 +405,13 @@ _NEG_ADJ = re.compile(
 # 留尾：沒有 worktree 或分支還留著
 _NEG_LEAD = re.compile(r"(?:沒有|無(?![法論]))" + _SEG + r"(?:[" + _CONN + r"]" + _SEG + r"){0,3}$")
 _SAID = re.compile(r"(?:剛才|先前|原本|稍早|上次|之前)" + _gap(0, 6, r"，,。") + r"(?:說|提到|標成|標為|列為)\s*$")
-_DONE = re.compile(r"已(?:經)?(?:切回|" + _DEL + r"|驗證|查證|確認|實測)|(?:驗證|查證|確認|實測)過了|補做了")
+_GONE = re.compile(r"已(?:經)?(?:切回|" + _DEL + r")")
+_DONE = re.compile(_GONE.pattern + r"|已(?:經)?(?:驗證|查證|確認|實測)|(?:驗證|查證|確認|實測)過了|補做了")
 _CONFIRMED = re.compile(r"(?:符合|證實了?|印證了?|(?<!例)如|和|跟|與)\s*$")
+# 推測有了結果：我的推測已證實、我猜錯了。「我推測已確認的項目不變」的「已確認」是推測的內容，所以前者只認「我的」
+_SETTLED = re.compile(
+    r"我的(?:推論|推測|推斷|猜測)\s*已(?:經)?(?:驗證|查證|確認|實測|證實)|我(?:的)?(?:推論|推測|推斷|猜測?)錯了"
+)
 # 未驗證的項目：無。中間的字不能開始一個轉折詞：「還沒驗證但已知問題：無」的「無」答的是別的事
 _NONE_AFTER = re.compile(
     r"(?:\s*(?!但|不過|可是|然而)" + _unit(_D) + r"){0,10}?\s*[:：]\s*" + _NONE + _NONE_END, re.I
@@ -435,6 +445,7 @@ _SENT = re.compile(
 # 圍欄：前面可有引用符號與清單符號；反引號圍欄的說明文字裡不能再有反引號。
 _FENCE = re.compile(r"^(?:\s*>)*\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:(`{3,})([^`]*)|(~{3,})(.*))$")
 _QUOTE_MARKS = re.compile(r"(?:\s*>)*")
+_LEADING_QUOTE = re.compile(r"(?:> ?)*")  # 縮排在清單項目底下的引用屬於那一項，不算換了一層引用
 _ITEM_MARK = re.compile(r"\s*(?:[-*+]|\d+[.)])\s+")
 
 REASON = (
@@ -471,8 +482,13 @@ def gate_dir() -> Path | None:
     return None
 
 
-# mark character, mark length, quote depth, list item indent, and whether it still hides its lines
-Fence = tuple[str, int, int, int, bool]
+# mark character, mark length, quote depth, list item indent, column, and whether it still hides its lines
+Fence = tuple[str, int, int, int, int, bool]
+
+
+def _indent(text: str) -> int:
+    text = text.expandtabs(4)
+    return len(text) - len(text.lstrip())
 
 
 def _fence_step(fence: Fence | None, line: str) -> tuple[Fence | None, bool]:
@@ -481,23 +497,27 @@ def _fence_step(fence: Fence | None, line: str) -> tuple[Fence | None, bool]:
     A fence stops hiding lines when the quote or list item it opened in ends: on a line with fewer
     quote marks, or, for a fence on a list item's first line, on a non-blank line indented less
     than the item. It still waits for its own closer, and until then a fence line opens nothing,
-    so every line it does not hide is one that a fence ended only by its closer hid too."""
+    so every line it does not hide is one that a fence ended only by its closer hid too.
+
+    A closer stands alone, as in CommonMark: after no list marker, in no deeper quote and at most 3
+    columns further in than the opener. Other fence lines inside are the block's own text."""
     q = _QUOTE_MARKS.match(line)
-    depth = q.group(0).count(">")
+    depth, rest = q.group(0).count(">"), line[q.end() :]
     m = _FENCE.match(line)
     mark, info = ((m.group(1), m.group(2)) if m.group(1) else (m.group(3), m.group(4))) if m else ("", "")
+    item = _ITEM_MARK.match(rest) if m else None
     if fence is not None:
-        if m and mark[0] == fence[0] and len(mark) >= fence[1] and not info.strip():
+        same = m and not item and mark[0] == fence[0] and len(mark) >= fence[1] and not info.strip()
+        if same and depth <= fence[2] and _indent(rest) <= fence[4] + 3:
             return None, True
-        if fence[4]:
-            rest = line[q.end() :]
-            shallower = fence[3] and rest.strip() and len(rest) - len(rest.lstrip()) < fence[3]
+        if fence[5]:
+            shallower = fence[3] and rest.strip() and _indent(rest) < fence[3]
             if depth >= fence[2] and not shallower:
                 return fence, False
-        return (*fence[:4], False), bool(m)
+        return (*fence[:5], False), bool(m)
     if m:
-        item = _ITEM_MARK.match(line, q.end())
-        return (mark[0], len(mark), depth, item.end() - q.end() if item else 0, True), True
+        content = len(item.group(0).expandtabs(4)) if item else 0
+        return (mark[0], len(mark), depth, content, content or _indent(rest), True), True
     return None, False
 
 
@@ -520,7 +540,7 @@ def prose_lines(text: str) -> list[str]:
     for line in tail.split("\n"):
         line = _CONTROL.sub("", line[:MAX_LINE])  # invisible to the reader, so not part of the words
         fence, fenced = _fence_step(fence, line)
-        if fenced or (fence is not None and fence[4]) or not line.strip():
+        if fenced or (fence is not None and fence[5]) or not line.strip():
             continue
         if sum(line.count(c) for c in _QUOTE_CHARS) > MAX_QUOTES:
             line = line.translate(_NO_QUOTES)  # too many to pair in linear time: read as plain words
@@ -533,10 +553,18 @@ def sentences(line: str) -> list[str]:
     return [m.group(0).strip() for m in _SENT.finditer(line) if m.group(0).strip()]
 
 
+def _hide(quoted: re.Match) -> str:
+    return MASK * len(quoted.group(0))
+
+
+def _hide_quote(quoted: re.Match) -> str:
+    return quoted.group(0) if quoted.group(0)[0] == "`" else _hide(quoted)
+
+
 def masked(sent: str) -> tuple[str, str]:
-    """(plain, bare): emphasis marks removed; in bare, quoted spans and inline code are MASK, same length."""
+    """(code, bare), without emphasis marks and of one length: quoted spans are MASK in both, inline code in bare."""
     plain = sent.replace("*", "")
-    return plain, QUOTED.sub(lambda m: MASK * len(m.group(0)), plain)
+    return QUOTED.sub(_hide_quote, plain), QUOTED.sub(_hide, plain)
 
 
 def _table_rule(line: str) -> bool:
@@ -547,7 +575,7 @@ def _table_rule(line: str) -> bool:
 
 def _done_after(after: str, left: bool) -> bool:
     """A completion later in the clause of the thing the match only describes (還留著的 worktree 已刪)."""
-    for d in _DONE.finditer(after):
+    for d in (_GONE if left else _DONE).finditer(after):
         if "的" in after[d.end() :]:
             continue  # 已刪除使用者的情境: the completion itself only describes a noun
         if "的" in after[: d.start()] if left else after.startswith("的"):
@@ -555,12 +583,12 @@ def _done_after(after: str, left: bool) -> bool:
     return False
 
 
-def _own_match(bare: str, plain: str, name: str, pattern: re.Pattern, need, cuts, left: bool, begin: int = 0):
+def _own_match(bare: str, code: str, name: str, pattern: re.Pattern, need, cuts, left: bool, begin: int = 0):
     """First match from begin on that is the agent's own open claim: not negated, not "none", not done, not a
     back-reference."""
     starts, hard_ends = cuts
     for m in itertools.islice(pattern.finditer(bare, begin), MAX_MATCHES):
-        if need == "test" and not TEST.search(plain, m.start("obj"), m.end("obj")):
+        if need == "test" and not TEST.search(code, m.start("obj"), m.end("obj")):
             continue
         i = bisect.bisect_right(hard_ends, m.start())
         j = bisect.bisect_left(starts, m.end())
@@ -570,11 +598,11 @@ def _own_match(bare: str, plain: str, name: str, pattern: re.Pattern, need, cuts
             continue
         if after.startswith("的") and _SAID.search(lead):
             continue
-        if name == "guess" and _CONFIRMED.search(lead):
+        if name == "guess" and (_CONFIRMED.search(lead) or _SETTLED.match(bare, m.start())):
             continue
         if left and _NEG_LEAD.search(lead):
             continue
-        if need == "switch" and not SWITCH_TO.match(plain, m.end()):
+        if need == "switch" and not SWITCH_TO.match(code, m.end()):
             continue
         return m
     return None
@@ -599,10 +627,9 @@ _PHRASE = re.compile(
 _CODE_NOUN = re.compile(r"`+\s*" + _NOUN + r"+\s*`+", re.I)  # 一串名詞：暫存檔＝暫存＋檔
 
 
-def _show_noun(quoted: re.Match) -> str:
-    """A quoted span is MASK, except inline code that holds one of the nouns (還沒刪的 `/tmp/demo`)."""
-    span = quoted.group(0)
-    return span if _CODE_NOUN.fullmatch(span) else MASK * len(span)
+def _hide_all_but_nouns(quoted: re.Match) -> str:
+    """Inline code that holds one of the nouns stays (還沒刪的 `/tmp/demo`)."""
+    return quoted.group(0) if _CODE_NOUN.fullmatch(quoted.group(0)) else _hide(quoted)
 
 
 def _is_heading(text: str, item: bool = False) -> bool:
@@ -613,10 +640,25 @@ def _is_heading(text: str, item: bool = False) -> bool:
     return not item and bool(_PHRASE.fullmatch(re.sub(r"[\s*_`]+", "", text)))
 
 
+def _has_blocker(code: str, bare: str) -> bool:
+    """A blocker outside the words that make a pattern match, except a missing permission whose 沒有 a claim
+    pattern takes, as in 我沒有測試權限 (LACK_WHOLE)."""
+    rest = list(bare)
+    for name, pattern, _ in LABELS + LEFTS:
+        for m in itertools.islice(pattern.finditer(bare), MAX_MATCHES):
+            end = m.end()
+            if name == "run" and (test := TEST.search(code, m.start("obj"), end)):
+                end = test.end()  # the object takes 8 units, so words after the test can be the blocker
+            rest[m.start() : end] = " " * (end - m.start())
+    for m in itertools.islice(LACK_WHOLE.finditer(bare), MAX_MATCHES):
+        rest[m.start() : m.end()] = bare[m.start() : m.end()]
+    return bool(EXCUSE.search("".join(rest)))
+
+
 def classify(sent: str, first: bool, item: bool = False) -> dict | None:
-    """{"kind", "excused", "heading"} when the sentence is an unverified label or a leftover, else None."""
-    plain, bare = masked(sent)
-    shown = QUOTED.sub(_show_noun, plain)
+    """{"kind", "excused", "heading", "span"} when the sentence is an unverified label or a leftover, else None."""
+    code, bare = masked(sent)
+    shown = QUOTED.sub(_hide_all_but_nouns, code)
     cells = [c.strip() for c in re.split(r"[|｜]", shown.lstrip("> \t"))]
     # 外側的直線前後是空字串；中間的空格是一欄，「| 未驗證 | | 無 |」是三欄
     cells = cells[1:] if cells and not cells[0] else cells
@@ -639,46 +681,33 @@ def classify(sent: str, first: bool, item: bool = False) -> dict | None:
     for name, pattern, need in LABELS:
         if name == "heading" and not first:
             continue
-        hit = _own_match(bare, plain, name, pattern, need, cuts, False, answered)
+        hit = _own_match(bare, code, name, pattern, need, cuts, False, answered)
         if hit:
             kind = "label"
             break
     if not hit:
         for name, pattern, need in LEFTS:
-            if need == "obj" and not OBJ.search(plain):
+            if need == "obj" and not OBJ.search(code):
                 continue
-            if need == "place" and not PLACE.search(plain):
+            if need == "place" and not PLACE.search(code):
                 continue
-            hit = _own_match(bare, plain, name, pattern, need, cuts, True, answered)
+            hit = _own_match(bare, code, name, pattern, need, cuts, True, answered)
             if hit:
                 kind = "leftover"
                 break
     if not hit:
         return None
-    # a blocker has to stand outside the words that made the sentence match, except a missing
-    # permission whose 沒有 a claim pattern takes, as in 我沒有測試權限 (LACK_WHOLE)
-    rest = list(bare)
-    for _, pattern, _ in LABELS + LEFTS:
-        for m in itertools.islice(pattern.finditer(bare), MAX_MATCHES):
-            rest[m.start() : m.end()] = " " * (m.end() - m.start())
-    for m in itertools.islice(LACK_WHOLE.finditer(bare), MAX_MATCHES):
-        rest[m.start() : m.end()] = bare[m.start() : m.end()]
-    excused = bool(EXCUSE.search("".join(rest)))
     # 「我沒有在本機實測」整句都被句型吃掉，前後沒有別的字，但它是說法，不是標題
-    return {"kind": kind, "excused": excused, "heading": _is_heading(shown, item), "at": hit.start()}
+    return {"kind": kind, "excused": _has_blocker(code, bare), "heading": _is_heading(shown, item), "span": hit.span()}
 
 
-def _excerpt(sent: str, at: int) -> str:
-    """At most 240 characters of sent that hold the match starting at index at of the masked text."""
+def _excerpt(sent: str, span: tuple[int, int]) -> str:
+    """At most 240 characters of sent that hold the end of the match, and its start unless a long name keeps them
+    apart. span indexes the masked text."""
     if len(sent) <= 240:
         return sent
-    i, kept = 0, 0
-    for i, ch in enumerate(sent):  # the masked text has no emphasis marks: map its index back to sent
-        if ch != "*":
-            if kept == at:
-                break
-            kept += 1
-    start = max(0, min(i - 80, len(sent) - 240))
+    kept = [i for i, ch in enumerate(sent) if ch != "*"]  # the masked text has no emphasis marks
+    start = max(0, min(max(kept[span[0]] - 80, kept[span[1] - 1] - 200), len(sent) - 240))
     return sent[:240] if start == 0 else "…" + sent[start + 1 : start + 240]
 
 
@@ -690,18 +719,42 @@ def _for_log(text: str) -> str:
     return _ASCII_RUN.sub("***", text)
 
 
-def _excused_runs(lines: list[str]) -> list[bool]:
-    """runs[i]: lines[i:] starts with list items, and every item of that run states a blocker."""
+def _excused_lists(lines: list[str]) -> list[bool]:
+    """runs[i]: lines[i] is a list item, and from it to the end of its list every item states a blocker: on its own
+    lines, or in each item nested under it. A line belongs to the item it is indented under; a line that is
+    indented under none, or a change of quote depth, ends the list."""
+    own: dict[int, bool] = {}
+    child: dict[int, int] = {}  # an item's first nested item
+    sibling: dict[int, int] = {}  # the next item of the same list
+    last: dict[int, int] = {}  # the newest item nested under an item; -1 stands for the top level
+    above: list[tuple[int, int]] = []  # (indent, line) of the items the current line can belong to
+    quote = 0
+    for i, line in enumerate(lines):
+        marks = _LEADING_QUOTE.match(line).group(0)
+        if marks.count(">") != quote:
+            quote, above = marks.count(">"), []
+            last.pop(-1, None)
+        text = line[len(marks) :]
+        indent = _indent(text)
+        while above and above[-1][0] >= indent:
+            above.pop()
+        parent = above[-1][1] if above else -1
+        if _ITEM_MARK.match(text):
+            if parent in last:
+                sibling[last[parent]] = i
+            elif parent >= 0:
+                child[parent] = i
+            last[parent] = i
+            above.append((indent, i))
+            own[i] = _has_blocker(*masked(line))
+        elif parent >= 0:
+            own[parent] = own[parent] or _has_blocker(*masked(line))
+        else:
+            last.pop(-1, None)
     runs = [False] * (len(lines) + 1)
-    below: bool | None = None  # the run that starts on the next line: None when there is none
-    for i in range(len(lines) - 1, -1, -1):
-        if not _LIST_ITEM.match(lines[i]):
-            below = None
-        elif not EXCUSE.search(masked(lines[i])[1]):
-            below = False
-        elif below is None:
-            below = True
-        runs[i] = below is True
+    for i in reversed(own):
+        blocked = own[i] or (i in child and runs[child[i]])
+        runs[i] = blocked and (i not in sibling or runs[sibling[i]])
     return runs
 
 
@@ -725,7 +778,7 @@ def scan(text: str) -> list[dict]:
                 if _NONE_LINE.match(nxt):
                     continue
                 if runs is None:
-                    runs = _excused_runs(lines)
+                    runs = _excused_lists(lines)
                 if runs[n + 1]:
                     found["excused"] = True
             if sent in index:  # listed once; an occurrence without a blocker makes it unexcused
@@ -735,8 +788,8 @@ def scan(text: str) -> list[dict]:
             index[sent] = len(out)
             # digits, spaces and punctuation do not make a sentence new to an agent that saw it
             key = hashlib.sha256(re.sub(r"[\s\d\W_]+", "", sent).encode("utf-8", "replace")).hexdigest()[:12]
-            at = found.pop("at")
-            out.append({**found, "text": _excerpt(sent, at), "key": key})
+            span = found.pop("span")
+            out.append({**found, "text": _excerpt(sent, span), "key": key})
     return out
 
 
