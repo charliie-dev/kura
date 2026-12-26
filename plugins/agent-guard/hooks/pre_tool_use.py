@@ -9,6 +9,30 @@ Bashka's own PreToolUse hook still denies unparseable commands and installer
 pipelines; this hook stays silent on a command it cannot parse, and asks when only the code
 nested in it (`bash -c`, `eval`, a heredoc fed to a shell) cannot be parsed.
 
+Literal variables (substitute_literals): before the analysis the text is rewritten once, as if the
+agent had typed the values out. A name has a known value when the text alone proves it: one
+top-level, unconditional plain assignment (a statement of its own or the first element of a
+`&&`/`||` list, not in the background and not a command prefix; `export R=…` and the other
+declarations do not count) of one word made of [A-Za-z0-9_./@+:-] (a leading `~/` is HOME unless the
+text assigns HOME), and no other spelling of the name in the text than `$NAME` and `${NAME}` after
+it (`NAME=`, `read NAME` and `-vNAME` all count as mentions, and a `++` or `--` on either side of
+the name anywhere in the text rules it out, so any builtin that can write it is seen). Names the
+shell sets itself or ties to another (PWD, REPLY, match, path, BASH_*, ...) never count. The whole
+call is left alone when this shell runs code from elsewhere (eval, source, `.`, also as the
+arguments of a function that runs them), when a declaration or printf -v takes its name from an
+expansion, when the parser misread the structure (a command named `}` or `do`, two lines joined into
+one command) and when the text holds a space the parser skips and the shells take for part of a word
+(a CR, a no-break or full-width space). A use is replaced when it is an argument, an assigned value
+or a redirect target (never the command's name; behind `time` the parser takes that for an
+argument), and not: before the assignment, before `:`, `[`, a non-ASCII byte or a line continuation,
+unquoted when the text mentions IFS or the word holds `{`, `}`, `~` or a following `<`/`>`, in a cd
+that may not run or that a wrapper runs (in a branch or loop, backgrounded, `command cd`), in a word
+whose own code holds such a cd or is misread (`bash -c "[ -d x ] && cd $R; …"`), or after the first
+`<<` unless a line scan confirms every heredoc: it ends on the parser's line, its own line does not
+go on below it (`<<EOF &&`), and any other `<<` is plain data. Everything else is analysed as before
+and asks as before; nothing is tracked through branches, loops or functions. Not covered: a name
+written by a word that only exists at run time (`read "$k"`).
+
 Human-controlled switches (Claude settings.json/settings.local.json in the config dir or
 any .claude dir, <config>/hooks/, the global state file .claude.json, ~/.local/state/
 agent-hooks and read-image-shrink): a write asks. The state file is
@@ -124,7 +148,10 @@ import time
 
 STARTED = time.monotonic()
 
+import collections
 import fnmatch
+import functools
+import itertools
 import json
 import os
 import posixpath
@@ -4416,6 +4443,314 @@ def timeout(_signum, _frame):
     raise TimeoutError
 
 
+# -- literal variables ------------------------------------------------------------------------
+
+LITERAL_VALUE = re.compile(r"[A-Za-z0-9_./@+:-]+")
+PLAIN_USE = re.compile(rb"\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})")
+# Names the shell itself changes, or ties to another name, so the text alone does not prove
+# their value (BASH_* too).
+SHELL_SET_NAMES = frozenset(
+    "_ PWD OLDPWD REPLY MAPFILE OPTARG OPTIND RANDOM SRANDOM SECONDS LINENO EPOCHSECONDS"
+    " EPOCHREALTIME BASHPID HISTCMD FUNCNAME GROUPS DIRSTACK SHLVL PPID UID EUID GID EGID"
+    " COLUMNS LINES USERNAME SHELLOPTS BASHOPTS PIPESTATUS COPROC HISTCHARS HISTSIZE SAVEHIST"
+    " ERRNO MATCH MBEGIN MEND match mbegin mend status pipestatus argv histchars path fpath"
+    " cdpath manpath mailpath module_path fignore psvar watch prompt dirstack".split()
+)
+# Words of the shell's grammar: a command that carries one as its name is a compound command
+# the parser misread (`time { a; }` ends in a command named `}`).
+RESERVED = frozenset(
+    "{ } if then elif else fi for while until do done case esac select function".split()
+)
+# Prefixes that leave the command after them in this shell.
+IN_SHELL_PREFIXES = frozenset({"time", "-p", "--", "command", "builtin", "noglob", "nocorrect"})
+DECLARATIONS = frozenset({"export", "declare", "typeset", "readonly", "local"})
+# Nodes whose children are the words of one line.
+WORD_LISTS = frozenset(
+    {"command", "declaration_command", "unset_command", "file_redirect", "redirected_statement"}
+)
+CD = frozenset({"cd", "pushd"})
+CD_WORD = re.compile(r"(?<![\w./-])(?:cd|pushd)(?![\w./-])", re.ASCII)
+PRINTF_TO_UNKNOWN = re.compile(r"printf\s+-v\s*[\"']?[$`]")
+LITERAL_USE_PARENTS = {"command", "variable_assignment", "file_redirect"}
+HEREDOC_START = re.compile(rb"(?<!<)<<(?!<)")
+# CR, no-break and full-width spaces and the like: tree-sitter reads them as blank space, bash and zsh
+# as part of a word.
+ODD_SPACE = re.compile(r"[^\S \t\n]|\ufeff")
+WORD_TOKEN = re.compile(r"(?<![\w./@%-])\w+(?!\w)", re.ASCII)
+# From the start of a word only: tried from every letter of a long hex line it takes seconds.
+STEPPED = re.compile(r"(?<!\w)([A-Za-z_]\w*)(?=\+\+|--)|(?:\+\+|--)([A-Za-z_]\w*)", re.ASCII)
+DASH_WORD = re.compile(r"(?<!\S)-(\w+)(?!\w)", re.ASCII)
+
+
+def _walk(node):
+    stack = [node]
+    while stack:
+        node = stack.pop()
+        yield node
+        stack.extend(reversed(node.children))
+
+
+def _words(command):
+    """The words of a command node without quotes and backslashes (`\\cd` is cd), None for one
+    known only at run time."""
+    words = []
+    for index, child in enumerate(command.children):
+        if command.field_name_for_child(index) in {"name", "argument"}:
+            text = child.text.decode("utf-8", "replace")
+            words.append(None if re.search(r"[$`]", text) else re.sub(r"[\"'\\]", "", text))
+    return words
+
+
+def _misread(node):
+    """Whether the parser read the structure wrong here: two lines joined into one command (it
+    can drop the newline after a pipeline of three stages and before a line that starts with a
+    backslash), or a compound command after `time` or `!` split into plain ones."""
+    if node.type not in WORD_LISTS:
+        return False
+    for left, right in zip(node.children, node.children[1:]):
+        gap = node.text[left.end_byte - node.start_byte : right.start_byte - node.start_byte]
+        if re.search(rb"(?<!\\)\n", gap) or right.text.startswith(b"\n"):
+            return True
+    return node.type == "command" and not RESERVED.isdisjoint(_words(node)[:1])
+
+
+def _writes_unseen(node):
+    """Whether this shell may write a name here that the text never spells: code from
+    elsewhere, or a declaration whose name is an expansion."""
+    if node.type == "declaration_command":
+        return any(
+            child.type != "variable_assignment" and re.search(rb"[$`]", child.text)
+            for child in node.named_children
+        )
+    if node.type != "command":
+        return False
+    words = _words(node)
+    while words and words[0] in IN_SHELL_PREFIXES:
+        words = words[1:]
+    return bool(words) and (
+        words[0] in {"eval", "source", "."} or words[0] in DECLARATIONS and None in words
+    )
+
+
+def _runs_its_arguments(nodes):
+    """`run() { "$@"; }; run . ./env.sh`: a function that runs its arguments is given code from
+    elsewhere."""
+    functions = {
+        node.child_by_field_name("name").text.decode("utf-8", "replace")
+        for node in nodes
+        if node.type == "function_definition"
+    }
+    commands = [node for node in nodes if node.type == "command"]
+    return any(
+        re.match(rb"\"?\$\{?[@*\d]", (node.child_by_field_name("name") or node).text)
+        for node in commands
+    ) and any(
+        words[0] in functions and {"eval", "source", "."} & set(words[1:])
+        for words in map(_words, commands)
+        if words
+    )
+
+
+def _certain(node, parents):
+    """Whether the node's statement runs for sure: nothing runs before it inside the
+    statement, it sits directly in one of the parent types, and it is not backgrounded."""
+    while node.parent.type in {"variable_assignments", "redirected_statement"} or (
+        node.parent.type == "list" and node.parent.children[0] == node
+    ):
+        node = node.parent
+    after = node.next_sibling
+    return node.parent.type in parents and not (after is not None and after.type == "&")
+
+
+def _sure_cd(node):
+    """A plain cd that surely runs, so the directory tracking is right to follow it."""
+    return (
+        node.type == "command"
+        and not CD.isdisjoint(_words(node)[:1])
+        and _certain(node, {"program", "subshell", "command_substitution"})
+    )
+
+
+# The next three are cached since a word or a command may hold thousands of uses.
+@functools.cache
+def _globs(word, data):
+    """Whether an unquoted word holds a brace or tilde besides the braces of `${NAME}`."""
+    text = re.sub(rb"\$\{\w+\}", b"", data[word.start_byte : word.end_byte])
+    return re.search(rb"[{}~]", text) is not None
+
+
+@functools.cache
+def _doubtful_code(word, data, parser):
+    """Whether code the word may hold changes directory in a way the tracking cannot follow, or
+    is misread: every cd it spells has to be a sure one of its double-quoted code."""
+    text = data[word.start_byte : word.end_byte].decode("utf-8")
+    spelled = len(CD_WORD.findall(text))
+    if word.type != "string":
+        return bool(spelled)
+    code = unescape_double(text[1:-1]).encode("utf-8")
+    nodes = list(_walk(parser.parse(code).root_node))
+    return spelled != sum(map(_sure_cd, nodes)) or any(map(_misread, nodes))
+
+
+@functools.cache
+def _doubtful_cd(command):
+    """Whether the command is a cd that something may skip, or that a wrapper runs (zsh's
+    `command cd` is external)."""
+    return (
+        command.type == "command"
+        and not CD.isdisjoint(_words(command))
+        and not _sure_cd(command)
+    )
+
+
+def _replaceable(use, data, splits, parser):
+    after = data[use.end_byte : use.end_byte + 1]
+    if data[use.start_byte + 1 : use.start_byte + 2] != b"{" and (
+        after in {b":", b"["}
+        or after >= b"\x80"
+        # The name may go on in the next line.
+        or data.startswith(b"\\\n", use.end_byte)
+    ):
+        return False
+    top, quoted = use, False
+    while top.parent.type in {"string", "concatenation"}:
+        top = top.parent
+        quoted |= top.type == "string"
+    if not quoted and (splits or after in {b"<", b">"} or _globs(top, data)):
+        return False
+    return (
+        top.parent.type in LITERAL_USE_PARENTS
+        and not _doubtful_code(top, data, parser)
+        and not _doubtful_cd(top.parent)
+    )
+
+
+def _render(data, edits, start, end):
+    out, at = b"", start
+    for left, right, text in sorted(edits):
+        if start <= left and right <= end:
+            out += data[at:left] + text.encode()
+            at = right
+    return (out + data[at:end]).decode("utf-8")
+
+
+def _reliable_end(nodes, data):
+    """The offset up to which the parser and the shell read the same text: the end, or the
+    first `<<` when a heredoc may not be what the parser says. A plain line scan has to end it
+    on the parser's line, its own line has to stand alone (after `<<EOF &&` the parser takes the
+    data's first line for the next command), and every other `<<` has to be plain data."""
+    first = HEREDOC_START.search(data)
+    if first is None:
+        return len(data)
+    lines, known, plain = data.split(b"\n"), set(), []
+    offsets = list(itertools.accumulate((len(line) + 1 for line in lines), initial=0))
+    for node in nodes:
+        if node.type != "heredoc_redirect":
+            continue
+        parts = {c.type: c for c in node.children}
+        start, end = parts.get("heredoc_start"), parts.get("heredoc_end")
+        word = start is not None and re.fullmatch(rb"(['\"]?)(\w+)\1", start.text)
+        if not word or end is None:
+            return first.start()
+        own = start.start_point[0]
+        if any(
+            c.end_point[0] != own
+            for c in node.children
+            if c.type not in {"heredoc_body", "heredoc_end"}
+        ):
+            return first.start()
+        tabs = b"\t" if "<<-" in parts else b""
+        row = next(
+            (
+                r
+                for r in range(own + 1, len(lines))
+                if (lines[r].lstrip(tabs) if tabs else lines[r]) == word[2]
+            ),
+            None,
+        )
+        if row != end.start_point[0] or not word[1] and lines[row - 1].endswith(b"\\"):
+            return first.start()
+        known.add(node.start_byte)
+        body = (offsets[own + 1], offsets[row])
+        if word[1] or not re.search(rb"\$\(|`", data[slice(*body)]):
+            plain.append(body)
+    for match in HEREDOC_START.finditer(data):
+        at = match.start()
+        if at not in known and not any(low <= at < high for low, high in plain):
+            return first.start()
+    return len(data)
+
+
+def substitute_literals(source, parser):
+    """The command with `$NAME` and `${NAME}` replaced by the literal a NAME has when the
+    text alone proves it (see the header), or the source unchanged. Any failure leaves the
+    source as it was; the analysis then asks as it always did."""
+    try:
+        return _substitute_literals(source, parser)
+    except TimeoutError:
+        raise
+    except Exception:  # noqa: BLE001
+        return source
+
+
+def _substitute_literals(source, parser):
+    if ODD_SPACE.search(source) or PRINTF_TO_UNKNOWN.search(source):
+        return source
+    data = source.encode("utf-8")
+    nodes, uses = list(_walk(parser.parse(data).root_node)), {}
+    if any(_misread(node) or _writes_unseen(node) for node in nodes) or _runs_its_arguments(nodes):
+        return source
+    for node in nodes:
+        found = (
+            PLAIN_USE.fullmatch(data[node.start_byte : node.end_byte])
+            if node.type in {"simple_expansion", "expansion"}
+            else None
+        )
+        if found:
+            uses.setdefault((found[1] or found[2]).decode(), []).append(node)
+    # Every spelling of a name in the text, counted once: whole words, and the tail of a dash
+    # word (`read -raNAME`, `printf -vNAME`).
+    mentions = collections.Counter(WORD_TOKEN.findall(source))
+    for tail in DASH_WORD.findall(source):
+        mentions.update(name for name in uses if tail != name and tail.endswith(name))
+    stepped = {before or after for before, after in STEPPED.findall(source)}
+    reliable = _reliable_end(nodes, data)
+    edits = []
+    for node in nodes:
+        if node.type != "variable_assignment":
+            continue
+        name = data[node.start_byte : node.end_byte].split(b"=")[0].decode()
+        value = node.child_by_field_name("value")
+        if name not in uses or value is None or name in SHELL_SET_NAMES or name in stepped:
+            continue
+        if name.startswith("BASH_"):
+            continue
+        if not _certain(node, {"program"}) or mentions[name] != 1 + len(uses[name]):
+            continue
+        text = _render(data, edits, value.start_byte, value.end_byte)
+        if text.startswith("~/") and HOME and not re.search(r"\bHOME=", source):
+            text = shlex.quote(HOME) + text[1:]
+        try:
+            words = shlex.split(text)
+        except ValueError:
+            continue
+        if not words or not LITERAL_VALUE.fullmatch(words[0]):
+            continue
+        for use in uses[name]:
+            if (
+                node.end_byte <= use.start_byte
+                and use.end_byte <= reliable
+                and _replaceable(use, data, "IFS" in source, parser)
+            ):
+                edits.append((use.start_byte, use.end_byte, words[0]))
+    if not edits:
+        return source
+    result = _render(data, edits, 0, len(data))
+    # Text the parser cannot read is not checked at all, so a rewrite that breaks the parse
+    # would hide the whole call.
+    return source if parser.parse(result.encode()).root_node.has_error else result
+
+
 def analyse(payload, decisions):
     if not isinstance(payload, dict):
         decisions.ask("hook input is not an object")
@@ -4464,6 +4799,7 @@ def analyse(payload, decisions):
         cwd,
         sandboxed_claude(tool_input, cwd),
     )
+    command = substitute_literals(command, shell.parser)
     shell.analyse(command)
     if decisions.denies:
         return
