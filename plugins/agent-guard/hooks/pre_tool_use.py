@@ -1691,6 +1691,10 @@ class Shell:
         if kind == "redirected_statement":
             return (yield from self.redirected(node, data, redirects))
         if kind == "command":
+            if len(self.at) > MAX_PLACES:
+                # Every `mkdir a && cd a && make && cd ..` doubles them, and each round of a loop
+                # may make a directory in the last one.
+                self.at = self.lost()
             words, assignments, inner = Words(), [], []
             words._data, words._start = data, node.start_byte
             words._end = (outer or node).end_byte
@@ -1847,10 +1851,6 @@ class Shell:
         start, ends, settled = self.at, frozenset(), False
         while not settled:
             start |= ends
-            endless = len(start) > MAX_PLACES
-            if endless:
-                # Each round makes a directory in the last one.
-                start |= {(None, False)}
             self.at = over = start
             if condition:
                 over = yield from self.sequence(head, data)
@@ -1858,7 +1858,7 @@ class Shell:
                     self.at, over = over, self.at
             failed = yield from self.commands(body, data)
             ends = self.at | failed | self.leaves[-1]
-            settled = endless or ends <= start
+            settled = ends <= start
         self.at = over | self.leaves.pop()
 
     @staticmethod
@@ -2368,9 +2368,14 @@ class Shell:
             name, args = args[0], args[1:]
         if self.traps:
             self.visited |= self.at
+        prefixed = len(words) > len(args) + 1
         if name in self.functions:
+            before = self.at
             self.call(name, words_seen)
-        elif name in {"exit", "return", "break", "continue"}:
+            if prefixed:
+                # `env go` and `nohup go` find no function.
+                self.at, self.failed = self.at | before, self.failed | before
+        elif name in {"exit", "return", "break", "continue"} and not prefixed:
             self.leave(name, args)
         base = posixpath.basename(name)
         self.prod_assignments(assignments, words, base, args)
@@ -2414,8 +2419,9 @@ class Shell:
             code = args[1] if args[0] == "--" else args[0]
             self.traps.append((code, words_seen, self.functions))
         elif base in {"xargs", "gxargs"} and xargs_command(args):
-            # Its operands come from stdin.
-            self.local([*xargs_command(args), None], assignments, (), data, words_seen)
+            # Its operands come from stdin, and it moves nothing here.
+            with self.child():
+                self.local([*xargs_command(args), None], assignments, (), data, words_seen)
         if base == "git":
             replaced = any(n in GIT_CONFIG_ENV for n, _ in assignments) or any(
                 w is not None and w.split("=", 1)[0] in GIT_CONFIG_ENV for w in words

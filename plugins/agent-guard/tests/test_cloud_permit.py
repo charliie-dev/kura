@@ -963,8 +963,11 @@ class Round5(Permit):
     def test_a_relative_file_from_an_unknown_directory_asks(self):
         self.permit()
         add = f"gcloud secrets versions add s1 --project {DEV} --data-file"
-        for command in (f"{add}=id_rsa", f"{add} id_rsa"):
-            self.asks(f'cd "$X" && {command}', "gcloud add changes")
+        pool = "--issuer-pool p1 --issuer-location us-central1"
+        csr = f"gcloud privateca certificates create c1 {pool} --project {DEV} --csr"
+        for command in (f"{add}=id_rsa", f"{add} id_rsa", f"{csr}=id_rsa"):
+            for move in ('cd "$X" &&', '[ -d "$X" ] && cd "$X";'):
+                self.asks(f"{move} {command}", "changes cloud or account state")
             self.passes(f"cd /tmp && {command}")
         self.passes(f'cd "$X" && {add}=/tmp/value')
         self.passes(f'cd "$X" && echo v | {add}=-')
@@ -1170,6 +1173,14 @@ class Directory(Permit):
         self.passes(OK)
         payload["tool_name"] = "Edit"
         self.assertEqual(json.loads(self.hook(payload))["hookSpecificOutput"]["permissionDecision"], "ask")
+
+    def test_a_link_with_capitals_in_its_name_is_followed(self):
+        # Only a file system that tells case apart shows the difference.
+        (self.root / "moved").mkdir()
+        (self.root / "Linked").symlink_to(self.root / "moved")
+        env = {"XDG_STATE_HOME": str(self.root / "Linked")}
+        touch = f"touch {self.root}/moved/agent-hooks/x.disabled"
+        self.assertEqual(self.decision(touch, extra_env=env), "ask")
 
     def test_only_paths_inside_the_directory_get_the_permit_dialog(self):
         elsewhere = self.root / "elsewhere" / "agent-guard-permits"

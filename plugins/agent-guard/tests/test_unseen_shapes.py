@@ -112,6 +112,11 @@ class Unseen(Base):
             self.saved(f"{move}; cd sub || exit 1; git reset --hard", "", "ask")
         self.saved('cd "$D"; cd sub || git reset --hard', "", "ask")
         self.saved('cd "$D"; cd @B || exit 1; git reset --hard', "B")
+        # Each of these lines may end in two places for every one it starts in.
+        lines = "".join(f"mkdir -p d{n} && cd d{n} && make && cd ..\n" for n in range(20))
+        self.saved(lines, "")
+        self.saved(f"{lines}git reset --hard", "", "ask")
+        self.saved(f"{lines}cd @B && git reset --hard", "B")
         # An unknown directory in one branch still asks.
         self.saved('if x; then cd "$D"; else true; fi; git reset --hard', "", "ask")
         # Inside a chain everything before has succeeded.
@@ -218,6 +223,12 @@ class Unseen(Base):
         self.saved('clean() { git reset --hard; }; cd @B; "$1"', "AB")
         self.saved('go() { cd @B; }; clean() { git reset --hard; }; "$1"', "A")
         self.saved("f() { git reset --hard; f; }; f", "A")
+        # Behind a prefix no function is found, and `exit` is none of the shell's.
+        for run in ("nohup go", "env X=1 go", "builtin go"):
+            self.saved(f"go() {{ cd @B; }}; {run}; git reset --hard", "AB")
+        self.saved("go() { cd @B; }; nohup go || git reset --hard", "A")
+        self.saved("go() { cd @B; }; xargs go < a.txt; git reset --hard", "A")
+        self.saved("env exit; git reset --hard", "A")
         # The definition is read as well, which says nothing about where the call runs.
         reset = 'reset_repo() { git -C "$1" fetch -q && git -C "$1" reset --hard; }; '
         self.saved(f'{reset}main() {{ for r in @A @B; do reset_repo "$r"; done; }}; main', "", "ask")
