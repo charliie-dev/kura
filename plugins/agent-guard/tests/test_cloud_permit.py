@@ -955,6 +955,27 @@ class Round5(Permit):
         self.denies(f"gcloud secrets versions add s1 --project {DEV} --data-file=${{HOME}}/app/secret.txt")
         self.asks(f"gcloud secrets versions add s1 --project {DEV} --data-file=\"$HOME/.aws/credentials\"")
 
+    def test_a_production_value_in_two_pieces_asks(self):
+        self.permit(projects=("shop-prod", DEV))
+        self.asks("gcloud compute instances create vm1 --project shop-pr'od'", SEEN)
+        self.asks(f"gcloud compute instances create vm-pr\"od\" --project {DEV}", SEEN)
+
+    def test_a_relative_file_from_an_unknown_directory_asks(self):
+        self.permit()
+        add = f"gcloud secrets versions add s1 --project {DEV} --data-file"
+        for command in (f"{add}=id_rsa", f"{add} id_rsa"):
+            self.asks(f'cd "$X" && {command}', "gcloud add changes")
+            self.passes(f"cd /tmp && {command}")
+        self.passes(f'cd "$X" && {add}=/tmp/value')
+        self.passes(f'cd "$X" && echo v | {add}=-')
+
+    def test_the_dialog_judges_the_name_the_file_gets(self):
+        body = json.dumps({"tool": "gcloud", "projects": [DEV], "expires": iso()})
+        written = {"file_path": f"{self.permits}/dev.json/.", "content": body}
+        payload = {"tool_name": "Write", "cwd": str(self.root), "tool_input": written}
+        reason = json.loads(self.hook(payload))["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn(f"gcloud changes in {DEV} pass", reason)
+
 
 def run_parser(hook):
     import tree_sitter_bash

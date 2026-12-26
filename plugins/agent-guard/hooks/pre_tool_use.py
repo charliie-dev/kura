@@ -184,10 +184,10 @@ open a resource to the internet, change who may use it, name another project, or
 that changes settings or a policy; no text holds `://`, pkg.dev/, gcr.io/, allUsers or allAuthenticatedUsers, no
 organizations/, folders/, billingAccounts/ or namespaces/ starts a path (`/var/folders/x`
 passes), no part of a word split at `= , :` is a credential path or a switch (a relative part
-is joined to the tracked directory; with it unknown, a part that looks like a path is not
-trusted), `projects/` is followed only by the permitted id, and exactly one word is `--project`
+is joined to the tracked directory; with it unknown, neither a part that looks like a path nor a
+relative file in a flag's value is trusted), `projects/` is followed only by the permitted id, and exactly one word is `--project`
 or starts with `--project=`, giving an id a live permit lists; (G4) no prod target value matches
-the call's text (a value without glob characters as a case-insensitive substring bounded by
+the call's text or the words gcloud gets (a value without glob characters as a case-insensitive substring bounded by
 non-alphanumerics, a glob against every run of `[A-Za-z0-9._-]` and its parts split on
 `- _ .`). Anything that opens a resource to the internet or changes who may use it stays
 uncovered. Any other ask in the call keeps the whole dialog. With a live permit a gcloud call
@@ -365,6 +365,8 @@ PERMIT_FLAGS = frozenset(
     set-env-vars update-env-vars remove-env-vars no-traffic wait
     """.split()
 )
+# A file named from the directory the shell is in: it may be any file when that is not known.
+PERMIT_RELATIVE_FILE = re.compile(r"(?m)^--(?:csr|[a-z-]+-file)[=\n](?!-$)[^/~]", re.IGNORECASE)
 # A scope named by resource, when not the tail of a longer path (/var/folders/...).
 PERMIT_SCOPE_NAME = re.compile(r"(?<![a-z0-9_/-])(?:organizations|folders|billingaccounts|namespaces)/")
 # Words that name another scope or open access, whichever flag carries them.
@@ -1398,9 +1400,8 @@ def human_switch(path):
     )
     config = claude_dir().casefold()
     state_files = claude_state_files()
-    roots = [expand_home(root).casefold() for root in SWITCH_DIRS]
-    roots.append(PERMITS_ROOT.casefold())
-    roots += [os.path.realpath(root).casefold() for root in list(roots)]
+    switches = [*map(expand_home, SWITCH_DIRS), PERMITS_ROOT]
+    roots = {name.casefold() for root in switches for name in (root, os.path.realpath(root))}
     candidates = set()
     for candidate in {path, real}:
         folded = candidate.casefold()
@@ -2972,7 +2973,12 @@ class Shell:
         state, project = facts.pop() if len(facts) == 1 else ("hard", None)
         self.decisions.ask_cloud(
             reason,
-            {"state": state, "project": project, "summary": gcloud_command_name(words)},
+            {
+                "state": state,
+                "project": project,
+                "summary": gcloud_command_name(words),
+                "words": "\n".join(filter(None, words)),
+            },
         )
 
     def aws(self, args):
@@ -5403,6 +5409,8 @@ def gcloud_facts(words, assignments, cwd=None):
         every = read[0] + read[1]
         if not flags_closed(every):
             return "hard", None
+        if cwd is None and PERMIT_RELATIVE_FILE.search("\n".join(every)):
+            return "hard", None
         count = sum(1 for w in every if w == "--project" or w.startswith("--project="))
         project = None
         if count == 1:
@@ -5483,7 +5491,8 @@ def settle_cloud(decisions, command, values, reliable=True):
         "cloudsdk_" in command.lower()
         or decisions.identity
         or GCLOUD_DEFINITION.search(command)
-        or prod_hit(command, values)
+        # The words too: `shop-pr'od'` spells the value only without its quotes.
+        or any(prod_hit(text, values) for text in (command, *(r["words"] for r in records)))
     ):
         return
     permits, notes = read_permits(time_now())
@@ -5574,7 +5583,7 @@ def permit_write_reason(tool, path, target, tool_input):
     """The dialog text for a write inside the permits directory (it asks in any case). target is
     path as in_permits saw it."""
     end = "production projects are never covered"
-    name = posixpath.basename(path)
+    name = posixpath.basename(target)
     flaw = None
     # Case-folded like in_permits: APFS writes Agent-Guard-Permits/x.json to the real directory.
     here = os.path.realpath(posixpath.dirname(target)).casefold()
