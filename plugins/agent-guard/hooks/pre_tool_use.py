@@ -1553,8 +1553,9 @@ class Shell:
         self.known = {}
         # Code of `trap` with what it knows, and the places the shell was in since.
         self.traps, self.visited = [], frozenset()
-        # The left side of the list being read, once it was read itself.
-        self.walked = None
+        # The left side of the list being read, once it was read itself, and where the shell was
+        # then.
+        self.walked, self.halfway = None, frozenset()
 
     @contextlib.contextmanager
     def child(self):
@@ -1683,10 +1684,11 @@ class Shell:
         if left is not None and left != walked:
             # The left side of a list first, then the node again for the rest of it.
             failed = yield from self.commands(left, data)
+            halfway = self.at | failed
             self.walked = left
             operator = left.next_sibling.type
             failed = yield from self.right(operator, node, failed, data, redirects, outer)
-            self.walked = walked
+            self.walked, self.halfway = walked, halfway
             return failed
         if kind == "redirected_statement":
             return (yield from self.redirected(node, data, redirects))
@@ -1793,7 +1795,7 @@ class Shell:
         for node in nodes:
             if node.type == "&":
                 # In the background, so in a child shell; of `a && b &` zsh runs only b there.
-                self.at, failed = before | (self.at | failed if listed else before), frozenset()
+                self.at, failed = before | (self.halfway if listed else before), frozenset()
             elif node.is_named:
                 self.at |= failed
                 before, listed = self.at, self.left(node) is not None
@@ -2292,6 +2294,13 @@ class Shell:
                 self.at = self.elsewhere()
             self.nested(code, words_seen)
 
+    def launched(self, words, redirects, data, words_seen, assignments=()):
+        """Check a command that another program starts: it finds no function and moves nothing
+        here."""
+        with self.child():
+            self.functions = {}
+            self.local(words, assignments, redirects, data, words_seen)
+
     @staticmethod
     def privilege(words, name, args):
         """The reason to ask when a command runs something as root, else None.
@@ -2368,9 +2377,8 @@ class Shell:
             name, args = args[0], args[1:]
         if self.traps:
             self.visited |= self.at
-        prefixed = len(words) > len(args) + 1
+        before, prefixed = self.at, len(words) > len(args) + 1
         if name in self.functions:
-            before = self.at
             self.call(name, words_seen)
             if prefixed:
                 # `env go` and `nohup go` find no function.
@@ -2392,7 +2400,7 @@ class Shell:
                 self.change_directory(args, base)
             if "command" in words[: len(words) - len(args) - 1]:
                 # zsh runs `command cd` as a program, which moves nothing.
-                self.at |= before
+                self.at, self.failed = self.at | before, self.failed | before
             return
         if base == "mkdir":
             for operand in positional(args, set("m"), {"--mode"}):
@@ -2419,9 +2427,8 @@ class Shell:
             code = args[1] if args[0] == "--" else args[0]
             self.traps.append((code, words_seen, self.functions))
         elif base in {"xargs", "gxargs"} and xargs_command(args):
-            # Its operands come from stdin, and it moves nothing here.
-            with self.child():
-                self.local([*xargs_command(args), None], assignments, (), data, words_seen)
+            # Its operands come from stdin.
+            self.launched([*xargs_command(args), None], (), data, words_seen, assignments)
         if base == "git":
             replaced = any(n in GIT_CONFIG_ENV for n, _ in assignments) or any(
                 w is not None and w.split("=", 1)[0] in GIT_CONFIG_ENV for w in words
@@ -2449,6 +2456,8 @@ class Shell:
             self.curl(args)
         if base not in {"mise"}:
             self.installers(base, args, words_seen, redirects, data)
+        # The redirects are opened before a function or `eval` moves the shell.
+        after, self.at = self.at, before
         self.credentials(base, args)
         self.redirect_reads(base, redirects, data)
         self.prod_arguments(base, args, words)
@@ -2456,6 +2465,7 @@ class Shell:
         tails = getattr(words, "tails", [])
         tails = tails[len(tails) - len(args) :] if len(tails) == len(words) else []
         self.switch_writes(base, args, redirects, data, tails)
+        self.at = after
 
     def call(self, name, words_seen):
         """Read a function's body from where it is called."""
@@ -2466,11 +2476,12 @@ class Shell:
             self.known[key] = self.at, self.at, frozenset(), body
             leaves, self.leaves = self.leaves, []
             broken, self.broken = self.broken, frozenset()
+            walked, self.walked = self.walked, None
             self.returns.append(frozenset())
             failed = self.run(body, data, words_seen)
             left = self.returns.pop()
             self.known[key] = self.at | left, failed | left, self.broken, body
-            self.leaves, self.broken = leaves, broken
+            self.leaves, self.broken, self.walked = leaves, broken, walked
         self.at, self.failed, broken, _ = self.known[key]
         self.broken |= broken
         if self.leaves:
@@ -2666,11 +2677,11 @@ class Shell:
                 return
 
     def change_directory(self, args, base="cd"):
-        """cd or pushd from each place the shell may be in. A directory that is there now, or that
-        the call creates, is reached. One that is missing may be a glob, `~user` or made out of
-        sight, so where the shell is then is unknown; but if it is there from another of the
-        places, this is the one where the cd fails. From a place that is not known the cd may do
-        either."""
+        """cd or pushd from each place the shell may be in. A directory that is there now is reached.
+        One that the call creates may also fail to come to be (a clone without a network). One that
+        is missing may be a glob, `~user` or made out of sight, so where the shell is then is
+        unknown; but if it is there from another of the places, this is the one where the cd fails.
+        From a place that is not known the cd may do either."""
         target = next((a for a in args if a is None or not a.startswith("-")), None)
         if (
             args[-1:] == ["-"]
@@ -2684,8 +2695,8 @@ class Shell:
         reached, missed = set(), set()
         for place, elsewhere in self.at:
             there = self.seen_from(place, HOME if target is None else target)
-            found = there is not None and (os.path.isdir(there) or self.is_created(there))
-            if found or there is None:
+            found = there is not None and os.path.isdir(there)
+            if found or there is None or self.is_created(there):
                 reached.add((there, elsewhere))
             if not found:
                 missed.add((place, elsewhere))
@@ -3219,7 +3230,7 @@ class Shell:
             if developed is None:
                 self.decisions.ask("nix develop runs a command built at run time")
             elif developed:
-                self.local(developed, [], redirects, data, words_seen)
+                self.launched(developed, redirects, data, words_seen)
             elif self.has_stdin(redirects, data):
                 body = self.heredoc_body(redirects, data)
                 if body is None:
@@ -3251,10 +3262,10 @@ class Shell:
             self.decisions.ask(f"{reason}, and which command it runs cannot be told")
         elif isinstance(launched, Alternatives):
             for reading in launched:
-                self.local(reading, [], redirects, data, words_seen)
+                self.launched(reading, redirects, data, words_seen)
         elif launched:
             # The runner itself passes; what it launches is checked like any command.
-            self.local(launched, [], redirects, data, words_seen)
+            self.launched(launched, redirects, data, words_seen)
         elif self.has_stdin(redirects, data):
             body = self.heredoc_body(redirects, data)
             if body is None:
@@ -3291,7 +3302,7 @@ class Shell:
                     self.own_shell(code, words_seen)
             elif split < len(args):
                 inner = args[split + 1 :]
-                self.local(inner, [], redirects, data, words_seen)
+                self.launched(inner, redirects, data, words_seen)
             else:
                 # No command: mise exec starts a shell, which reads any stdin.
                 self.runner_launched(f"mise {sub}", [], redirects, data, words_seen)
@@ -5103,6 +5114,7 @@ def snapshot(repo, operation, stamp, moves=False, command="", fresh=False):
             log(f"{repo} {ref} {commit} before git {operation} ({label})")
     return None
 
+
 def log(line):
     try:
         os.makedirs(STATE, exist_ok=True)
@@ -6066,7 +6078,7 @@ def analyse(payload, decisions):
         return
     stamp = datetime.now().strftime("%Y%m%dT%H%M%S") + f"-{os.getpid()}"
     kept = {}
-    for number, (repos, operation, moves, runs) in enumerate(decisions.discards):
+    for repos, operation, moves, runs in decisions.discards:
         problems = []
         if any(repo is None for repo, _ in repos):
             unknown = f"cannot tell which repository git {operation} runs in to snapshot it"
@@ -6075,9 +6087,10 @@ def analyse(payload, decisions):
             # The directories of a repository share a snapshot.
             key = work_tree(repo), operation, moves, fresh
             if key not in kept:
-                # One ref name per discard, so a later snapshot in the same call does not
-                # overwrite an earlier one (a dropped stash would be lost).
-                kept[key] = snapshot(repo, operation, f"{stamp}-{number}", moves, command, fresh)
+                # A ref name for each, so that no snapshot of the call overwrites another one: the
+                # worktrees of a repository share its refs, and a dropped stash would be lost.
+                name = f"{stamp}-{len(kept)}"
+                kept[key] = snapshot(repo, operation, name, moves, command, fresh)
             problems += filter(None, [kept[key]])
         # git loses nothing where it finds no work tree, so that is only worth asking about when it
         # is so in every place: then the hook may look in the wrong ones.

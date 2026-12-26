@@ -127,6 +127,7 @@ class Unseen(Base):
         self.saved("cd @B && sleep 0 & git reset --hard", "AB")
         self.saved("cd @B && sleep 0 > /dev/null 2>&1 & git reset --hard", "AB")
         self.saved("cd @B && sleep 0 2>&1 | cat & git reset --hard", "AB")
+        self.saved("cd @B && { cd @A; } & git reset --hard", "AB")
 
     def test_what_failed_is_told_from_what_succeeded(self):
         for command in (
@@ -186,8 +187,9 @@ class Unseen(Base):
         (self.root / ".claude").mkdir()
         settings = f"if ! cd {self.root}/.claude; then exit 1; else echo x > settings.json; fi"
         self.saved(settings, "", "ask")
-        # The redirect of a group is opened before the group runs.
-        self.saved("{ cd @B; echo x; } > settings.json", "", "ask", cwd=self.root / ".claude")
+        # The redirect of a group, a function or `eval` is opened before what moves the shell.
+        for moves in ("{ cd @B; echo x; }", "go() { cd @B; }; go", "eval 'cd @B; echo x'"):
+            self.saved(f"{moves} > settings.json", "", "ask", cwd=self.root / ".claude")
 
     def test_a_conflict_elsewhere_is_no_reason_to_ask(self):
         self.git(self.a, "checkout", "-q", "--", ".")
@@ -207,11 +209,22 @@ class Unseen(Base):
         (self.b / "sub").mkdir()
         (self.a / "link").symlink_to(self.b / "sub")
         self.saved("[ -f nofile ] && cd link; git reset --hard", "AB")
+        # Two worktrees need a snapshot each, and they share the refs.
+        self.git(self.a, "worktree", "add", "-q", str(self.root / "wt"))
+        (self.root / "wt/a.txt").write_text("changed there\n")
+        before = len(self.snapshots(self.a))
+        self.saved("[ -f nofile ] && cd ../wt; git reset --hard", "A")
+        self.assertEqual(len(self.snapshots(self.a)), before + 2)
 
     def test_a_directory_made_in_the_call_belongs_to_the_repository_around_it(self):
         self.saved("mkdir new && cd new && git reset --hard", "A")
         self.saved("mkdir new && cd new && git init -q && git reset --hard", "")
         self.saved("false && cd @B; mkdir new && cd new && git reset --hard", "AB")
+        # Where it may fail to be made, the shell may still be where it was.
+        for made in ("git clone https://example.invalid/r new", "git worktree add new", "mkdir -p /no/new"):
+            place = made.split()[-1]
+            self.saved(f"{made}; cd {place}; git reset --hard", "A")
+            self.saved(f"{made} && cd {place} && git reset --hard", "")
 
     def test_a_function_runs_where_it_is_called(self):
         self.saved("f() { git reset --hard; }; cd @B; f", "AB")
@@ -229,6 +242,9 @@ class Unseen(Base):
         self.saved("go() { cd @B; }; nohup go || git reset --hard", "A")
         self.saved("go() { cd @B; }; xargs go < a.txt; git reset --hard", "A")
         self.saved("env exit; git reset --hard", "A")
+        self.saved("command cd @B || git reset --hard", "A")
+        self.saved("mise x -- cd @B; git reset --hard", "A")
+        self.saved("go() { git reset --hard && cd @B && go; }; go", "AB")
         # The definition is read as well, which says nothing about where the call runs.
         reset = 'reset_repo() { git -C "$1" fetch -q && git -C "$1" reset --hard; }; '
         self.saved(f'{reset}main() {{ for r in @A @B; do reset_repo "$r"; done; }}; main', "", "ask")
