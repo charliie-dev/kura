@@ -82,8 +82,7 @@ class Unseen(Base):
     def test_a_cd_that_may_not_run_leaves_both_directories(self):
         for command in (
             "[ -f nofile ] && cd @B; git reset --hard",
-            "[ -f @B ] && cd @B; git reset --hard",
-            "[ -d nodir ] && cd @B; git reset --hard",
+            "[ -d @B ] && cd @B; git reset --hard",
             "if x; then cd @A; else cd @B; fi; cd sub; git reset --hard",
             "if false; then cd @B; fi; git reset --hard",
             "if false; then cd @B; else cd sub; fi; git reset --hard",
@@ -138,10 +137,15 @@ class Unseen(Base):
             "cd @B || { echo failed; exit 1; }; git reset --hard",
             "go() { cd @B || return 1; }; go && git reset --hard",
             "go() { cd @B && false || return 1; }; go || git reset --hard",
-            "[ -d @B ] && cd @B; git reset --hard",
-            "case x in x) cd @B;; *) exit 1;; esac; [ -d @B ] && cd @B; git reset --hard",
         ):
             self.saved(command, "B")
+        # The directory is there now; the call may still wait for it to go, or remove it.
+        for command in (
+            "while [ -d sub ]; do sleep 1; done; git reset --hard",
+            "rmdir sub; [ -d sub ] || git reset --hard",
+            "rmdir sub; if [ -d sub ]; then echo still there; exit 1; fi; git reset --hard",
+        ):
+            self.saved(command, "A")
         self.saved("go() { if x; then cd @B; return; fi; }; go; git reset --hard", "AB")
         # Also the second time, when the inner loop is not read again.
         for body in (
@@ -156,9 +160,16 @@ class Unseen(Base):
             "for d in 1; do for e in 1; do cd @B; break 2; done; cd @A; done; git reset --hard",
         ):
             self.saved(command, "AB")
-        # Outside of a loop or function they do nothing.
+        # Outside of a loop or function they do nothing. In a function that a loop calls, `break`
+        # leaves the loop in bash 3.2 and zsh.
         self.saved("continue; return; git reset --hard", "A")
         self.saved("stop() { cd @B; break; }; for d in 1 2; do stop; git reset --hard; done", "B")
+        for stop in ("break", "continue", "for e in 1; do break 2; done"):
+            loop = "for d in 1 2; do stop; cd @A; done; git reset --hard"
+            self.saved(f"stop() {{ cd @B; {stop}; }}; {loop}", "AB")
+            self.saved(f"stop() {{ cd @B; {stop}; }}; go() {{ stop; }}; {loop.replace('stop', 'go')}", "AB")
+            self.saved(f"stop() {{ cd @B; {stop}; }}; {loop.replace('stop', '(stop)')}", "A")
+            self.saved(f"stop() {{ cd @B; {stop}; }}; go() {{ (stop); }}; {loop.replace('stop', 'go')}", "A")
         # A command or code that cannot fail here leaves nowhere to go on from.
         self.saved("eval 'cd @B' || git reset --hard", "")
         self.saved("eval '[ -f nofile ] && cd @B' || git reset --hard", "A")
@@ -181,9 +192,8 @@ class Unseen(Base):
             (self.a / "a.txt").write_text(text)
             self.git(self.a, "commit", "-qam", name)
         self.git(self.a, "merge", "-q", "one", check=False)
-        for command in ("cd @B || exit 1; git reset --hard", "[ -d @B ] && cd @B; git reset --hard"):
-            self.saved(command, "B")
-        self.saved("[ -f nofile ] && cd @B; git reset --hard", "B", "ask")
+        self.saved("cd @B || exit 1; git reset --hard", "B")
+        self.saved("[ -d @B ] && cd @B; git reset --hard", "B", "ask")
 
     def test_the_directories_of_a_repository_share_a_snapshot(self):
         self.saved("[ -f nofile ] && cd sub; git reset --hard", "A")
@@ -202,6 +212,11 @@ class Unseen(Base):
         self.saved("f() { git reset --hard; }; cd @B; f", "AB")
         self.saved("go() { cd @B; }; go; git reset --hard", "B")
         self.saved("go() { cd @B; }; git reset --hard", "A")
+        # A name known only at run time may be any of them.
+        for run in ('fn=$1; "$fn"', "for step in $STEPS; do $step; done", 'run() { "$@"; }; run go'):
+            self.saved(f"go() {{ cd @B; }}; {run}; git reset --hard", "AB")
+        self.saved('clean() { git reset --hard; }; cd @B; "$1"', "AB")
+        self.saved('go() { cd @B; }; clean() { git reset --hard; }; "$1"', "A")
         self.saved("f() { git reset --hard; f; }; f", "A")
         # The definition is read as well, which says nothing about where the call runs.
         reset = 'reset_repo() { git -C "$1" fetch -q && git -C "$1" reset --hard; }; '
@@ -230,6 +245,8 @@ class Unseen(Base):
         self.saved("for f in $(git reset --hard); do true; done", "A")
         self.saved("trap 'git reset --hard' EXIT", "A")
         self.saved("trap -- 'git reset --hard' EXIT; cd @B; true", "AB")
+        for body in ("cd @B; make || exit 1; cd @A", "for d in 1; do cd @B; make || exit 1; cd @A; done"):
+            self.saved(f"build() {{ {body}; }}; build; trap 'git reset --hard' EXIT; build", "AB")
         self.saved("undo() { git checkout -- .; }; trap undo EXIT; cd @B; true", "AB")
         self.saved("(trap 'git reset --hard' EXIT; cd @B)", "AB")
         self.saved("(undo() { git reset --hard; }; trap undo EXIT; cd @B)", "AB")

@@ -1542,8 +1542,9 @@ class Shell:
         self.at = frozenset({(cwd, False)})
         # Where it is if the command just read failed, None for the same places.
         self.failed = None
-        # Where each loop and function around the code being read was left (break, return).
-        self.leaves, self.returns = [], []
+        # Where each loop and function around the code being read was left (break, return), and where
+        # a function did what leaves the loop that calls it.
+        self.leaves, self.returns, self.broken = [], [], frozenset()
         # Bodies of the functions defined so far, read where they are called; defining holds the
         # definitions being read.
         self.functions, self.defining = {}, []
@@ -1558,14 +1559,14 @@ class Shell:
     @contextlib.contextmanager
     def child(self):
         """A child shell: where it goes and what it defines ends with it."""
-        saved = self.at, self.functions, self.leaves, self.returns
+        saved = self.at, self.functions, self.leaves, self.returns, self.broken
         self.functions, self.leaves, self.returns = dict(self.functions), [], []
         try:
             yield
         finally:
             if self.traps:
                 self.visited |= self.at
-            self.at, self.functions, self.leaves, self.returns = saved
+            self.at, self.functions, self.leaves, self.returns, self.broken = saved
             self.failed = None
 
     def lost(self):
@@ -1744,8 +1745,6 @@ class Shell:
             return failed
         if kind == "list":
             return (yield from self.commands(node.children[-1], data, redirects, outer))
-        if kind == "test_command" and self.is_there(node, data):
-            return frozenset()
         if kind in {"subshell", "command_substitution", "process_substitution"}:
             with self.child():
                 yield from self.sequence(node.children, data)
@@ -1823,7 +1822,7 @@ class Shell:
     def loop(self, node, data):
         """A loop, read once from the same places. Where a `break 2` or `return` in it leaves
         counts for what is around it each time."""
-        key = node.id, self.at, bool(self.defining)
+        key = node.id, self.at, bool(self.defining), bool(self.traps)
         if key not in self.known:
             leaves, returns = self.leaves, self.returns
             self.leaves, self.returns = [frozenset()], [frozenset() for _ in returns[-1:]]
@@ -1832,6 +1831,7 @@ class Shell:
             self.leaves, self.returns = leaves, returns
         self.at, (broken, *returned), _ = self.known[key]
         self.leaves = [places | broken for places in self.leaves]
+        self.broken |= broken
         if returned:
             self.returns[-1] |= returned[0]
         return self.at
@@ -1860,14 +1860,6 @@ class Shell:
             ends = self.at | failed | self.leaves[-1]
             settled = endless or ends <= start
         self.at = over | self.leaves.pop()
-
-    def is_there(self, node, data):
-        """Whether `[ -d dir ]` surely holds: the directory is there now."""
-        test = node.named_children[0] if node.named_children else node
-        if test.type != "unary_expression" or test.children[0].text != b"-d":
-            return False
-        path = self.literal(test.children[-1], data)
-        return path is not None and all(p and os.path.isdir(p) for p in self.absolutes(path))
 
     @staticmethod
     def left(node):
@@ -1989,7 +1981,7 @@ class Shell:
             self.at, self.functions = places, functions
             self.nested(code, seen)
         # What a definition said does not count once its function was read where it is called.
-        called = {node for node, _, defining in self.known if not defining}
+        called = {node for node, _, defining, _ in self.known if not defining}
         self.decisions.discards = [
             (repos, operation, moves, not any(body.id in called for body in definition))
             for repos, operation, moves, definition in self.decisions.discards
@@ -2369,6 +2361,8 @@ class Shell:
             self.redirect_reads(
                 (words[0] if words else None) or "a redirect", redirects, data
             )
+            if None in words:
+                self.call_any(words_seen)
             return
         while name == "builtin" and args and args[0] is not None:
             name, args = args[0], args[1:]
@@ -2460,24 +2454,40 @@ class Shell:
     def call(self, name, words_seen):
         """Read a function's body from where it is called."""
         body, data = self.functions[name]
-        key = body.id, self.at, bool(self.defining)
+        key = body.id, self.at, bool(self.defining), bool(self.traps)
         if key not in self.known:
             # A call of itself from the same places adds nothing.
-            self.known[key] = self.at, self.at, body
+            self.known[key] = self.at, self.at, frozenset(), body
             leaves, self.leaves = self.leaves, []
+            broken, self.broken = self.broken, frozenset()
             self.returns.append(frozenset())
             failed = self.run(body, data, words_seen)
             left = self.returns.pop()
-            self.leaves = leaves
-            self.known[key] = self.at | left, failed | left, body
-        self.at, self.failed, _ = self.known[key]
+            self.known[key] = self.at | left, failed | left, self.broken, body
+            self.leaves, self.broken = leaves, broken
+        self.at, self.failed, broken, _ = self.known[key]
+        self.broken |= broken
+        if self.leaves:
+            self.leaves[-1] |= broken
+
+    def call_any(self, words_seen):
+        """A command named only at run time (`"$fn"`, `"$@"`) may be any function defined so far."""
+        start = ends = failed = self.at
+        for name in list(self.functions):
+            self.at = start
+            self.call(name, words_seen)
+            ends, failed = ends | self.at, failed | self.failed
+        self.at, self.failed = ends, failed
 
     def leave(self, name, args):
-        """exit, return, break, continue: nothing behind it runs from here. Outside a function or
-        loop the last three do nothing."""
+        """exit, return, break, continue: nothing behind it runs from here. `return` does nothing
+        outside a function, and neither do the last two outside a loop; in a function that a loop
+        calls they do nothing in bash 5, and leave that loop in bash 3.2 and zsh."""
         if name != "exit":
             around = self.returns if name == "return" else self.leaves
             if not around:
+                if name != "return":
+                    self.broken |= self.at
                 return
             around[-1] |= self.at
             if name != "return" and args and args[0] != "1":
