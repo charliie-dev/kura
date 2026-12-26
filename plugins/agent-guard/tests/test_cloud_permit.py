@@ -959,13 +959,16 @@ class Round5(Permit):
         self.permit(projects=("shop-prod", DEV))
         self.asks("gcloud compute instances create vm1 --project shop-pr'od'", SEEN)
         self.asks(f"gcloud compute instances create vm-pr\"od\" --project {DEV}", SEEN)
+        add = f"gcloud secrets versions add s1 --project {DEV} --data-file=-"
+        self.passes(f"printf %s value | {add}")
+        self.asks(f"printf %s pr'od' | {add}", "gcloud add changes")
 
     def test_a_relative_file_from_an_unknown_directory_asks(self):
         self.permit()
         add = f"gcloud secrets versions add s1 --project {DEV} --data-file"
         pool = "--issuer-pool p1 --issuer-location us-central1"
         csr = f"gcloud privateca certificates create c1 {pool} --project {DEV} --csr"
-        for command in (f"{add}=id_rsa", f"{add} id_rsa", f"{csr}=id_rsa"):
+        for command in (f"{add}=id_rsa", f"{add} id_rsa", f"{add}='~id_rsa'", f"{csr}=id_rsa"):
             for move in ('cd "$X" &&', '[ -d "$X" ] && cd "$X";'):
                 self.asks(f"{move} {command}", "changes cloud or account state")
             self.passes(f"cd /tmp && {command}")

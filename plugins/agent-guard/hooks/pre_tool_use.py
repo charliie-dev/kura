@@ -187,9 +187,9 @@ passes), no part of a word split at `= , :` is a credential path or a switch (a 
 is joined to the tracked directory; with it unknown, neither a part that looks like a path nor a
 relative file in a flag's value is trusted), `projects/` is followed only by the permitted id, and exactly one word is `--project`
 or starts with `--project=`, giving an id a live permit lists; (G4) no prod target value matches
-the call's text or the words gcloud gets (a value without glob characters as a case-insensitive substring bounded by
-non-alphanumerics, a glob against every run of `[A-Za-z0-9._-]` and its parts split on
-`- _ .`). Anything that opens a resource to the internet or changes who may use it stays
+the call's text or its words without their quotes (a value without glob characters as a
+case-insensitive substring bounded by non-alphanumerics, a glob against every run of
+`[A-Za-z0-9._-]` and its parts split on `- _ .`). Anything that opens a resource to the internet or changes who may use it stays
 uncovered. Any other ask in the call keeps the whole dialog. With a live permit a gcloud call
 whose only failures are words known only at run time, words after a redirect or a --project that
 is missing, repeated or not literal (its path in the table, nothing hitting G3 or G4) is denied
@@ -366,7 +366,7 @@ PERMIT_FLAGS = frozenset(
     """.split()
 )
 # A file named from the directory the shell is in: it may be any file when that is not known.
-PERMIT_RELATIVE_FILE = re.compile(r"(?m)^--(?:csr|[a-z-]+-file)[=\n](?!-$)[^/~]", re.IGNORECASE)
+PERMIT_RELATIVE_FILE = re.compile(r"(?m)^--(?:csr|[a-z-]+-file)[=\n](?!-$)[^/]", re.IGNORECASE)
 # A scope named by resource, when not the tail of a longer path (/var/folders/...).
 PERMIT_SCOPE_NAME = re.compile(r"(?<![a-z0-9_/-])(?:organizations|folders|billingaccounts|namespaces)/")
 # Words that name another scope or open access, whichever flag carries them.
@@ -912,6 +912,8 @@ class Decisions:
         self.asks = []
         self.denies = []
         self.discards = []
+        # The static words of the call, without their quotes.
+        self.words = set()
         # One record per gcloud cloud ask (Shell.cloud, settle_cloud).
         self.clouds = []
         # A gcloud command of the call has the word auth or config (it may switch identity).
@@ -1534,8 +1536,6 @@ class Shell:
         # Directories an earlier command in this call creates (mkdir, git clone/init,
         # git worktree add), so their absence now is expected rather than a failed cd.
         self.created = set()
-        # Those of them that are repositories of their own (git clone/init/worktree add).
-        self.repositories = set()
         # Where the shell may be: (directory, whether GIT_DIR or GIT_WORK_TREE was set earlier in
         # the call). None is a directory the text does not tell; nothing at all, code behind an
         # exit. A discard is snapshotted in all of them.
@@ -1661,11 +1661,12 @@ class Shell:
         found, stack = set(), [root]
         while stack:
             node = stack.pop()
-            if node.type in {"word", "raw_string", "string"}:
+            if node.type in {"word", "raw_string", "string", "concatenation"}:
                 value = self.literal(node, data)
                 if value is not None:
                     found.add(value)
             stack.extend(node.children)
+        self.decisions.words |= found
         return found
 
     def commands(self, node, data, redirects=(), outer=None, handled=False):
@@ -1719,7 +1720,11 @@ class Shell:
                     words.tails.append(None)
             before, self.failed = self.at, None
             yield words, assignments, tuple(redirects) + tuple(inner)
+            if self.traps:
+                self.visited |= self.at
             after, failed = self.at, self.at if self.failed is None else self.failed
+            if self.opens((*redirects, *inner), data):
+                failed |= before
             # Substitutions run first.
             self.at = before
             for child in node.children:
@@ -1893,6 +1898,8 @@ class Shell:
             self.redirect_writes("a redirect", extra, data)
             self.redirect_reads("a redirect", extra, data)
             self.at = after
+            if self.opens(extra, data):
+                failed |= before
         for redirect in extra:
             if redirect.type != "heredoc_redirect":
                 yield from self.commands(redirect, data, handled=True)
@@ -2375,8 +2382,6 @@ class Shell:
             return
         while name == "builtin" and args and args[0] is not None:
             name, args = args[0], args[1:]
-        if self.traps:
-            self.visited |= self.at
         before, prefixed = self.at, len(words) > len(args) + 1
         if name in self.functions:
             self.call(name, words_seen)
@@ -2389,7 +2394,7 @@ class Shell:
         self.prod_assignments(assignments, words, base, args)
         if base == "gcloud" and any(a in {"auth", "config"} for a in args):
             self.decisions.identity = True
-        if base in {"cd", "pushd", "popd"}:
+        if base in {"cd", "pushd", "popd"} and (prefixed or name not in self.functions):
             self.redirect_writes(base, redirects, data)
             self.redirect_reads(base, redirects, data)
             before = self.at
@@ -2532,6 +2537,11 @@ class Shell:
             if operator in operators and destination is not None:
                 targets.append(self.literal(destination, data))
         return targets
+
+    def opens(self, redirects, data):
+        """Whether a redirect opens a file. When that fails the command does not run."""
+        operators = WRITE_REDIRECTS | READ_REDIRECTS
+        return any(t != "/dev/null" for t in self.redirect_targets(redirects, data, operators))
 
     def redirect_reads(self, base, redirects, data):
         """Ask when an input redirect names a credential path, as a word would
@@ -2678,10 +2688,11 @@ class Shell:
 
     def change_directory(self, args, base="cd"):
         """cd or pushd from each place the shell may be in. A directory that is there now is reached.
-        One that the call creates may also fail to come to be (a clone without a network). One that
-        is missing may be a glob, `~user` or made out of sight, so where the shell is then is
-        unknown; but if it is there from another of the places, this is the one where the cd fails.
-        From a place that is not known the cd may do either."""
+        One that the call creates may also fail to come to be (a clone without a network), even if
+        an old one is there now, which the call may remove first. One that is missing may be a glob,
+        `~user` or made out of sight, so where the shell is then is unknown; but if it is there from
+        another of the places, this is the one where the cd fails. From a place that is not known
+        the cd may do either."""
         target = next((a for a in args if a is None or not a.startswith("-")), None)
         if (
             args[-1:] == ["-"]
@@ -2696,9 +2707,10 @@ class Shell:
         for place, elsewhere in self.at:
             there = self.seen_from(place, HOME if target is None else target)
             found = there is not None and os.path.isdir(there)
-            if found or there is None or self.is_created(there):
+            made = there is not None and self.is_created(there)
+            if found or made or there is None:
                 reached.add((there, elsewhere))
-            if not found:
+            if made or not found:
                 missed.add((place, elsewhere))
         self.at, self.failed = frozenset(reached) or self.lost(), frozenset(missed)
 
@@ -2760,10 +2772,10 @@ class Shell:
         found = set()
         for repo in repos:
             fresh = repo is not None and self.is_created(repo)
-            if fresh and not self.under(repo, self.repositories):
-                # `mkdir new && cd new && git reset --hard` reaches the repository around it.
-                while not os.path.isdir(repo):
-                    repo = posixpath.dirname(repo)
+            # `mkdir new && cd new && git reset --hard` reaches the repository around it, and so may
+            # one behind a `git clone` that fails.
+            while fresh and not os.path.isdir(repo):
+                repo = posixpath.dirname(repo)
             found.add((repo, fresh))
         self.decisions.discards.append((found, operation, moves, self.defining[:1]))
 
@@ -2840,9 +2852,7 @@ class Shell:
             operands = positional(rest[1:], set("bB"), {"--reason"})
             target = operands[0] if operands else None
         if target:
-            path = posixpath.normpath(posixpath.join(repo, expand_home(target)))
-            self.created.add(path)
-            self.repositories.add(path)
+            self.created.add(posixpath.normpath(posixpath.join(repo, expand_home(target))))
 
     # -- H1: prod over ssh, scp/rsync, script arguments --------------------------------
 
@@ -3004,7 +3014,6 @@ class Shell:
                 "state": state,
                 "project": project,
                 "summary": gcloud_command_name(words),
-                "words": "\n".join(filter(None, words)),
             },
         )
 
@@ -5520,7 +5529,7 @@ def settle_cloud(decisions, command, values, reliable=True):
         or decisions.identity
         or GCLOUD_DEFINITION.search(command)
         # The words too: `shop-pr'od'` spells the value only without its quotes.
-        or any(prod_hit(text, values) for text in (command, *(r["words"] for r in records)))
+        or any(prod_hit(text, values) for text in (command, "\n".join(decisions.words)))
     ):
         return
     permits, notes = read_permits(time_now())

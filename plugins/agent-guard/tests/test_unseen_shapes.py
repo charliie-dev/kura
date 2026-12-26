@@ -176,6 +176,11 @@ class Unseen(Base):
             self.saved(f"stop() {{ cd @B; {stop}; }}; go() {{ stop; }}; {loop.replace('stop', 'go')}", "AB")
             self.saved(f"stop() {{ cd @B; {stop}; }}; {loop.replace('stop', '(stop)')}", "A")
             self.saved(f"stop() {{ cd @B; {stop}; }}; go() {{ (stop); }}; {loop.replace('stop', 'go')}", "A")
+        # A command whose redirect cannot be opened does not run.
+        self.saved("exit 0 < missing; git reset --hard", "A")
+        for moves in ("cd @B", "{ cd @B; }", "go() { cd @B; }; go"):
+            self.saved(f"{moves} > missing/log; git reset --hard", "AB")
+            self.saved(f"{moves} > /dev/null 2>&1; git reset --hard", "B")
         # A command or code that cannot fail here leaves nowhere to go on from.
         self.saved("eval 'cd @B' || git reset --hard", "")
         self.saved("eval '[ -f nofile ] && cd @B' || git reset --hard", "A")
@@ -218,13 +223,16 @@ class Unseen(Base):
 
     def test_a_directory_made_in_the_call_belongs_to_the_repository_around_it(self):
         self.saved("mkdir new && cd new && git reset --hard", "A")
-        self.saved("mkdir new && cd new && git init -q && git reset --hard", "")
+        self.saved("git init -q && mkdir new && cd new && git reset --hard", "A")
         self.saved("false && cd @B; mkdir new && cd new && git reset --hard", "AB")
         # Where it may fail to be made, the shell may still be where it was.
-        for made in ("git clone https://example.invalid/r new", "git worktree add new", "mkdir -p /no/new"):
+        for made in ("git clone https://example.invalid/r ../new", "git worktree add ../new", "mkdir -p /no/new"):
             place = made.split()[-1]
             self.saved(f"{made}; cd {place}; git reset --hard", "A")
             self.saved(f"{made} && cd {place} && git reset --hard", "")
+        (self.root / "old").mkdir()
+        again = "rm -rf ../old; git clone https://example.invalid/r ../old"
+        self.saved(f"{again}; cd ../old; git reset --hard", "A")
 
     def test_a_function_runs_where_it_is_called(self):
         self.saved("f() { git reset --hard; }; cd @B; f", "AB")
@@ -236,6 +244,9 @@ class Unseen(Base):
         self.saved('clean() { git reset --hard; }; cd @B; "$1"', "AB")
         self.saved('go() { cd @B; }; clean() { git reset --hard; }; "$1"', "A")
         self.saved("f() { git reset --hard; f; }; f", "A")
+        # One may take the name of a builtin.
+        self.saved("cd() { pushd @B; }; cd @A; git reset --hard", "B")
+        self.saved('cd() { builtin cd "$@" && ls; }; cd @B; git reset --hard', "", "ask")
         # Behind a prefix no function is found, and `exit` is none of the shell's.
         for run in ("nohup go", "env X=1 go", "builtin go"):
             self.saved(f"go() {{ cd @B; }}; {run}; git reset --hard", "AB")
@@ -275,7 +286,8 @@ class Unseen(Base):
         for body in ("cd @B; make || exit 1; cd @A", "for d in 1; do cd @B; make || exit 1; cd @A; done"):
             self.saved(f"build() {{ {body}; }}; build; trap 'git reset --hard' EXIT; build", "AB")
         self.saved("undo() { git checkout -- .; }; trap undo EXIT; cd @B; true", "AB")
-        self.saved("(trap 'git reset --hard' EXIT; cd @B)", "AB")
+        for code in ("({} cd @B)", "{{ {} cd @B; }} | cat", "{{ {} cd @B; }} &"):
+            self.saved(code.format("trap 'git reset --hard' EXIT;"), "AB")
         self.saved("(undo() { git reset --hard; }; trap undo EXIT; cd @B)", "AB")
 
     def test_a_repository_named_at_run_time_asks(self):
