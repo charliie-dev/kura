@@ -187,7 +187,7 @@ passes), no part of a word split at `= , :` is a credential path or a switch (a 
 is joined to the tracked directory; with it unknown, neither a part that looks like a path nor a
 relative file in a flag's value is trusted), `projects/` is followed only by the permitted id, and
 exactly one word is `--project` or starts with `--project=`, giving an id a live permit lists; (G4)
-no prod target value matches the call's text or its words without their quotes (a value without
+no prod target value matches the call's text, with or without its quotes (a value without
 glob characters as a case-insensitive substring bounded by non-alphanumerics, a glob against every
 run of `[A-Za-z0-9._-]` and its parts split on `- _ .`). Anything that opens a resource to the
 internet or changes who may use it stays uncovered. Any other ask in the call keeps the whole
@@ -368,6 +368,8 @@ PERMIT_FLAGS = frozenset(
 )
 # A file named from the directory the shell is in: it may be any file when that is not known.
 PERMIT_RELATIVE_FILE = re.compile(r"(?m)^--(?:csr|[a-z-]+-file)[=\n](?!-$)[^/]", re.IGNORECASE)
+PERMIT_RELATIVE_INPUT = re.compile(r"(?<!<)<\s*[^<&(/\s]")
+PERMIT_QUOTES = re.compile(r"\\\n?|\$?['\"]")
 # A scope named by resource, when not the tail of a longer path (/var/folders/...).
 PERMIT_SCOPE_NAME = re.compile(r"(?<![a-z0-9_/-])(?:organizations|folders|billingaccounts|namespaces)/")
 # Words that name another scope or open access, whichever flag carries them.
@@ -913,8 +915,6 @@ class Decisions:
         self.asks = []
         self.denies = []
         self.discards = []
-        # The static words of the call, without their quotes.
-        self.words = set()
         # One record per gcloud cloud ask (Shell.cloud, settle_cloud).
         self.clouds = []
         # A gcloud command of the call has the word auth or config (it may switch identity).
@@ -1076,13 +1076,14 @@ def command_segments(text):
 
 
 def xargs_command(args):
-    """The words of the command xargs runs, [] when it names none or an option is not known."""
+    """The words of the command xargs runs, [] when it names none. A word known only at run time in
+    front of it counts as an option."""
     index = 0
-    while index < len(args) and args[index] is not None:
-        if not args[index].startswith("-"):
+    while index < len(args):
+        option = args[index] or "-"
+        if not option.startswith("-"):
             return args[index:]
-        takes = option_takes_value(args[index], XARGS_VALUE_LETTERS, XARGS_LONG_VALUES)
-        index += 2 if takes else 1
+        index += 2 if option_takes_value(option, XARGS_VALUE_LETTERS, XARGS_LONG_VALUES) else 1
     return []
 
 
@@ -1561,15 +1562,14 @@ class Shell:
     @contextlib.contextmanager
     def child(self):
         """A child shell: where it goes and what it defines ends with it."""
-        saved = self.at, self.functions, self.leaves, self.returns, self.broken
+        saved = self.at, self.failed, self.functions, self.leaves, self.returns, self.broken
         self.functions, self.leaves, self.returns = dict(self.functions), [], []
         try:
             yield
         finally:
             if self.traps:
                 self.visited |= self.at
-            self.at, self.functions, self.leaves, self.returns, self.broken = saved
-            self.failed = None
+            self.at, self.failed, self.functions, self.leaves, self.returns, self.broken = saved
 
     def lost(self):
         """The places after a cd to somewhere the text does not tell."""
@@ -1662,12 +1662,11 @@ class Shell:
         found, stack = set(), [root]
         while stack:
             node = stack.pop()
-            if node.type in {"word", "raw_string", "string", "concatenation"}:
+            if node.type in {"word", "raw_string", "string"}:
                 value = self.literal(node, data)
                 if value is not None:
                     found.add(value)
             stack.extend(node.children)
-        self.decisions.words |= found
         return found
 
     def commands(self, node, data, redirects=(), outer=None, handled=False):
@@ -1722,7 +1721,7 @@ class Shell:
             before, self.failed = self.at, None
             yield words, assignments, tuple(redirects) + tuple(inner)
             if self.traps:
-                self.visited |= self.at
+                self.visited |= before | self.at
             after, failed = self.at, self.at if self.failed is None else self.failed
             if self.opens((*redirects, *inner), data):
                 failed |= before
@@ -1834,7 +1833,7 @@ class Shell:
     def loop(self, node, data):
         """A loop, read once from the same places. Where a `break 2` or `return` in it leaves
         counts for what is around it each time."""
-        key = node.id, self.at, bool(self.defining), bool(self.traps)
+        key = node.id, self.at, bool(self.defining), bool(self.traps), len(self.created)
         if key not in self.known:
             leaves, returns = self.leaves, self.returns
             self.leaves, self.returns = [frozenset()], [frozenset() for _ in returns[-1:]]
@@ -1991,7 +1990,7 @@ class Shell:
             self.at, self.functions = places, functions
             self.nested(code, seen)
         # What a definition said does not count once its function was read where it is called.
-        called = {node for node, _, defining, _ in self.known if not defining}
+        called = {node for node, _, defining, *_ in self.known if not defining}
         self.decisions.discards = [
             (repos, operation, moves, not any(body.id in called for body in definition))
             for repos, operation, moves, definition in self.decisions.discards
@@ -2381,7 +2380,7 @@ class Shell:
             if None in words:
                 self.call_any(words_seen)
             return
-        while name == "builtin" and args and args[0] is not None:
+        while name in {"builtin", "--"} and args and args[0] is not None:
             name, args = args[0], args[1:]
         before, prefixed = self.at, len(words) > len(args) + 1
         if name in self.functions:
@@ -2389,8 +2388,11 @@ class Shell:
             if prefixed:
                 # `env go` and `nohup go` find no function.
                 self.at, self.failed = self.at | before, self.failed | before
-        elif name in {"exit", "return", "break", "continue"} and not prefixed:
+        elif name in {"exit", "return", "break", "continue"}:
             self.leave(name, args)
+            if prefixed:
+                # `env exit` leaves nothing, `builtin exit` does.
+                self.at = before
         base = posixpath.basename(name)
         self.prod_assignments(assignments, words, base, args)
         if base == "gcloud" and any(a in {"auth", "config"} for a in args):
@@ -2476,7 +2478,7 @@ class Shell:
     def call(self, name, words_seen):
         """Read a function's body from where it is called."""
         body, data = self.functions[name]
-        key = body.id, self.at, bool(self.defining), bool(self.traps)
+        key = body.id, self.at, bool(self.defining), bool(self.traps), len(self.created)
         if key not in self.known:
             # A call of itself from the same places adds nothing.
             self.known[key] = self.at, self.at, frozenset(), body
@@ -5447,7 +5449,9 @@ def gcloud_facts(words, assignments, cwd=None):
         every = read[0] + read[1]
         if not flags_closed(every):
             return "hard", None
-        if cwd is None and PERMIT_RELATIVE_FILE.search("\n".join(every)):
+        if cwd is None and (
+            PERMIT_RELATIVE_FILE.search("\n".join(every)) or PERMIT_RELATIVE_INPUT.search(source)
+        ):
             return "hard", None
         count = sum(1 for w in every if w == "--project" or w.startswith("--project="))
         project = None
@@ -5529,8 +5533,8 @@ def settle_cloud(decisions, command, values, reliable=True):
         "cloudsdk_" in command.lower()
         or decisions.identity
         or GCLOUD_DEFINITION.search(command)
-        # The words too: `shop-pr'od'` spells the value only without its quotes.
-        or any(prod_hit(text, values) for text in (command, "\n".join(decisions.words)))
+        # `shop-pr'od'` spells the value only without its quotes.
+        or any(prod_hit(text, values) for text in (command, PERMIT_QUOTES.sub("", command)))
     ):
         return
     permits, notes = read_permits(time_now())

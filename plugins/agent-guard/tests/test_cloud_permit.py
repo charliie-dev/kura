@@ -961,7 +961,8 @@ class Round5(Permit):
         self.asks(f"gcloud compute instances create vm-pr\"od\" --project {DEV}", SEEN)
         add = f"gcloud secrets versions add s1 --project {DEV} --data-file=-"
         self.passes(f"printf %s value | {add}")
-        self.asks(f"printf %s pr'od' | {add}", "gcloud add changes")
+        for word in ("pr'od'", "pr$'od'", "pr'od'\"$X\"", "pr\\od"):
+            self.asks(f"printf %s {word} | {add}", "gcloud add changes")
 
     def test_a_relative_file_from_an_unknown_directory_asks(self):
         self.permit()
@@ -973,6 +974,9 @@ class Round5(Permit):
                 self.asks(f"{move} {command}", "changes cloud or account state")
             self.passes(f"cd /tmp && {command}")
         self.passes(f'cd "$X" && {add}=/tmp/value')
+        self.passes(f'cd "$X" && {add}=- < /tmp/value')
+        self.asks(f'cd "$X" && {add}=- < id_rsa', "changes cloud or account state")
+        self.passes(f"cd /tmp && {add}=- < id_rsa")
         self.passes(f'cd "$X" && echo v | {add}=-')
 
     def test_the_dialog_judges_the_name_the_file_gets(self):

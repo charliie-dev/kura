@@ -254,6 +254,8 @@ class Unseen(Base):
         self.saved("go() { cd @B; }; nohup go || git reset --hard", "A")
         self.saved("go() { cd @B; }; xargs go < a.txt; git reset --hard", "A")
         self.saved("env exit; git reset --hard", "A")
+        self.saved("go() { builtin return; cd @B; }; go; git reset --hard", "AB")
+        self.saved("builtin -- cd @B; git reset --hard", "B")
         self.saved("command cd @B || git reset --hard", "A")
         self.saved("mise x -- cd @B; git reset --hard", "A")
         self.saved("go() { git reset --hard && cd @B && go; }; go", "AB")
@@ -269,6 +271,9 @@ class Unseen(Base):
         # One defined in a child shell ends with it.
         self.saved("(f() { cd @B; }; f); f; git reset --hard", "A")
         self.saved("go() { cd @B; }; bash -c 'go; git reset --hard'", "A")
+        self.saved("bash() { [ -f nofile ] && cd @B; }; bash || git reset --hard", "A")
+        # Read again once the call has made a directory.
+        self.saved("go() { cd sub || git reset --hard; }; go; cd @A; rm -r sub; mkdir sub; go", "A")
         # Called over and over, each body is read once per place.
         calls = "; ".join(["f"] * 60)
         nested = "".join(f"{n}() {{ {'; '.join([m] * 60)}; }}; " for n, m in (("e", "true"), ("d", "e"), ("c", "d"), ("f", "c")))
@@ -279,6 +284,7 @@ class Unseen(Base):
         self.saved("git diff --name-only | xargs git checkout --", "A")
         self.saved("ls | xargs -n 1 echo", "")
         self.saved("git ls-files -m | xargs git checkout", "A")
+        self.saved('xargs "$OPTS" -n 1 git checkout -- < list', "A")
         self.saved('echo "$(cd @B && git log -1)"; git reset --hard', "A")
         self.saved('cd "$(git reset --hard; pwd)"', "A")
         self.saved("for f in $(git reset --hard); do true; done", "A")
@@ -287,6 +293,8 @@ class Unseen(Base):
         for body in ("cd @B; make || exit 1; cd @A", "for d in 1; do cd @B; make || exit 1; cd @A; done"):
             self.saved(f"build() {{ {body}; }}; build; trap 'git reset --hard' EXIT; build", "AB")
         self.saved("undo() { git checkout -- .; }; trap undo EXIT; cd @B; true", "AB")
+        other = "export GIT_DIR=@B/.git GIT_WORK_TREE=@B"
+        self.saved(f"trap 'git reset --hard' EXIT; {other}; exit 0", "", "ask")
         for code in ("({} cd @B)", "{{ {} cd @B; }} | cat", "{{ {} cd @B; }} &"):
             self.saved(code.format("trap 'git reset --hard' EXIT;"), "AB")
         self.saved("(undo() { git reset --hard; }; trap undo EXIT; cd @B)", "AB")
