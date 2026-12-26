@@ -107,6 +107,9 @@ class Sandbox(Fixture):
         "git tag v1 && git push --tags",
         "git clone u d && ls d",
         "git ls-remote u <<'EOF'\nx\nEOF",
+        "git push <<EOF origin main\nx\nEOF",
+        "bash <<EOF | tee log\ngit pull\nEOF",
+        "cat <<EOF | tee log\n$(git ls-remote u HEAD)\nEOF",
         "# note\ngit push",
     )
 
@@ -119,6 +122,8 @@ class Sandbox(Fixture):
             [
                 "git push",
                 "git push -u origin feat 2>&1",
+                "git tag -a v1 -m \"$(cat <<'EOF' | fmt\nnotes\nEOF\n)\"",
+                "git fetch origin \"$(time { echo main; })\"",
                 "GIT_TERMINAL_PROMPT=0 git fetch -q origin",
                 "git fetch -q origin > fetch.log",
                 "git -C /Users/x/repo push -u origin feat",
