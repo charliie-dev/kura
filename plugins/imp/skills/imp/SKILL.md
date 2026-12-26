@@ -128,14 +128,20 @@ its own command; on a non-zero exit stop and show stderr (route checker errors a
 3. `mise run imp:check --base FETCH_HEAD`.
 4. `git log --format='%h %s' FETCH_HEAD..HEAD` and
    `git diff --name-only FETCH_HEAD...HEAD -- docs/contract/`.
+5. `mise run imp:obligations --base FETCH_HEAD` lists the text this PR removes from (-) and adds
+   to (+) the Contracts. No other check reads it: a Contract can ask for less and keep its tests.
+   ⏎ marks a line break that can matter. Words that are both removed and added in a file moved, or
+   got other line breaks: compare the brackets above them, since another place can mean less.
 
 Then present each item and ask the author to confirm it, one at a time:
 
-1. Every Contract changed in this PR with its `tests`: is the obligation met?
-2. When `approvals` is above 0: has any Contract changed since the first approval? Each such
+1. The output of step 5: show it as printed (a long one by file) and say which lines ask for less
+   than before or make an exception to another obligation. Does the author want each of them?
+2. Every Contract changed in this PR with its `tests`: is the obligation met?
+3. When `approvals` is above 0: has any Contract changed since the first approval? Each such
    change must be written up in the PR body.
-3. Does the PR body say what a reviewer must look at and which Contracts changed?
-4. For each `fix:` commit: does the PR add or change a Contract, with a test that reproduces
+4. Does the PR body say what a reviewer must look at and which Contracts changed?
+5. For each `fix:` commit: does the PR add or change a Contract, with a test that reproduces
    the bug?
 
 ## run
