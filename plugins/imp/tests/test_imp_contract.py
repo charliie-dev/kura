@@ -209,6 +209,77 @@ class HookTest(unittest.TestCase):
         self.assertEqual(verify["argv"][3:], ["c1"])  # c0 has no tests: never asked for
         self.assertEqual(verify["cwd"], str(self.repo))
 
+    def many(self, count, first="x" * 90):
+        many = [{**C1, "id": f"number-{i}", "title": "x" * 90} for i in range(count)]
+        many[0]["title"] = first
+        ids = [c["id"] for c in many]
+        self.spec(
+            {
+                "imp:covers": {"stdout": json.dumps(many)},
+                "imp:check": {},
+                "imp:verify": missing(*ids),
+            }
+        )
+        return ids
+
+    def named(self, text, ids):
+        self.assertLess(len(text), 10000)
+        self.assertNotIn("…", text)
+        words = text.replace("`", " ").split()
+        return [i for i in ids if i in words]
+
+    def preflight(self, path):
+        out = self.edit("preflight", path)
+        return out["hookSpecificOutput"]["additionalContext"] if out else ""
+
+    def test_a_long_list_names_every_contract(self):
+        # One title that does not fit must not take the full line of the others.
+        ids = self.many(80, first="y" * 6000)
+        source = self.repo / "src" / "a.py"
+        context = self.preflight(source)
+        self.assertEqual(self.named(context, ids), ids)
+        self.assertIn("`number-1`（docs/contract/c1.md）", context)
+        self.assertIn(f"repo：{self.repo}", context)
+        self.edit("pending", source)
+        reason = self.stop()["reason"]
+        self.assertEqual(self.named(reason, ids), ids)
+        self.assertIn(str(self.repo), reason)
+        self.assertIn("跑到全過再結束", reason)
+        self.assertEqual(self.preflight(source), "")
+
+    def test_contracts_that_do_not_fit_come_with_the_next_edit(self):
+        ids = self.many(1500)
+        source = self.repo / "src" / "a.py"
+        seen = []
+        for _ in range(5):
+            seen += self.named(self.preflight(source), ids)
+        self.assertEqual(sorted(seen), sorted(ids))
+        self.edit("pending", source)
+        reason = self.stop()["reason"]
+        self.named(reason, ids)
+        self.assertIn("份放不下", reason)
+        self.assertIn("跑到全過再結束", reason)
+
+    def test_two_repositories_share_the_message(self):
+        inner = self.repo / "inner"
+        (inner / "docs" / "contract").mkdir(parents=True)
+        (inner / ".imp.toml").write_text("approvals = 0\n")
+        (inner / "docs" / "contract" / "c1.md").write_text(
+            "---\nid: c1\ncovers: [src/**]\n---\n"
+        )
+        (inner / "src").mkdir()
+        ids = self.many(80)
+        source = inner / "src" / "a.py"
+        context = self.preflight(source)
+        self.assertEqual(self.named(context, ids), ids)
+        self.edit("pending", source)
+        reason = self.stop()["reason"]
+        for text in (context, reason):
+            sections = text.split(str(self.repo))
+            self.assertIn(str(inner), text)
+            self.assertGreater(len(sections), 2)
+            self.assertEqual(text.count("number-79"), 2)
+
     def test_pending_without_preflight_still_records(self):
         self.spec(
             {"imp:covers": {"stdout": json.dumps([C1])}, "imp:verify": missing("c1")}

@@ -1,5 +1,5 @@
 name = "imp"
-version = "0.1.3"
+version = "0.1.4"
 description = "Contract-first PR flow for repositories checked by charliie-dev/meta: imp and contract-review skills, Contract reminders and Stop receipt gate, and a permit gate against loosening Contracts"
 category = "development"
 keywords = ["contract", "pr", "workflow", "hook", "skill"]
