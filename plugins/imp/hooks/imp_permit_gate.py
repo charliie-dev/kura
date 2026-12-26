@@ -10,7 +10,8 @@ repo 與目標檔、30 分鐘內有效、用一次就作廢的 permit，否則 d
   由使用者事前簽發的 permit，不從待改內容、commit message 或 prompt 反解。判不出來一律 deny。
 - 明文不承諾：
   1. 只看 Write / Edit / MultiEdit；用 Bash（rm、sed -i、git checkout、python）改或刪 Contract 不攔。
-  2. permit 是使用者同意這一次放寬，不證明修改內容正確，也不檢查 Contract 內文是否被改弱。
+  2. permit 是使用者同意這一次放寬，不證明修改內容正確，也不檢查 Contract 內文是否被改弱
+     （合併前由 imp skill 的 confirm 以 imp:obligations 列出，交給使用者看）。
   3. agent 可以向使用者要 permit；給不給是使用者的判斷，gate 只保證沒有 permit 就過不去。
   4. 第一次在 repo 加 .imp.toml 或新 Contract 不算放寬（沒有舊內容可比）。
   5. 目標以檔案身分（dev/inode）認：從被改路徑的真實路徑與字面路徑往上找，每個有 .imp.toml
