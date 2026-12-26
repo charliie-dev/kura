@@ -209,7 +209,8 @@ class Unseen(Base):
 
     def test_the_directories_of_a_repository_share_a_snapshot(self):
         self.saved("[ -f nofile ] && cd sub; git reset --hard", "A")
-        self.assertEqual((self.root / "state/agent-guard/snapshots.log").read_text().count("\n"), 1)
+        self.saved("mkdir new; cd new; git reset --hard", "A")
+        self.assertEqual((self.root / "state/agent-guard/snapshots.log").read_text().count("\n"), 2)
         # A link leads to where it points.
         (self.b / "sub").mkdir()
         (self.a / "link").symlink_to(self.b / "sub")

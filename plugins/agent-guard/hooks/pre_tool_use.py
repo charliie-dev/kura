@@ -185,12 +185,13 @@ that changes settings or a policy; no text holds `://`, pkg.dev/, gcr.io/, allUs
 organizations/, folders/, billingAccounts/ or namespaces/ starts a path (`/var/folders/x`
 passes), no part of a word split at `= , :` is a credential path or a switch (a relative part
 is joined to the tracked directory; with it unknown, neither a part that looks like a path nor a
-relative file in a flag's value is trusted), `projects/` is followed only by the permitted id, and exactly one word is `--project`
-or starts with `--project=`, giving an id a live permit lists; (G4) no prod target value matches
-the call's text or its words without their quotes (a value without glob characters as a
-case-insensitive substring bounded by non-alphanumerics, a glob against every run of
-`[A-Za-z0-9._-]` and its parts split on `- _ .`). Anything that opens a resource to the internet or changes who may use it stays
-uncovered. Any other ask in the call keeps the whole dialog. With a live permit a gcloud call
+relative file in a flag's value is trusted), `projects/` is followed only by the permitted id, and
+exactly one word is `--project` or starts with `--project=`, giving an id a live permit lists; (G4)
+no prod target value matches the call's text or its words without their quotes (a value without
+glob characters as a case-insensitive substring bounded by non-alphanumerics, a glob against every
+run of `[A-Za-z0-9._-]` and its parts split on `- _ .`). Anything that opens a resource to the
+internet or changes who may use it stays uncovered. Any other ask in the call keeps the whole
+dialog. With a live permit a gcloud call
 whose only failures are words known only at run time, words after a redirect or a --project that
 is missing, repeated or not literal (its path in the table, nothing hitting G3 or G4) is denied
 with an instruction to write every value literally, put redirects last and resend (the message
@@ -5031,9 +5032,9 @@ def work_tree(path):
     return path
 
 
-def snapshot(repo, operation, stamp, moves=False, command="", fresh=False):
+def snapshot(repo, operation, stamp, moves=False, command=""):
     """Keep what a discard in repo loses. None once that is safe, else (whether git finds no work
-    tree there, so that nothing is lost, and why nothing was kept). fresh: made in this call."""
+    tree there, so that nothing is lost, and why nothing was kept)."""
 
     def git(*args, env=None):
         return subprocess.run(
@@ -5046,7 +5047,7 @@ def snapshot(repo, operation, stamp, moves=False, command="", fresh=False):
         )
 
     if not os.path.isdir(repo):
-        return None if fresh else (
+        return (
             True,
             f"{repo} does not exist, so where git {operation} runs is unknown and "
             "nothing was snapshotted",
@@ -5054,7 +5055,7 @@ def snapshot(repo, operation, stamp, moves=False, command="", fresh=False):
     if git("rev-parse", "--is-inside-work-tree").returncode != 0:
         # Either the tracked directory is wrong or git will fail anyway; asking is
         # cheap, a discard without a snapshot is not.
-        return None if fresh else (
+        return (
             True,
             f"{repo} is not a git work tree, so nothing was snapshotted before "
             f"git {operation}",
@@ -6094,13 +6095,15 @@ def analyse(payload, decisions):
             repos, problems = set(), [(False, unknown)]
         for repo, fresh in sorted(repos):
             # The directories of a repository share a snapshot.
-            key = work_tree(repo), operation, moves, fresh
+            key = work_tree(repo), operation, moves
             if key not in kept:
                 # A ref name for each, so that no snapshot of the call overwrites another one: the
                 # worktrees of a repository share its refs, and a dropped stash would be lost.
                 name = f"{stamp}-{len(kept)}"
-                kept[key] = snapshot(repo, operation, name, moves, command, fresh)
-            problems += filter(None, [kept[key]])
+                kept[key] = snapshot(repo, operation, name, moves, command)
+            # A directory that the call makes has nothing to lose.
+            if kept[key] and not (fresh and kept[key][0]):
+                problems.append(kept[key])
         # git loses nothing where it finds no work tree, so that is only worth asking about when it
         # is so in every place: then the hook may look in the wrong ones.
         if len(problems) < len(repos) or not all(nowhere for nowhere, _ in problems):
