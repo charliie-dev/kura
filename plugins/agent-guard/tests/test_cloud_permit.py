@@ -321,7 +321,6 @@ class Redirects(Permit):
             ">/dev/null --account a@example.invalid",
             "2>&1 --impersonate-service-account sa@x.iam.example.invalid",
             "2>&1 --zone projects/acme-main/zones/z",
-            "2>/dev/null --zone $Z",
             "<<'EOF' --account a@example.invalid\nbody\nEOF",
         ):
             for front, back in self.BEHIND:
@@ -332,6 +331,7 @@ class Redirects(Permit):
         for front, back in self.BEHIND:
             self.denies(f"{front}{DELETE} 2>&1 --zone z1{back}")
             self.denies(f"{front}{DELETE} 2>&1 --project acme-main{back}")
+            self.denies(f"{front}{DELETE} 2>/dev/null --zone $Z{back}")
         self.denies(f"{DELETE} <<'EOF' --project acme-main\nbody\nEOF")
         self.denies(f"cd /tmp && {DELETE} <<-EOF --zone z\nbody\nEOF")
         self.denies(f"{OK} <<< y --zone z1")
@@ -955,6 +955,37 @@ class Round5(Permit):
         self.denies(f"gcloud secrets versions add s1 --project {DEV} --data-file=${{HOME}}/app/secret.txt")
         self.asks(f"gcloud secrets versions add s1 --project {DEV} --data-file=\"$HOME/.aws/credentials\"")
 
+    def test_a_production_value_in_two_pieces_asks(self):
+        self.permit(projects=("shop-prod", DEV))
+        self.asks("gcloud compute instances create vm1 --project shop-pr'od'", SEEN)
+        self.asks(f"gcloud compute instances create vm-pr\"od\" --project {DEV}", SEEN)
+        add = f"gcloud secrets versions add s1 --project {DEV} --data-file=-"
+        self.passes(f"printf %s value | {add}")
+        for word in ("pr'od'", "pr$'od'", "pr'od'\"$X\"", "pr\\od"):
+            self.asks(f"printf %s {word} | {add}", "gcloud add changes")
+
+    def test_a_relative_file_from_an_unknown_directory_asks(self):
+        self.permit()
+        add = f"gcloud secrets versions add s1 --project {DEV} --data-file"
+        pool = "--issuer-pool p1 --issuer-location us-central1"
+        csr = f"gcloud privateca certificates create c1 {pool} --project {DEV} --csr"
+        for command in (f"{add}=id_rsa", f"{add} id_rsa", f"{add}='~id_rsa'", f"{csr}=id_rsa"):
+            for move in ('cd "$X" &&', '[ -d "$X" ] && cd "$X";'):
+                self.asks(f"{move} {command}", "changes cloud or account state")
+            self.passes(f"cd /tmp && {command}")
+        self.passes(f'cd "$X" && {add}=/tmp/value')
+        self.passes(f'cd "$X" && {add}=- < /tmp/value')
+        self.asks(f'cd "$X" && {add}=- < id_rsa', "changes cloud or account state")
+        self.passes(f"cd /tmp && {add}=- < id_rsa")
+        self.passes(f'cd "$X" && echo v | {add}=-')
+
+    def test_the_dialog_judges_the_name_the_file_gets(self):
+        body = json.dumps({"tool": "gcloud", "projects": [DEV], "expires": iso()})
+        written = {"file_path": f"{self.permits}/dev.json/.", "content": body}
+        payload = {"tool_name": "Write", "cwd": str(self.root), "tool_input": written}
+        reason = json.loads(self.hook(payload))["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn(f"gcloud changes in {DEV} pass", reason)
+
 
 def run_parser(hook):
     import tree_sitter_bash
@@ -1149,6 +1180,14 @@ class Directory(Permit):
         self.passes(OK)
         payload["tool_name"] = "Edit"
         self.assertEqual(json.loads(self.hook(payload))["hookSpecificOutput"]["permissionDecision"], "ask")
+
+    def test_a_link_with_capitals_in_its_name_is_followed(self):
+        # Only a file system that tells case apart shows the difference.
+        (self.root / "moved").mkdir()
+        (self.root / "Linked").symlink_to(self.root / "moved")
+        env = {"XDG_STATE_HOME": str(self.root / "Linked")}
+        touch = f"touch {self.root}/moved/agent-hooks/x.disabled"
+        self.assertEqual(self.decision(touch, extra_env=env), "ask")
 
     def test_only_paths_inside_the_directory_get_the_permit_dialog(self):
         elsewhere = self.root / "elsewhere" / "agent-guard-permits"

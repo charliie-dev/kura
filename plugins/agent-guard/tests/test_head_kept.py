@@ -113,6 +113,12 @@ class HeadIsKept(Base):
         self.assertIsNone(self.decision(command, cwd=repo))
         self.assertTrue(self.reachable(repo, first) and self.reachable(repo, second))
 
+    def test_an_earlier_discard_does_not_stand_in_for_one_that_moves_a_branch(self):
+        repo, default, before, unpushed = self.stale_branch("twice")
+        command = f"git reset --hard && git checkout {default} && git reset --hard {before}"
+        self.assertIsNone(self.decision(command, cwd=repo))
+        self.assertTrue(self.reachable(repo, unpushed))
+
     def test_reset_of_another_existing_branch_keeps_its_commits(self):
         serial = 0
         for dirty in (False, True):
