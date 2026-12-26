@@ -260,6 +260,24 @@ class HookTest(unittest.TestCase):
         self.assertIn("份放不下", reason)
         self.assertIn("跑到全過再結束", reason)
 
+    def test_repositories_with_long_paths_never_lose_an_id(self):
+        ids = self.many(3)
+        root = self.repo
+        for depth in range(4):
+            root = root.joinpath(*[f"{depth}{'d' * 180}"] * 1)
+            (root / "docs" / "contract").mkdir(parents=True)
+            (root / ".imp.toml").write_text("approvals = 0\n")
+            (root / "docs" / "contract" / "c1.md").write_text(
+                "---\nid: c1\ncovers: [src/**]\n---\n"
+            )
+        source = root / "a.py"
+        seen = 0
+        for _ in range(6):
+            context = self.preflight(source)
+            self.named(context, ids)
+            seen += context.count("`number-2`")
+        self.assertEqual(seen, 5)
+
     def test_two_repositories_share_the_message(self):
         inner = self.repo / "inner"
         (inner / "docs" / "contract").mkdir(parents=True)
