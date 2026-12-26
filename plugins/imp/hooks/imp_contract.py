@@ -5,7 +5,7 @@
 的 imp:covers、imp:check、imp:verify 判定（經 repo 的 mise task include 呼叫），本檔不重做。
 
 - preflight（PreToolUse Write/Edit/MultiEdit/NotebookEdit）：改到某份 Contract `covers` 的檔，
-  每個 session 每份 Contract 注入一次提醒（id、標題、tests、要跑的指令）。不擋。
+  每個 session 每份 Contract 注入一次提醒（id、標題、tests、要跑的指令；份數多時只列 id）。不擋。
 - pending（PostToolUse 同上）：把該 Contract 記入本 session 待驗清單。改的是
   docs/contract/*.md 或 .imp.toml 時當場跑 imp:check，失敗就以 decision=block 把錯誤回給 agent。
   Contract 通過 imp:check 且 frontmatter 跟本 session 上次不同時，再跑 imp:blast（sem 找 covers
@@ -115,6 +115,54 @@ def clean(text: str, limit: int = 2000) -> str:
     """去掉控制字元與雙向文字，並截斷：Contract 標題、imp 錯誤訊息都會被塞進給 agent 的訊息。"""
     text = _CONTROL_RE.sub("", text)
     return text if len(text) <= limit else text[:limit] + "…"
+
+
+def fit(entries: list[tuple[str, str]], limit: int) -> tuple[str, list[str]]:
+    """entries 是 (id, 整行)。回傳不超過 limit 字的清單，以及清單裡真的有列出的 id。
+
+    整行最多用掉一半，放不下的改列 id；連 id 都放不下的只報數量，由呼叫端決定下次再列。"""
+    lines, short, shown = [], [], []
+    left = limit // 2
+    for cid, line in entries:
+        if len(line) < left:
+            left -= len(line) + 1
+            lines.append(line)
+            shown.append(cid)
+        else:
+            short.append(cid)
+    left += limit - limit // 2 - 80  # 80：下面兩行的固定文字
+    listed = []
+    for cid in short:
+        if len(cid) + 3 < left:
+            left -= len(cid) + 3
+            listed.append(cid)
+    if listed:
+        ids = " ".join(f"`{cid}`" for cid in listed)
+        lines.append(f"- 另外 {len(listed)} 份只列 id：{ids}")
+    if len(listed) < len(short):
+        lines.append(f"- 還有 {len(short) - len(listed)} 份放不下，下次再列")
+    return "\n".join(lines), shown + listed
+
+
+def sections(
+    groups: list[tuple[str, list[tuple[str, str]]]], label: str, limit: int = 9000
+) -> tuple[str, dict[str, list[str]]]:
+    """每個 repo 一段（label 後接 repo 路徑），總長不超過 limit；放不下的 repo 整段留到下次。"""
+    parts, shown, skipped = [], {}, 0
+    left = limit - 60  # 60：下面那行的固定文字
+    share = left // max(len(groups), 1)
+    for root, entries in groups:
+        head = f"{label}{root}\n"
+        text, ids = fit(entries, share - len(head) - 1)
+        if not ids or len(head) + len(text) + 1 > left:
+            skipped += 1
+            continue
+        left -= len(head) + len(text) + 1
+        parts.append(head + text)
+        shown[root] = ids
+    if skipped:
+        parts.append(f"（還有 {skipped} 個 repo 的 Contract 放不下，下次再列）")
+    return "\n".join(parts), shown
 
 
 def _git_boundary(d: Path) -> bool:
@@ -336,42 +384,48 @@ def _covering(root: Path, path: str) -> list[dict] | None:
 
 def preflight(payload: dict, session: str) -> dict | None:
     path = _edited_path(payload)
-    sections = []
-    for root in imp_roots(path) if path else []:
-        contracts = _covering(root, path)
-        if contracts is None:
-            continue
-        with session_state(session) as st:
+    # 先問完每個 repo 再記錄：後面的 repo 出錯時，前面的不會只留下「已提醒」卻沒有訊息。
+    found = [
+        (root, contracts)
+        for root in (imp_roots(path) if path else [])
+        if (contracts := _covering(root, path)) is not None
+    ]
+    groups = []
+    with session_state(session) as st:
+        for root, contracts in found:
             # 空結果也快取，PostToolUse 就不必再問一次 mise。
             st["covers"][f"{root}\t{os.path.realpath(path)}"] = {
                 "root": str(root),
                 "contracts": contracts,
             }
-            fresh = [c for c in contracts if f"{root}\t{c['id']}" not in st["reminded"]]
-            st["reminded"] += [f"{root}\t{c['id']}" for c in fresh]
-        lines = []
-        for c in fresh:
-            tests = ", ".join(map(str, c.get("tests") or []))
-            tail = (
-                f"tests：{tests} → 收工前在 repo 根目錄跑 `mise run imp:run {c['id']}`"
-                if tests
-                else "沒有 tests，只靠 review 守住"
-            )
-            lines.append(
-                f"- `{c['id']}`（{c.get('path', '')}）：{c.get('title', '')}；{tail}"
-            )
-        if lines:
-            sections.append("\n".join(lines) + f"\nrepo：{root}")
-    if not sections:
+            entries = []
+            for c in contracts:
+                if f"{root}\t{c['id']}" in st["reminded"]:
+                    continue
+                tests = ", ".join(map(str, c.get("tests") or []))
+                tail = (
+                    f"tests：{tests} → 收工前在 repo 根目錄跑 `mise run imp:run {c['id']}`"
+                    if tests
+                    else "沒有 tests，只靠 review 守住"
+                )
+                line = f"- `{c['id']}`（{c.get('path', '')}）：{c.get('title', '')}；{tail}"
+                entries.append((c["id"], line))
+            if entries:
+                groups.append((str(root), entries))
+        text, shown = sections(groups, "repo：")
+        st["reminded"] += [
+            f"{root}\t{cid}" for root, ids in shown.items() for cid in ids
+        ]
+    if not groups:
         return None
-    text = (
-        "imp-contract：這次要改的檔受下列 Contract 管。改動不能違反 Contract；若要改 Contract 本身，"
-        "先跟使用者確認。\n" + "\n".join(sections)
-    )
     return {
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
-            "additionalContext": clean(text),
+            "additionalContext": clean(
+                "imp-contract：這次要改的檔受下列 Contract 管。改動不能違反 Contract；若要改 Contract 本身，"
+                "先跟使用者確認。\n" + text,
+                9500,
+            ),
         }
     }
 
@@ -619,17 +673,18 @@ def stop(payload: dict, session: str) -> dict | None:
                 )
             }
         st["stop"] = {"fp": fp, "same": same, "total": total}
-    lines = [
-        f"- `{m['id']}`（{m.get('reason', '')}）→ 在 {m['root']} 執行 `{m.get('command', '')}`"
-        for m in missing
-    ]
+    by_root: dict[str, list[tuple[str, str]]] = {}
+    for m in missing:
+        line = f"- `{m['id']}`（{m.get('reason', '')}）→ `{m.get('command', '')}`"
+        by_root.setdefault(m["root"], []).append((m["id"], line))
+    text, _ = sections(list(by_root.items()), "repo（在這裡執行）：")
     reason = (
         "imp-contract：這個 session 改過受 Contract 管的檔案，下列 Contract 還沒有有效的測試收據：\n"
-        + "\n".join(lines)
+        + text
         + "\n跑到全過再結束；失敗就修好再跑。確定無法執行（例如需要使用者登入或網路）時，"
         "向使用者說明原因後結束。" + f"\n（第 {total} 次，同一組缺漏第 {same} 次）"
     )
-    return {"decision": "block", "reason": clean(reason, 4000)}
+    return {"decision": "block", "reason": clean(reason, 9500)}
 
 
 MODES = {"preflight": preflight, "pending": pending, "stop": stop}
