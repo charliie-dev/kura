@@ -57,7 +57,8 @@ a hook's reason only when no ask rule matches too): sudo as any word of a comman
 case-insensitively, also behind xargs, find -exec, env -S, noglob or `exec -a`, and so do su
 and `osascript … with administrator privileges` (see Shell.privilege; `command -v sudo`,
 which, echo and read tools that only mention it pass). Read of a credential path
-(CREDENTIAL_PATHS minus CREDENTIAL_EXCEPTIONS) asks, and so does a Grep whose search root
+(CREDENTIAL_PATHS minus CREDENTIAL_EXCEPTIONS) asks, so does the target of an input redirect
+(`cat < ~/.aws/credentials`, also on a group, a loop or a redirect with no command), and so does a Grep whose search root
 is inside one or above an existing one, or a Glob whose fixed prefix is inside one (see
 credential_read). Paths compare lexically, as realpath and without the
 /System/Volumes/Data firmlink, case-folded; human-controlled switch writes get the same
@@ -142,6 +143,81 @@ keeps the check. A secret-reading form (`sops decrypt`) given --help plus bare w
 (`sops decrypt --help`) passes; --version or -V does not (`sops decrypt FILE --version`
 still reads FILE), nor does any other flag, a run-time word or an operand with a dot or
 slash. The macOS `security` keychain reads get no such exception.
+
+Cloud permit: a JSON file in <state>/agent-hooks/agent-guard-permits/ (PERMITS) lets `gcloud`
+changes in named non-production projects pass for a few hours: {"tool": "gcloud", "projects":
+[ids], "expires": ISO-8601 with offset, "note": text}. The authorisation is a write the owner
+approved: a Write, Edit or MultiEdit there asks (the dialog names the projects and the
+effective end time; for an Edit it says the window restarts), any Bash call whose text holds
+`agent-guard-permits` asks (case-insensitive, no read-only exception; the permit dialog is
+for paths that really lie inside the directory, as given or resolved), and the whole
+agent-hooks directory above it is a switch directory, compared as given and with symlinks
+resolved on both sides, also when XDG_STATE_HOME moves it. A Bash write whose target is built
+at run time is not seen unless the call names the directory (deliberate evasion otherwise).
+A permit counts only while mtime <= now < min(expires, mtime + 8 h) (the cap is fixed), and
+only when the file is a regular file opened without following a link, link count 1, owned by
+the effective uid, not group/world writable, at most 16 KiB, in a directory with the same
+ownership and mode that is not a symlink, with exactly those keys, 1 to 16 project ids and an
+aware `expires`; at most 32 files are read; any problem, and a relative PERMITS, means no
+permit (the call asks as before). A file ignored for owner, mode or link-count reasons is
+named in the cloud ask. The directory is read only for a call that has a gcloud cloud ask.
+
+Coverage is closed: a Claude Code Bash call passes when every ask it raised is a gcloud cloud
+ask that is covered. A gcloud command is covered only when (G1) the hook has read all of it: a
+strict lexer (gcloud_read) starts at the command's first byte and runs over the call's text by
+the shell's rule to the command's real end (an unquoted `;`, `|`, `&` that is no redirect, `)`,
+comment, newline or the end), whatever the parser hung a redirect on, and finds nothing but plain
+words (letters, digits and `_@%+=:,./^-`, single-quoted runs of any characters, double-quoted runs
+without $, backtick or backslash), blanks or a backslash-newline between words, and redirects
+(`>`, `>>`, `2>&1`, `&>`, `< file`, `<<< 'text'`, `<<WORD`); its words equal the parser's, the
+command word is exactly `gcloud` (no assignment prefix, no wrapper, no path), no word is `--`
+(quoted or not), the call holds neither CLOUDSDK_ nor a definition or alias of gcloud, and no
+gcloud command of the call has the word `auth` or `config`; a word after a redirect is read as part of the command and checked like the rest, but
+it keeps the command from being covered (the agent is told to put redirects last);
+(G2) before the command path only --project, --quiet, -q, --format and --verbosity appear, then
+an optional alpha or beta and a path and verb from PERMIT_TABLE, each row checked against the GA
+gcloud SDK source (the command exists and its resource belongs to the one project --project
+names; an alpha or beta spelling that does not exist is left to gcloud to reject); (G3) every
+word that starts with `-` is -q or --name with name in PERMIT_FLAGS, a closed list (read on the
+decoded words, so `--acc'ount'` is --account); a name is on it only when no table row lets it
+open a resource to the internet, change who may use it, name another project, or take a file
+that changes settings or a policy; no text holds `://`, pkg.dev/, gcr.io/, allUsers or allAuthenticatedUsers, no
+organizations/, folders/, billingAccounts/ or namespaces/ starts a path (`/var/folders/x`
+passes), no part of a word split at `= , :` is a credential path or a switch (a relative part
+is joined to the tracked directory; with it unknown, a part that looks like a path is not
+trusted), `projects/` is followed only by the permitted id, and exactly one word is `--project`
+or starts with `--project=`, giving an id a live permit lists; (G4) no prod target value matches
+the call's text (a value without glob characters as a case-insensitive substring bounded by
+non-alphanumerics, a glob against every run of `[A-Za-z0-9._-]` and its parts split on
+`- _ .`). Anything that opens a resource to the internet or changes who may use it stays
+uncovered. Any other ask in the call keeps the whole dialog. With a live permit a gcloud call
+whose only failures are words known only at run time, words after a redirect or a --project that
+is missing, repeated or not literal (its path in the table, nothing hitting G3 or G4) is denied
+with an instruction to write every value literally, put redirects last and resend (the message
+lists the projects the live permit covers and says to keep secrets in a --...-file or a pipe),
+so a background agent is not left waiting; a word with $HOME in it counts as a run-time word
+there; anything else asks as before, and without a live permit (or under Codex, Grok Build,
+pi) nothing is denied. A live permit is not used at all when the hook did not read the whole
+call as the shell does (`_reliable_end` stops before the end of the text, or `_misread`
+holds for a node): the asks stay, nothing is denied; nor when the target list has no
+`values`. A permit file counts only when permit_verdict says so (the name ends in `.json`,
+directly in the directory, at most 16 KiB, UTF-8 without a byte order mark, the keys, projects
+and expiry, the window), and of the files only the 32 newest by mtime are read; the dialog for a
+write gives that same verdict ("will have no effect: ...") and names listed projects that
+match the production list. Each pass appends a line per covered command (permit
+file, project, command path and verb, never a flag or a value) to permits.log (refusing a
+symlink or non-regular file; a failed write changes nothing). Non-promises: a permit does not stop a new VM or service from getting a
+public address by gcloud's defaults; a value may still refer to another project's image,
+bucket or Cloud SQL connection (the changed resource is in the permitted project; only
+`projects/<id>`, URLs and --project are checked); the
+environment gcloud runs in (its account, an impersonation setting in its configuration, HOME,
+a file sourced earlier in the call) is not checked; approving the Write is consent, not proof
+the commands do what the note says; a permit is multi-use inside its window and not bound to a
+session, by the owner's choice; a command whose verb is a run-time word raises no cloud ask
+and so passes as it always did; writing a permit from another language, or rewriting a file
+through a second hard link and removing the link, is deliberate evasion, out of scope like the
+rest of this hook. Lifecycle: create = an approved Write; change = an approved Edit; revoke =
+delete the file (an asked write for the agent) or wait for expiry.
 """
 
 import time
@@ -159,6 +235,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -184,6 +261,112 @@ GIT = os.path.realpath(shutil.which("git") or "/usr/bin/git")
 STATE = os.path.join(
     os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"),
     "agent-guard",
+)
+
+# Cloud permits live in agent-hooks/agent-guard-permits under the state home; the whole
+# agent-hooks directory above them is a switch directory (human_switch), also when
+# XDG_STATE_HOME moves it away from the default SWITCH_DIRS root.
+PERMITS_ROOT = os.path.join(
+    os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "agent-hooks"
+)
+PERMITS = os.path.join(PERMITS_ROOT, "agent-guard-permits")
+PERMIT_KEYS = {"tool", "projects", "expires", "note"}
+PERMIT_PROJECT = re.compile(r"[a-z][a-z0-9-]{4,28}[a-z0-9]")
+PERMIT_MAX_FILES = 32
+PERMIT_MAX_LISTED = 4096
+PERMIT_MAX_BYTES = 16 * 1024
+PERMIT_MAX_PROJECTS = 16
+PERMIT_MAX_SECONDS = 8 * 3600
+PERMIT_DENY = (
+    "a cloud permit is active, but this gcloud command cannot be matched to it: write every "
+    "value of the gcloud command literally, including --project <id> written exactly once, "
+    "without variables, "
+    "$(...) or globs, and put redirects after the last word of the command. If a value is "
+    "only known at run time, get it first with a separate "
+    "read-only call; put a secret in a --...-file or a pipe, not in the command. The live "
+    "permit covers: {projects}. Fill in the project you actually mean to change; a project "
+    "the permit does not list is asked about as before."
+)
+# The only gcloud command paths a permit can cover: path -> verbs. Every row was checked
+# against the gcloud SDK source (surface/): the command exists and its resource belongs to
+# the one project --project names.
+PERMIT_TABLE = {
+    ("compute", "instances"): "create delete start stop reset",
+    ("compute", "instance-templates"): "create delete",
+    ("compute", "addresses"): "create delete",
+    ("compute", "networks"): "create delete",
+    ("compute", "networks", "subnets"): "create delete update",
+    ("compute", "networks", "peerings"): "delete",
+    ("compute", "ssl-policies"): "create delete update",
+    ("compute", "url-maps"): "create delete",
+    ("compute", "target-http-proxies"): "create delete",
+    ("compute", "target-https-proxies"): "create delete",
+    ("compute", "backend-services"): "create delete update",
+    ("compute", "health-checks"): "delete",
+    ("compute", "health-checks", "create"): "http https http2 tcp ssl grpc",
+    ("compute", "routers"): "create delete",
+    ("compute", "disks"): "create delete",
+    ("compute", "snapshots"): "create delete",
+    ("container", "clusters"): "create create-auto delete update resize upgrade",
+    ("container", "node-pools"): "create delete update",
+    ("sql", "instances"): "create delete patch restart",
+    ("run", "services"): "delete update",
+    ("run", "jobs"): "delete update execute",
+    ("secrets",): "create delete",
+    ("secrets", "versions"): "add disable enable destroy",
+    ("privateca", "pools"): "create delete",
+    ("privateca", "roots"): "create delete disable enable",
+    ("privateca", "subordinates"): "create delete disable enable",
+    ("privateca", "certificates"): "create",
+    ("certificate-manager", "certificates"): "create delete update",
+    ("certificate-manager", "trust-configs"): "delete update",
+    ("certificate-manager", "issuance-configs"): "create delete",
+    ("certificate-manager", "maps"): "create delete update",
+    ("certificate-manager", "maps", "entries"): "delete update",
+    ("dns", "managed-zones"): "delete update",
+    ("dns", "response-policies"): "create delete update",
+    ("dns", "response-policies", "rules"): "create delete update",
+    ("logging", "metrics"): "delete update",
+    ("logging", "buckets"): "create delete update",
+    ("monitoring", "policies"): "delete",
+    ("services",): "enable",
+    ("network-connectivity", "internal-ranges"): "create delete update",
+}
+# Flags allowed before the command path, and the ones of them that take a value.
+PERMIT_PRE_VALUES = {"--project", "--format", "--verbosity"}
+# The only flags a covered command may carry (names without the dashes; --no-x forms are
+# listed one by one), besides -q. Every other word that starts with `-` makes it hard. A name
+# stays out when in any table row it can reach the internet, change an identity, a role or an
+# access policy, or name another project, or when its value is a file that changes settings
+# or a policy.
+PERMIT_FLAGS = frozenset(
+    """project quiet format verbosity async location locations region zone global labels
+    description network subnet subnetwork subnet-mode range secondary-range
+    remove-secondary-ranges purpose role prefix-length network-tier
+    enable-private-ip-google-access cluster-secondary-range-name services-secondary-range-name
+    machine-type image-family boot-disk-size boot-disk-type no-address no-service-account
+    no-scopes num-nodes release-channel enable-secret-manager enable-secret-manager-rotation
+    secret-manager-rotation-interval database-version edition tier storage-size no-assign-ip
+    no-backup backup-start-time no-deletion-protection data-file replication-policy pool
+    ca-pool issuer-pool issuer-location issuance-config validity lifetime
+    rotation-window-percentage key-algorithm subject dns-san key-usages extended-key-usages
+    max-chain-length auto-enable csr generate-key key-output-file cert-output-file
+    certificate-file private-key-file skip-grace-period ignore-active-certificates
+    ignore-dependent-resources domains profile min-tls-version default-service url-map
+    url-map-region response-policy type ttl dns-name retention-days args
+    command memory cpu timeout tasks max-retries min-instances max-instances concurrency
+    set-env-vars update-env-vars remove-env-vars no-traffic wait
+    """.split()
+)
+# A scope named by resource, when not the tail of a longer path (/var/folders/...).
+PERMIT_SCOPE_NAME = re.compile(r"(?<![a-z0-9_/-])(?:organizations|folders|billingaccounts|namespaces)/")
+# Words that name another scope or open access, whichever flag carries them.
+PERMIT_FORBIDDEN_TEXT = (
+    "://",
+    "pkg.dev/",
+    "gcr.io/",
+    "allusers",
+    "allauthenticatedusers",
 )
 
 SHELLS = {"bash", "sh", "dash", "zsh", "ksh"}
@@ -392,6 +575,8 @@ SETTINGS_NAMES = {"settings.json", "settings.local.json"}
 SWITCH_DIRS = ["~/.local/state/agent-hooks", "~/.local/state/read-image-shrink"]
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 WRITE_REDIRECTS = {">", ">>", ">|", "&>", "&>>", "<>"}
+# Input redirects: the command reads the file as it would read a word naming it.
+READ_REDIRECTS = {"<"}
 # Any operand may be written (rm, chmod, sed -i ...); for these only the destination.
 WRITE_ANY = {
     "rm",
@@ -718,10 +903,18 @@ class Decisions:
         self.asks = []
         self.denies = []
         self.discards = []
+        # One record per gcloud cloud ask (Shell.cloud, settle_cloud).
+        self.clouds = []
+        # A gcloud command of the call has the word auth or config (it may switch identity).
+        self.identity = False
 
     def ask(self, reason):
         if reason not in self.asks:
             self.asks.append(reason)
+
+    def ask_cloud(self, reason, record):
+        self.ask(reason)
+        self.clouds.append({**record, "reason": reason})
 
     def deny(self, reason):
         if reason not in self.denies:
@@ -1197,6 +1390,8 @@ def human_switch(path):
     config = claude_dir().casefold()
     state_files = claude_state_files()
     roots = [expand_home(root).casefold() for root in SWITCH_DIRS]
+    roots.append(PERMITS_ROOT.casefold())
+    roots += [os.path.realpath(root).casefold() for root in list(roots)]
     candidates = set()
     for candidate in {path, real}:
         folded = candidate.casefold()
@@ -1261,6 +1456,8 @@ class Shell:
         self.cwd = cwd
         # Claude Code runs this call inside its sandbox (see sandboxed_claude).
         self.sandboxed = sandboxed
+        # Counts the remote scripts being walked (Remote.script): their paths are the host's.
+        self.remote = 0
         self.nesting = 0
         # Directories an earlier command in this call creates (mkdir, git clone/init,
         # git worktree add), so their absence now is expected rather than a failed cd.
@@ -1335,27 +1532,39 @@ class Shell:
             stack.extend(node.children)
         return found
 
-    def commands(self, node, data, redirects=()):
-        """Yield (words, assignments, redirect nodes) for each simple command in order."""
+    def commands(self, node, data, redirects=(), outer=None, handled=False):
+        """Yield (words, assignments, redirect nodes) for each simple command in order.
+
+        Every redirect is checked, wherever the parser hangs it: those of a command and of a
+        redirected_statement as before, any other `file_redirect` (on `$(< f)`, on a function
+        definition, ...) here. handled marks a redirect already checked by its parent."""
         kind = node.type
+        if kind == "file_redirect" and not handled:
+            self.redirect_writes("a redirect", (node,), data)
+            self.redirect_reads("a redirect", (node,), data)
         if kind == "redirected_statement":
             body = node.child_by_field_name("body")
             extra = tuple(c for c in node.named_children if c != body)
             if body is not None:
-                yield from self.commands(body, data, redirects + extra)
+                yield from self.commands(body, data, redirects + extra, node)
                 if body.type != "command":
                     # tree-sitter-bash hangs `cd x && echo > f`'s redirect on the whole
                     # list; Bash applies it to the last command, so it resolves against
                     # the directory the list ends in, which self.cwd now holds.
                     self.redirect_writes("a redirect", extra, data)
+                    self.redirect_reads("a redirect", extra, data)
             else:
                 # A bare `> f` truncates f with no command at all.
                 self.redirect_writes("a redirect", extra, data)
+                self.redirect_reads("a redirect", extra, data)
             for child in extra:
-                yield from self.commands(child, data)
+                yield from self.commands(child, data, handled=True)
             return
         if kind == "command":
             words, assignments, inner = Words(), [], []
+            words._data, words._start = data, node.start_byte
+            words._end = (outer or node).end_byte
+            words._gaps = heredoc_bodies(outer or node)
             for index, child in enumerate(node.children):
                 field = node.field_name_for_child(index)
                 if child.type == "variable_assignment":
@@ -1395,7 +1604,8 @@ class Shell:
             self.cwd, self.git_elsewhere = saved
             return
         for child in node.children:
-            yield from self.commands(child, data)
+            # `cat <<EOF > f` nests the file redirect in the heredoc's.
+            yield from self.commands(child, data, handled=handled and kind == "heredoc_redirect")
         if kind == "function_definition":
             # The body runs only if the function is called later in the call, which is
             # not tracked: a cd or export inside it makes the directory or repository
@@ -1814,9 +2024,14 @@ class Shell:
             self.redirect_writes(
                 (words[0] if words else None) or "a redirect", redirects, data
             )
+            self.redirect_reads(
+                (words[0] if words else None) or "a redirect", redirects, data
+            )
             return
         base = posixpath.basename(name)
         self.prod_assignments(assignments, words, base, args)
+        if base == "gcloud" and any(a in {"auth", "config"} for a in args):
+            self.decisions.identity = True
         if base in {"cd", "pushd"}:
             self.change_directory(args, base)
             return
@@ -1876,12 +2091,13 @@ class Shell:
         elif base == "aws":
             self.aws(args)
         elif base in CLOUD_VERB_FIRST:
-            self.cloud(base, args)
+            self.cloud(base, args, words, assignments)
         elif base == "curl":
             self.curl(args)
         if base not in {"mise"}:
             self.installers(base, args, words_seen, redirects, data)
         self.credentials(base, args)
+        self.redirect_reads(base, redirects, data)
         self.prod_arguments(base, args, words)
         # unwrap returns a suffix of words, so the arguments' tails are the same suffix.
         tails = getattr(words, "tails", [])
@@ -1896,7 +2112,7 @@ class Shell:
             return posixpath.normpath(path)
         return self.resolve(path)
 
-    def redirect_targets(self, redirects, data):
+    def redirect_targets(self, redirects, data, operators=WRITE_REDIRECTS):
         targets = []
         # `cat <<'EOF' > f` nests the file redirect inside the heredoc redirect.
         stack = list(redirects)
@@ -1911,9 +2127,19 @@ class Shell:
                 continue
             operator = next((c.type for c in redirect.children if not c.is_named), "")
             destination = redirect.child_by_field_name("destination")
-            if operator in WRITE_REDIRECTS and destination is not None:
+            if operator in operators and destination is not None:
                 targets.append(self.literal(destination, data))
         return targets
+
+    def redirect_reads(self, base, redirects, data):
+        """Ask when an input redirect names a credential path, as a word would
+        (`cat < ~/.aws/credentials`, `{ cmd; } < ~/.ssh/id_x`, `< ~/.netrc`). The script of a
+        remote host names paths on that host: no local check there."""
+        if self.remote:
+            return
+        self.credential_path(
+            base, self.redirect_targets(redirects, data, READ_REDIRECTS)
+        )
 
     def redirect_writes(self, base, redirects, data):
         self.ask_switches(base, self.redirect_targets(redirects, data))
@@ -2329,13 +2555,22 @@ class Shell:
 
     # -- H8: cloud mutations -------------------------------------------------------------
 
-    def cloud(self, base, args):
+    def cloud(self, base, args, words=(), assignments=()):
         if base == "bq" and bq_writes(args):
             self.decisions.ask("bq query may change data (not a plain SELECT/WITH)")
             return
         verb = first_verb(args)
-        if verb is not None:
-            self.decisions.ask(f"{base} {verb} changes cloud or account state")
+        if verb is None:
+            return
+        reason = f"{base} {verb} changes cloud or account state"
+        if base != "gcloud":
+            self.decisions.ask(reason)
+            return
+        state, project = gcloud_facts(words, assignments, self.cwd)
+        self.decisions.ask_cloud(
+            reason,
+            {"state": state, "project": project, "summary": gcloud_command_name(words)},
+        )
 
     def aws(self, args):
         # Read operations are a small, regular set; everything else changes state.
@@ -2638,18 +2873,20 @@ class Shell:
 
     # -- H7: credentials -------------------------------------------------------------------
 
-    def credentials(self, base, args):
-        # Case-folded and without the firmlink, like credential_read: `cat ~/.KUBE/config`
-        # and /System/Volumes/Data/Users/x/.aws are the real files.
+    def credential_path(self, base, words):
+        """Ask for the first word that names a credential path (CREDENTIAL_PATHS minus
+        CREDENTIAL_EXCEPTIONS). Case-folded and without the firmlink, like credential_read:
+        `cat ~/.KUBE/config` and /System/Volumes/Data/Users/x/.aws are the real files."""
+        words = [word for word in words if word is not None]
+        if not words:
+            return
         roots = credential_roots()
         allowed = credential_exceptions()
 
         def under(path, prefixes):
             return any(path == r or path.startswith(r + "/") for r in prefixes)
 
-        for arg in args:
-            if arg is None:
-                continue
+        for arg in words:
             path = arg.split("=", 1)[-1] if arg.startswith("-") else arg
             path = expand_home(path)
             if not path.startswith("/") and self.cwd is not None:
@@ -2665,6 +2902,9 @@ class Shell:
             ):
                 self.decisions.ask(f"{base} touches credential path {arg}")
                 return
+
+    def credentials(self, base, args):
+        self.credential_path(base, args)
         operands = [a for a in args if a is not None and not a.startswith("-")]
         token = (
             (base == "gh" and operands[:2] == ["auth", "token"])
@@ -2733,6 +2973,7 @@ class Remote:
             return
         self.words_seen |= self.shell.static_words(root, data)
         self.nesting += 1
+        self.shell.remote += 1
         try:
             for words, _assignments, redirects in self.shell.commands(root, data):
                 if not self.read_only(words, redirects, data):
@@ -2742,6 +2983,7 @@ class Remote:
                     return
         finally:
             self.nesting -= 1
+            self.shell.remote -= 1
 
     def writes_files(self, root, data):
         stack = [root]
@@ -3425,9 +3667,48 @@ def short_cluster(word, letter):
     )
 
 
+def heredoc_bodies(node):
+    """(start, end) byte ranges of the heredoc bodies under a node."""
+    found, stack = [], [node]
+    while stack:
+        current = stack.pop()
+        if current.type == "heredoc_body":
+            found.append((current.start_byte, current.end_byte))
+        else:
+            stack.extend(current.children)
+    return tuple(found)
+
+
 class Words(list):
     """A command's static words (None where only known at run time), with tails[i] the
     spelled-out last path component of a run-time word (`$O/HEAD` -> HEAD), else None."""
+
+    # Where the command sits in the text that was parsed, for the cloud permit's own lexer:
+    # `source` runs from the command's first byte to the end of that text, `span` is the
+    # command node (through the end of an enclosing redirected_statement). None when the
+    # words did not come from a parse.
+    _data = None
+    _start = _end = 0
+    _gaps = ()
+
+    @property
+    def source(self):
+        if self._data is None:
+            return None
+        return self._data[self._start :].decode("utf-8", "replace")
+
+    @property
+    def span(self):
+        """The command node's text without the bodies of heredocs (data, not command)."""
+        if self._data is None:
+            return None
+        pieces, position = [], self._start
+        for start, end in sorted(self._gaps):
+            if self._start <= start and end <= self._end:
+                pieces.append(self._data[position:start])
+                position = end
+        pieces.append(self._data[position : self._end])
+        return b"".join(pieces).decode("utf-8", "replace")
 
     def __init__(self):
         super().__init__()
@@ -3647,6 +3928,14 @@ def mise_command_option(args):
     return False
 
 
+def running_under_claude():
+    """Runner rule: KURA_AGENT names the agent, else no GROK_PLUGIN_ROOT/PLUGIN_ROOT."""
+    named = os.environ.get("KURA_AGENT", "").strip().lower()
+    if named:
+        return named == "claude"
+    return not os.environ.get("GROK_PLUGIN_ROOT") and not os.environ.get("PLUGIN_ROOT")
+
+
 def sandboxed_claude(tool_input, cwd=None):
     """True when Claude Code runs this Bash call inside its own sandbox: the hook runs
     under Claude Code (runner rule: KURA_AGENT, else no GROK_PLUGIN_ROOT/PLUGIN_ROOT) and
@@ -3654,14 +3943,7 @@ def sandboxed_claude(tool_input, cwd=None):
     payloads carry no such flag, so their calls count as unsandboxed. The flag only
     matters while the sandbox is on: when no settings file turns it on the flag changes
     nothing and is ignored (see sandbox_switched_off)."""
-    named = os.environ.get("KURA_AGENT", "").strip().lower()
-    if named:
-        claude = named == "claude"
-    else:
-        claude = not os.environ.get("GROK_PLUGIN_ROOT") and not os.environ.get(
-            "PLUGIN_ROOT"
-        )
-    if not claude or not isinstance(tool_input, dict):
+    if not running_under_claude() or not isinstance(tool_input, dict):
         return False
     # Identity, not equality: 0 == False, but `"dangerouslyDisableSandbox": 0` is not the
     # boolean Claude Code sends, so it counts as unsandboxed.
@@ -4406,6 +4688,540 @@ def log(line):
         pass
 
 
+# -- cloud permits ------------------------------------------------------------------------
+#
+# A permit is a JSON file the owner approved writing (see the header). The coverage rules
+# are closed: a gcloud command is covered only when the hook has read every word of it
+# literally (gcloud_read), its command path is in PERMIT_TABLE and no word changes scope,
+# identity or endpoint; anything else is not covered.
+
+
+def permit_content(data):
+    """(projects, expires) of a permit object, or None when it is not a valid one."""
+    if not isinstance(data, dict) or not set(data) <= PERMIT_KEYS:
+        return None
+    if data.get("tool") != "gcloud" or not isinstance(data.get("note", ""), str):
+        return None
+    projects, expires = data.get("projects"), data.get("expires")
+    if (
+        not isinstance(projects, list)
+        or not 1 <= len(projects) <= PERMIT_MAX_PROJECTS
+        or not all(
+            isinstance(p, str) and PERMIT_PROJECT.fullmatch(p) for p in projects
+        )
+        or not isinstance(expires, str)
+    ):
+        return None
+    try:
+        when = datetime.fromisoformat(expires)
+    except ValueError:
+        return None
+    if when.tzinfo is None or when.utcoffset() is None:
+        return None
+    return projects, when
+
+
+def permit_live(now, mtime, expires):
+    """mtime <= now < min(expires, mtime + 8 hours); all in epoch seconds."""
+    return mtime <= now < min(expires, mtime + PERMIT_MAX_SECONDS)
+
+
+def permit_verdict(name, raw, mtime, now):
+    """(projects, end of the window in epoch seconds, None) when a file of that name and
+    those bytes, last modified at mtime, counts at now; else (None, None, the reason). Used
+    by the reader and by the dialog for a write, so what the dialog promises is what counts."""
+    if not name.endswith(".json"):
+        return None, None, "its name does not end in .json"
+    if len(raw) > PERMIT_MAX_BYTES:
+        return None, None, "it is larger than 16 KiB"
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, None, "it is not UTF-8"
+    if text.startswith("\ufeff"):
+        return None, None, "it starts with a byte order mark"
+    try:
+        content = permit_content(json.loads(text))
+    except (ValueError, RecursionError):
+        return None, None, "it is not a valid cloud permit (not JSON)"
+    if content is None:
+        return None, None, "it is not a valid cloud permit (keys, projects or expires)"
+    projects, expires = content
+    try:
+        end = expires.timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None, None, "it is not a valid cloud permit (expires out of range)"
+    if not permit_live(now, mtime, end):
+        return None, None, "it is already outside its window (expired)"
+    return set(projects), min(end, mtime + PERMIT_MAX_SECONDS), None
+
+
+def read_permits(now):
+    """([(file name, set of projects)] for every permit file that counts now, notes on
+    files or the directory ignored for owner, mode or link-count reasons). Any problem
+    with the directory or a file means that permit does not exist. A relative path (an
+    unset or relative XDG_STATE_HOME) is no permit directory."""
+    if not os.path.isabs(PERMITS):
+        return [], []
+    try:
+        directory = os.open(
+            PERMITS, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK
+        )
+    except OSError:
+        return [], []
+    found, notes = [], []
+    try:
+        info = os.fstat(directory)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+            return [], []
+        if info.st_mode & 0o022:
+            return [], ["the permits directory is group or world writable"]
+        names = sorted(n for n in os.listdir(directory) if n.endswith(".json"))
+        if len(names) > PERMIT_MAX_LISTED:
+            return [], ["the permits directory holds too many files"]
+        # The newest files count, so that old ones cannot push a new one out.
+        newest = []
+        for name in names:
+            try:
+                newest.append(
+                    (os.stat(name, dir_fd=directory, follow_symlinks=False).st_mtime, name)
+                )
+            except OSError:
+                continue
+        newest.sort(key=lambda item: (-item[0], item[1]))
+        for name in [n for _, n in newest[:PERMIT_MAX_FILES]]:
+            try:
+                permit = read_permit(directory, name, now, notes)
+            except Exception:  # noqa: BLE001 - a broken file is no permit
+                continue
+            if permit:
+                found.append((name, permit))
+    except OSError:
+        return [], []
+    finally:
+        os.close(directory)
+    return found, notes
+
+
+def read_permit(directory, name, now, notes):
+    descriptor = os.open(
+        name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
+    )
+    try:
+        info = os.fstat(descriptor)
+        if stat.S_ISREG(info.st_mode):
+            if info.st_nlink != 1:
+                notes.append(f"{name} has more than one link")
+            elif info.st_uid != os.geteuid():
+                notes.append(f"{name} is not owned by you")
+            elif info.st_mode & 0o022:
+                notes.append(f"{name} is group or world writable")
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or info.st_uid != os.geteuid()
+            or info.st_mode & 0o022
+        ):
+            return None
+        raw = os.read(descriptor, PERMIT_MAX_BYTES + 1)
+    finally:
+        os.close(descriptor)
+    return permit_verdict(name, raw, info.st_mtime, now)[0]
+
+
+WORD_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_@%+=:,./^-")
+REDIRECT = re.compile(r"<<<|<<-?|<(?![<>(])|&>>?|[0-9]?(?:>>|>&|>)")
+
+
+def gcloud_read(text):
+    """Read one command from the start of text to its real end, by the shell's rule:
+    (words, words after the first redirect) when it is nothing but plain words (letters,
+    digits and `_@%+=:,./^-`, single-quoted runs, double-quoted runs without $, backtick or
+    backslash), separated by blanks or a backslash-newline between two words, with redirects
+    (`>`, `>>`, `2>&1`, `&>`, `< file`, `<<< text`, `<<WORD`); None otherwise. The command
+    ends at an unquoted `;`, `|`, `&` that is no redirect, `)`, a comment, a newline or the
+    end of the text. Run-time words, globs, braces, `~` and a backslash inside a word fail."""
+    words, trailing, index, size, redirected = [], [], 0, len(text), False
+
+    def read(index):
+        start, parts = index, []
+        while index < size:
+            char = text[index]
+            if char in WORD_CHARS:
+                parts.append(char)
+                index += 1
+            elif char in "'\"":
+                end = text.find(char, index + 1)
+                if end < 0:
+                    return None
+                body = text[index + 1 : end]
+                if char == '"' and any(c in body for c in "$`\\"):
+                    return None
+                parts.append(body)
+                index = end + 1
+            else:
+                break
+        return None if index == start else ("".join(parts), index)
+
+    while True:
+        while index < size and text[index] in " \t":
+            index += 1
+        if index >= size:
+            return words, trailing
+        if text.startswith("\\\n", index):
+            if text[index - 1] not in " \t":
+                return None
+            index += 2
+            continue
+        match = REDIRECT.match(text, index)
+        if match:
+            redirected = True
+            index = match.end()
+            while index < size and text[index] in " \t":
+                index += 1
+            target = read(index)
+            if target is None:
+                return None
+            index = target[1]
+            continue
+        char = text[index]
+        if char in ";|)&\n":
+            return words, trailing
+        if char == "#":
+            if text[index - 1] in " \t\n":
+                return words, trailing
+            return None
+        word = read(index)
+        if word is None:
+            return None
+        (trailing if redirected else words).append(word[0])
+        index = word[1]
+
+
+def gcloud_command_name(words):
+    """The command path and verb of a gcloud command (no flags, no values), for the log."""
+    start = 1
+    while start < len(words) and words[start] is not None and words[start].startswith("-"):
+        start += 2 if words[start] in PERMIT_PRE_VALUES else 1
+    end = gcloud_path_end(words)
+    return " ".join(w for w in words[start : end or start + 3] if w is not None)
+
+
+def credential_piece(piece, cwd):
+    """True when a word, or a part of it split at = , or :, is a credential path or a
+    human-controlled switch; a relative piece is joined to the tracked directory, and when
+    that is unknown a piece that looks like a path is not trusted."""
+    if not piece:
+        return False
+    path = expand_home(piece)
+    if not path.startswith("/"):
+        if cwd is None:
+            return "." in path or "/" in path
+        path = posixpath.join(cwd, path)
+    path = posixpath.normpath(path)
+    if human_switch(path):
+        return True
+    if exception_holds(path):
+        return False
+    roots, allowed = credential_roots(), credential_exceptions()
+
+    def under(candidate, prefixes):
+        return any(candidate == r or candidate.startswith(r + "/") for r in prefixes)
+
+    return any(under(p, roots) and not under(p, allowed) for p in path_aliases(path))
+
+
+def gcloud_path_end(words):
+    """The index after the command path and verb, or None when the words before it or the
+    path are not in PERMIT_TABLE (a run-time word there cannot be read)."""
+    index = 1
+    while index < len(words):
+        word = words[index]
+        if word is None:
+            return None
+        if word in {"--quiet", "-q"}:
+            index += 1
+        elif word in PERMIT_PRE_VALUES:
+            index += 2
+        elif word.partition("=")[0] in PERMIT_PRE_VALUES and "=" in word:
+            index += 1
+        else:
+            break
+    if index < len(words) and words[index] in {"alpha", "beta"}:
+        index += 1
+    rest = words[index:]
+    for path, verbs in sorted(PERMIT_TABLE.items(), key=lambda item: -len(item[0])):
+        size = len(path)
+        if (
+            len(rest) > size
+            and tuple(rest[:size]) == path
+            and rest[size] in verbs.split()
+        ):
+            return index + size + 1
+    return None
+
+
+def flags_closed(words):
+    """False when a word starts with `-` and is neither -q, a bare `-` nor --name (or
+    --name=value) with name in PERMIT_FLAGS."""
+    for word in words[1:]:
+        if word is None or not word.startswith("-") or word == "-":
+            continue
+        name = word.partition("=")[0]
+        if name != "-q" and not (name.startswith("--") and name[2:] in PERMIT_FLAGS):
+            return False
+    return True
+
+
+def scope_text_hit(text, project, cwd, split):
+    """True when the text names another scope, project, registry, public group or a
+    credential path or switch."""
+    lower = text.lower()
+    if any(mark in lower for mark in PERMIT_FORBIDDEN_TEXT) or PERMIT_SCOPE_NAME.search(lower):
+        return True
+    if any(named != project for named in re.findall(r"projects/([^/\s'\"]*)", lower)):
+        return True
+    return any(credential_piece(piece, cwd) for piece in re.split(split, text))
+
+
+def gcloud_facts(words, assignments, cwd=None):
+    """(state, project) for one gcloud command: "covered" (a permit listing the project
+    covers it), "soft" (only run-time words, words after a redirect or the project keep it
+    from being covered: the agent is told to write them out) or "hard" (a permit never
+    covers it). The project is the literal id of exactly one --project, else None."""
+    source, span = getattr(words, "source", None), getattr(words, "span", None)
+    if assignments or not words or words[0] != "gcloud" or source is None:
+        return "hard", None
+    if gcloud_path_end(words) is None:
+        return "hard", None
+    read = gcloud_read(source)
+    if read is not None and list(words) in (read[0], read[0] + read[1]):
+        every = read[0] + read[1]
+        if not flags_closed(every):
+            return "hard", None
+        count = sum(1 for w in every if w == "--project" or w.startswith("--project="))
+        project = None
+        if count == 1:
+            for index, word in enumerate(every):
+                if word == "--project" and index + 1 < len(every):
+                    project = every[index + 1]
+                elif word.startswith("--project="):
+                    project = word.partition("=")[2]
+        if scope_text_hit("\n".join(every), project, cwd, r"[=,:\n]+"):
+            return "hard", None
+        if project is not None and not read[1]:
+            return "covered", project
+        return "soft", project
+    # Not readable: the agent can only be asked to write out run-time words or the project.
+    if not flags_closed(words):
+        return "hard", None
+    for name in re.findall(r"(?<![A-Za-z0-9_-])--[A-Za-z0-9][A-Za-z0-9-]*", span or source):
+        if name[2:].lower() not in PERMIT_FLAGS:
+            return "hard", None
+    count = sum(1 for w in words if w == "--project" or (w and w.startswith("--project=")))
+    project = None
+    if count == 1:
+        for index, word in enumerate(words):
+            if word == "--project" and index + 1 < len(words):
+                project = words[index + 1]
+            elif word is not None and word.startswith("--project="):
+                project = word.partition("=")[2]
+    if scope_text_hit(span or source, project, cwd, r"[\s'\"=,:]+"):
+        return "hard", None
+    if None in words or project is None or re.search(r"\$\{?HOME\b", span or source):
+        return "soft", project
+    return "hard", None
+
+
+def prod_hit(text, values):
+    """G4: a prod value without glob characters is a case-insensitive substring bounded by
+    non-alphanumerics; a glob matches every maximal run of letters, digits and `._-` and
+    the parts of the run split on `-`, `_` and `.`."""
+    lower = text.lower()
+    runs = re.findall(r"[A-Za-z0-9._-]+", text)
+    for value in values:
+        if not value:
+            continue
+        if any(char in value for char in "*?["):
+            for run in runs:
+                for piece in [run, *[p for p in re.split(r"[-_.]", run) if p]]:
+                    if fnmatch.fnmatchcase(piece, value) or fnmatch.fnmatchcase(
+                        piece.lower(), value.lower()
+                    ):
+                        return True
+        elif re.search(
+            r"(?<![a-z0-9])" + re.escape(value.lower()) + r"(?![a-z0-9])", lower
+        ):
+            return True
+    return False
+
+
+GCLOUD_DEFINITION = re.compile(
+    r"\bfunction\s+gcloud\b|\bgcloud\s*\(\s*\)|\balias\s+(?:-\S+\s+)*gcloud\b",
+    re.IGNORECASE,
+)
+
+
+def settle_cloud(decisions, command, values, reliable=True):
+    """Pass or deny the gcloud cloud asks of this call on a live permit; anything that
+    cannot be decided leaves the asks as they are."""
+    records = decisions.clouds
+    if not reliable:
+        return
+    reasons = {record["reason"] for record in records}
+    if any(ask not in reasons for ask in decisions.asks):
+        return
+    if not running_under_claude() or any(r["state"] == "hard" for r in records):
+        return
+    if not values:
+        return  # no production list: nothing says what must stay uncovered
+    if (
+        "cloudsdk_" in command.lower()
+        or decisions.identity
+        or GCLOUD_DEFINITION.search(command)
+        or prod_hit(command, values)
+    ):
+        return
+    permits, notes = read_permits(time_now())
+    if not settled(decisions, records, permits) and notes:
+        why = f" (a permit file was ignored: {'; '.join(notes[:3])})"
+        decisions.asks[:] = [
+            ask + why if ask in reasons else ask for ask in decisions.asks
+        ]
+
+
+def settled(decisions, records, permits):
+    """True when the call passed or was denied; False leaves the asks as they are."""
+    if not permits:
+        return False
+    passed, soft = [], False
+    for record in records:
+        if record["project"] is not None:
+            name = next((n for n, p in permits if record["project"] in p), None)
+            if name is None:
+                return False
+            passed.append((name, record))
+        if record["state"] == "soft":
+            soft = True
+    if soft:
+        covered = sorted(set().union(*(p for _, p in permits)))
+        decisions.deny(PERMIT_DENY.format(projects=", ".join(covered)))
+        return True
+    decisions.asks.clear()
+    for name, record in passed:
+        permit_log(f"{name} {record['project']} {record['summary']}")
+    return True
+
+
+def time_now():
+    return datetime.now().timestamp()
+
+
+def permit_log(line):
+    """Append to permits.log; refuses a symlink or a non-regular file, and a failed write
+    never changes the decision."""
+    try:
+        os.makedirs(STATE, exist_ok=True)
+        descriptor = os.open(
+            os.path.join(STATE, "permits.log"),
+            os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o600,
+        )
+    except OSError:
+        return
+    try:
+        info = os.fstat(descriptor)
+        if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+            stamp = datetime.now().isoformat(timespec="seconds")
+            os.write(descriptor, f"{stamp} {line}\n".encode())
+    except OSError:
+        pass
+    finally:
+        os.close(descriptor)
+
+
+def in_permits(path):
+    """True for a normalised absolute path inside the cloud permit directory, as given or
+    with symlinks resolved, compared to the directory as given and resolved."""
+    real = os.path.join(os.path.realpath(posixpath.dirname(path)), posixpath.basename(path))
+    roots = {PERMITS.casefold(), os.path.realpath(PERMITS).casefold()}
+    return any(
+        candidate.casefold().startswith(root + "/")
+        for candidate in (path, real)
+        for root in roots
+    )
+
+
+def read_reliably(parser, command):
+    """Whether the hook read the whole call as the shell does: the parser and the shell agree
+    to the end of the text (a heredoc may not be what the parser says) and no node is one the
+    parser is known to misread. A live permit is not used otherwise."""
+    try:
+        data = command.encode("utf-8")
+        nodes = list(_walk(parser.parse(data).root_node))
+        return _reliable_end(nodes, data) == len(data) and not any(map(_misread, nodes))
+    except TimeoutError:
+        raise
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def permit_write_reason(tool, path, target, tool_input):
+    """The dialog text for a write inside the permits directory (it asks in any case). target is
+    path as in_permits saw it."""
+    end = "production projects are never covered"
+    name = posixpath.basename(path)
+    flaw = None
+    # Case-folded like in_permits: APFS writes Agent-Guard-Permits/x.json to the real directory.
+    here = os.path.realpath(posixpath.dirname(target)).casefold()
+    if here != os.path.realpath(PERMITS).casefold():
+        flaw = "it is not directly in the permits directory"
+    elif tool != "Write" and not name.endswith(".json"):
+        flaw = "its name does not end in .json"
+    if tool != "Write":
+        if flaw:
+            return f"{tool} changes {path}, which will have no effect: {flaw}; {end}"
+        return (
+            f"{tool} changes {path}, a cloud permit; the eight-hour window restarts from the "
+            f"edit and the edited file decides which projects pass; {end}"
+        )
+    content = tool_input.get("content")
+    now = time_now()
+    if flaw is None:
+        if not isinstance(content, str):
+            flaw = "it is not a valid cloud permit (no text)"
+        else:
+            projects, until, flaw = permit_verdict(name, content.encode("utf-8"), now, now)
+    if flaw is None:
+        try:
+            stamp = datetime.fromtimestamp(until).astimezone().isoformat(timespec="minutes")
+        except (ValueError, OverflowError, OSError):
+            flaw = "it is not a valid cloud permit (expires out of range)"
+    if flaw is not None:
+        return f"Write writes {path}, which will have no effect: {flaw}; {end}"
+    listed = ", ".join(sorted(projects))
+    targets = load_targets()
+    values = targets["values"] if targets else []
+    blocked = sorted(p for p in projects if prod_hit(p, values))
+    note = ""
+    if not values:
+        note = (
+            "; there is no production list (values in prod-targets.toml), so the permit "
+            "will cover nothing"
+        )
+    elif blocked and len(blocked) == len(projects):
+        note = (
+            f"; every listed project matches the production list ({', '.join(blocked)}), "
+            "so the permit will cover nothing"
+        )
+    elif blocked:
+        note = f"; {', '.join(blocked)} match the production list and keep asking"
+    return (
+        f"Write writes {path}, a cloud permit: gcloud changes in {listed} pass without "
+        f"asking until {stamp} (at most 8 hours after the write){note}; {end}"
+    )
+
+
 # -- entry --------------------------------------------------------------------------------
 
 
@@ -4441,6 +5257,11 @@ def emit(decision, reasons):
 
 def timeout(_signum, _frame):
     raise TimeoutError
+
+
+# A library call (os.path.realpath) can swallow the first TimeoutError, which is an OSError, so
+# the timer fires again every few tenths of a second until the exception is caught in main().
+TIMER_REPEAT = 0.25
 
 
 # -- literal variables ------------------------------------------------------------------------
@@ -4764,6 +5585,8 @@ def analyse(payload, decisions):
         cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
         if not isinstance(path, str):
             decisions.ask(f"{tool} has no file path to check")
+        elif in_permits(tool_path(path, cwd)):
+            decisions.ask(permit_write_reason(tool, path, tool_path(path, cwd), tool_input))
         elif human_switch(tool_path(path, cwd)):
             decisions.ask(
                 f"{tool} writes {path}, a Claude setting or hook switch the user controls"
@@ -4786,6 +5609,11 @@ def analyse(payload, decisions):
     if not isinstance(command, str) or len(command) > MAX_BYTES:
         decisions.ask("shell command is missing or too large to check")
         return
+    if "agent-guard-permits" in command.lower():
+        decisions.ask(
+            "the command names agent-guard-permits, the cloud permit directory: only a "
+            "write the owner approved may create or renew a permit"
+        )
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else os.getcwd()
     # The kura runner (--pydeps) already put the tree-sitter packages on sys.path; a failed
     # import falls through to analyse()'s generic handler, which asks.
@@ -4815,19 +5643,26 @@ def analyse(payload, decisions):
             snapshot(
                 repo, operation, f"{stamp}-{number}", decisions, created, moves, command
             )
+    if decisions.clouds:
+        settle_cloud(
+            decisions, command, targets.get("values", []), read_reliably(shell.parser, command)
+        )
 
 
 def main():
     decisions = Decisions()
     signal.signal(signal.SIGALRM, timeout)
     signal.setitimer(
-        signal.ITIMER_REAL, max(0.001, STARTED + TOTAL_SECONDS - time.monotonic())
+        signal.ITIMER_REAL,
+        max(0.001, STARTED + TOTAL_SECONDS - time.monotonic()),
+        TIMER_REPEAT,
     )
     try:
         raw = sys.stdin.buffer.read(MAX_BYTES + 1)
         payload = json.loads(raw) if len(raw) <= MAX_BYTES else None
         analyse(payload, decisions)
     except TimeoutError:
+        signal.setitimer(signal.ITIMER_REAL, 0)
         decisions.ask("agent-guard ran out of time checking this call")
     # Any unexpected failure asks rather than crashing, which onFailure would turn into
     # a block of every Bash call.
