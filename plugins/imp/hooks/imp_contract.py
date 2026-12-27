@@ -96,6 +96,9 @@ _SESSION_RE = re.compile(r"[^A-Za-z0-9_-]")
 _COVERS_RE = re.compile(r"^covers:", re.MULTILINE)
 # covers 裡寫了名稱的項目（src/a.rs::load）；內文誤中只會多帶一個 --lines，結果不變。
 _NAMED_COVERS_RE = re.compile(r"^(?:covers:|\s+- ).*[^\s:]::[^\s:]", re.MULTILINE)
+# attribute 或 decorator，以及它跟宣告之間可以夾的註解。
+_ATTRIBUTE_RE = re.compile(r"\s*(#!?\[|@)")
+_LEADING_RE = re.compile(r"\s*($|#|@|//|/\*|\*)")
 _CONTRACT_RE = re.compile(r"docs/contract/[^/]+\.md")
 _CONTROL_RE = re.compile(
     "[\x00-\x08\x0b-\x1f\x7f\u200e\u200f\u202a-\u202e\u2066-\u2069]"
@@ -436,6 +439,10 @@ def changed_lines(old: str, new: str) -> str | None:
             last += 1
             while last < len(a) and not a[last - 1].strip():
                 last += 1
+        # attribute 屬於下面的宣告；中間隔著註解和空行時，sem 認不出來。
+        if 0 < last <= len(a) and _ATTRIBUTE_RE.match(a[last - 1]):
+            while last < len(a) and _LEADING_RE.match(a[last - 1]):
+                last += 1
         out.append(f"{max(first, 1)}-{min(max(last, 1), len(a))}")
     return ",".join(out)
 
@@ -484,6 +491,13 @@ def _covers_key(payload: dict, root: Path, path: str) -> str:
     return f"{root}\t{os.path.realpath(path)}\t{payload.get('tool_use_id') or ''}"
 
 
+def _contracts(r: subprocess.CompletedProcess) -> list[dict]:
+    data = json.loads(r.stdout)
+    if not isinstance(data, list):
+        raise ValueError(f"imp:covers printed {type(data).__name__}, not a list")
+    return [c for c in data if isinstance(c, dict) and isinstance(c.get("id"), str)]
+
+
 def _covering(
     root: Path,
     path: str,
@@ -500,33 +514,29 @@ def _covering(
     if not has_covers(root):
         return None
     timeout = _int_env("IMP_CONTRACT_TIMEOUT", TIMEOUT)
-    r = None
+    data = failed = None
     if lines and has_covers(root, _NAMED_COVERS_RE):
         # 失敗多半是 repo 的 meta 還沒有 --lines，或 sem 裝不起來：退回整個檔。只給一半秒數，
         # 留時間給那次重問。
-        with contextlib.suppress(subprocess.TimeoutExpired):
+        try:
             r = mise(
-                root,
-                "imp:covers",
-                "--lines",
-                lines,
-                path,
-                timeout=within(timeout) / 2,
+                root, "imp:covers", "--lines", lines, path, timeout=within(timeout) / 2
             )
-    failed = r if r is not None and r.returncode != 0 else None
-    if r is None or failed:
+            failed = r if r.returncode != 0 else None
+            data = _contracts(r) if r.returncode == 0 else None
+        except (ValueError, subprocess.TimeoutExpired):
+            pass
+    if data is None:
         r = mise(root, "imp:covers", path, timeout=within(timeout))
-    if failed and r.returncode == 0 and notes is not None:
-        notes.append(
-            f"{root} 的 `mise run imp:covers --lines` 失敗（exit {failed.returncode}）。meta 若是舊版，"
-            "covers 只寫函式的 Contract 不會列在這裡；跑 `mise run meta:bump` 更新後再改。"
-        )
-    if r.returncode != 0:
-        return None
-    data = json.loads(r.stdout)
-    if not isinstance(data, list):
-        raise ValueError(f"imp:covers printed {type(data).__name__}, not a list")
-    return [c for c in data if isinstance(c, dict) and isinstance(c.get("id"), str)]
+        if r.returncode != 0:
+            return None
+        data = _contracts(r)
+        if failed and notes is not None:
+            notes.append(
+                f"{root} 的 `mise run imp:covers --lines` 失敗（exit {failed.returncode}）。meta 若是舊版，"
+                "covers 只寫函式的 Contract 不會列在這裡；跑 `mise run meta:bump` 更新後再改。"
+            )
+    return data
 
 
 def _reminder(

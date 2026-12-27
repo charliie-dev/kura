@@ -701,6 +701,28 @@ ans = spec""",
         self.hook("pending", payload)
         self.assertIn("`c1`", self.stop("s1")["reason"])
 
+    def test_an_attribute_reaches_the_declaration_below_it(self):
+        src = self.named_covers()
+        src.write_text("#[cfg(all())]\n// note\n\nfn load() {}\nfn other() {}\n")
+        self.tool("Edit", src, old_string="all()", new_string="any()")
+        self.assertEqual(self.covers_args(), [["--lines", "1-4"]])
+
+    def test_bad_output_for_lines_falls_back_to_the_whole_file(self):
+        src = self.named_covers()
+        stub = Path(self.env["IMP_CONTRACT_MISE"])
+        for bad in ("no json", "null"):
+            with self.subTest(bad):
+                self.log.unlink(missing_ok=True)
+                stub.write_text(
+                    STUB.replace(
+                        "ans = spec",
+                        f'if "--lines" in sys.argv: print({bad!r}); sys.exit(0)\nans = spec',
+                    )
+                )
+                self.hook("pending", self.edit_of(f"p{bad[:2]}", src))
+                out = self.hook("preflight", self.edit_of(f"s{bad[:2]}", src))
+                self.assertIn("`c1`", out["hookSpecificOutput"]["additionalContext"])
+
     def test_a_name_that_starts_with_a_sign_is_a_name(self):
         src = self.named_covers()
         (self.repo / "docs" / "contract" / "c1.md").write_text(
