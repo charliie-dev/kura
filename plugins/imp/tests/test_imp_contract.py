@@ -330,7 +330,7 @@ class HookTest(unittest.TestCase):
         cases = [
             # Context lines around the change are not part of it.
             ("Edit", edit("line 3\nline 4\nline 5", "line 3\nX\nline 5"), "4-4"),
-            ("Edit", edit("line 6\n", ""), "6-6"),
+            ("Edit", edit("line 6\n", ""), "5-7"),
             ("Edit", edit("line 7\n", "line 7\nnew\n"), "7-8"),  # between two lines
             ("Edit", edit("line", "row", replace_all=True), "1-10"),
             (
@@ -354,6 +354,13 @@ class HookTest(unittest.TestCase):
         src.write_text("use x;\n\nfn load() {}\n")
         self.tool("Edit", src, old_string="use x;\n\n", new_string="use x;\n#[a]\n")
         self.assertEqual(self.covers_args(), [["--lines", "1-3"]])
+        # The same, in one block with a change of the code above it.
+        for old in ("fn a() { x(); }\n\n", "fn a() { x(); }\n"):
+            self.log.unlink()
+            src.write_text(old + "fn load() {}\n")
+            self.tool("Edit", src, old_string=old, new_string="fn a() { y(); }\n#[b]\n")
+            want = f"1-{old.count(chr(10)) + 1}"
+            self.assertEqual(self.covers_args(), [["--lines", want]])
         # Code added below the last line of a function, after a blank line.
         self.log.unlink()
         src.write_text("def load():\n    a = 1\n\n\ndef other():\n    pass\n")
@@ -375,6 +382,28 @@ class HookTest(unittest.TestCase):
         self.log.unlink()
         self.tool("Write", self.repo / "src" / "new.rs", content="x\n")
         self.assertEqual(self.covers_args(), [[]])
+
+    def test_code_that_moves_into_a_neighbour_reaches_it(self):
+        src = self.named_covers()
+        load = "def load():\n    a = 1\n\n"
+        for old, new, want in (
+            ("x = 1\n", "    b = 2\n    c = 3\n", "2-5"),  # grows
+            ("x = 1\n", "    x = 1\n", "2-5"),  # the same number of lines, indented
+            ("def other():\n    b = 2\n", "    b = 2\n", "2-5"),  # its header goes away
+        ):
+            with self.subTest(old=old, new=new):
+                self.log.unlink(missing_ok=True)
+                src.write_text(load + old)
+                self.tool("Edit", src, old_string=old, new_string=new)
+                self.assertEqual(self.covers_args(), [["--lines", want]])
+
+    def test_a_name_that_starts_with_a_sign_is_a_name(self):
+        src = self.named_covers()
+        (self.repo / "docs" / "contract" / "c1.md").write_text(
+            "---\nid: c1\ncovers: [src/a.js::$load]\n---\n"
+        )
+        self.tool("Edit", src, old_string="line 3", new_string="X")
+        self.assertEqual(self.covers_args(), [["--lines", "3-3"]])
 
     def test_a_repo_whose_contracts_name_no_function_gets_no_lines(self):
         src = self.named_covers()

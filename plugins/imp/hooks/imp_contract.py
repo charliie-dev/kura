@@ -91,7 +91,7 @@ BLAST_BUDGET = 15  # IMP_BLAST_BUDGET：imp:blast 掃描的秒數上限（mise �
 _SESSION_RE = re.compile(r"[^A-Za-z0-9_-]")
 _COVERS_RE = re.compile(r"^covers:", re.MULTILINE)
 # covers 裡寫了名稱的項目（src/a.rs::load）；內文誤中只會多帶一個 --lines，結果不變。
-_NAMED_COVERS_RE = re.compile(r"^(?:covers:|\s+- ).*[^\s:]::\w", re.MULTILINE)
+_NAMED_COVERS_RE = re.compile(r"^(?:covers:|\s+- ).*[^\s:]::[^\s:]", re.MULTILINE)
 _CONTRACT_RE = re.compile(r"docs/contract/[^/]+\.md")
 _CONTROL_RE = re.compile(
     "[\x00-\x08\x0b-\x1f\x7f\u200e\u200f\u202a-\u202e\u2066-\u2069]"
@@ -400,7 +400,9 @@ def _proposed(payload: dict, text: str) -> str | None:
 def changed_lines(old: str, new: str) -> str | None:
     """new 改到 old 的哪幾行（從 1 起算），寫成 imp:covers --lines 的格式；沒有差異回 None。
 
-    純插入、或只換掉空行，算到前後最近的非空行，寧可多列。先去掉相同的頭尾，大檔只改一處時 difflib 才不會慢。"""
+    行數有增減、或縮排變深時，前後都算到最近的非空行，寧可多列：改到的行可能併進隔壁的函式，
+    或屬於它（例如它的 attribute）。改到的頭或尾是空行時，那一側也一樣。
+    先去掉相同的頭尾，大檔只改一處時 difflib 才不會慢。"""
     a, b = old.split("\n"), new.split("\n")
     head = 0
     while head < min(len(a), len(b)) and a[head] == b[head]:
@@ -412,18 +414,24 @@ def changed_lines(old: str, new: str) -> str | None:
     if not x and not y:
         return None
     if len(x) * len(y) > DIFF_LIMIT:
-        blocks = [(0, len(x))]
+        blocks = [(0, len(x), 0, len(y))]
     else:
         ops = difflib.SequenceMatcher(None, x, y, autojunk=False).get_opcodes()
-        blocks = [(i1, i2) for tag, i1, i2, _, _ in ops if tag != "equal"]
+        blocks = [op[1:] for op in ops if op[0] != "equal"]
     out = []
-    for i1, i2 in blocks:
+    for i1, i2, j1, j2 in blocks:
         first, last = head + i1 + 1, head + i2
-        if not any(line.strip() for line in x[i1:i2]):
-            first, last = first - 1, last + 1
-            # 隔著空行加在函式或 class 尾端的程式也屬於它（Python 沒有結尾的括號可以碰到）。
+        moved = j2 - j1 != i2 - i1 or any(
+            len(q) - len(q.lstrip()) > len(p) - len(p.lstrip())
+            for p, q in zip(x[i1:i2], y[j1:j2])
+        )
+        # 隔著空行加在函式或 class 尾端的程式也屬於它（Python 沒有結尾的括號可以碰到）。
+        if moved or not x[i1].strip():
+            first -= 1
             while first > 1 and not a[first - 1].strip():
                 first -= 1
+        if moved or not x[i2 - 1].strip():
+            last += 1
             while last < len(a) and not a[last - 1].strip():
                 last += 1
         out.append(f"{max(first, 1)}-{min(max(last, 1), len(a))}")
