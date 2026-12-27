@@ -88,8 +88,9 @@ EDIT_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit"})
 SAME_LIMIT = 3  # IMP_CONTRACT_SAME_LIMIT：同一組缺漏連續出現幾次就放行
 TOTAL_LIMIT = 6  # IMP_CONTRACT_TOTAL_LIMIT：一個 session 累計 block 幾次就放行
 TIMEOUT = 20  # IMP_CONTRACT_TIMEOUT：covers / check 的秒數；verify 給三倍
-BUDGET = 25  # IMP_CONTRACT_BUDGET：編輯前查 covers 的總秒數，所有 repo 共用；hook 上限是 30 秒
-DIFF_LIMIT = 4_000_000  # 差異兩邊的行數相乘超過這個數就不逐行比，整段都算改到
+BUDGET = 20  # IMP_CONTRACT_BUDGET：編輯前、後各自查 covers 的總秒數，所有 repo 共用；編輯前的 hook 上限是 30 秒
+STOP_BUDGET = 80  # IMP_CONTRACT_STOP_BUDGET：Stop 跑 imp:verify 的總秒數，所有 repo 共用；hook 上限是 90 秒
+DIFF_LIMIT = 250_000  # 差異兩邊的行數相乘超過這個數就不逐行比，整段都算改到
 BLAST_BUDGET = 15  # IMP_BLAST_BUDGET：imp:blast 掃描的秒數上限（mise 呼叫再多給 15 秒）
 _SESSION_RE = re.compile(r"[^A-Za-z0-9_-]")
 _COVERS_RE = re.compile(r"^covers:", re.MULTILINE)
@@ -455,15 +456,23 @@ def _edit_lines(payload: dict, path: str) -> tuple[str | None, dict | None]:
     return changed_lines(old, new), after
 
 
-def _covering_after(root: Path, path: str, after: dict) -> list[dict]:
-    """改完後新檔的那些行屬於哪些 Contract；出錯回空清單，preflight 找到的照樣記入。"""
-    with contextlib.suppress(
-        OSError, RuntimeError, ValueError, subprocess.TimeoutExpired
-    ):
+def _covering_after(
+    root: Path, path: str, after: dict | None, deadline: float
+) -> list[dict]:
+    """改完後新檔的那些行屬於哪些 Contract；不知道行號，或檔案跟預期不同，就問整個檔。"""
+    lines = None
+    if after:
         now = _read_regular(Path(os.path.realpath(path)))
-        same = now is not None and _digest(now) == after["digest"]
-        return _covering(root, path, after["lines"] if same else None) or []
-    return []
+        if now is not None and _digest(now) == after["digest"]:
+            lines = after["lines"]
+    return _covering(root, path, lines, deadline=deadline) or []
+
+
+def _await_receipts(st: dict, root: Path, contracts: list[dict]) -> None:
+    ids = [c["id"] for c in contracts if c.get("tests")]
+    if ids:
+        have = st["pending"].setdefault(str(root), [])
+        have += [i for i in ids if i not in have]
 
 
 def _covers_key(payload: dict, root: Path, path: str) -> str:
@@ -498,7 +507,7 @@ def _covering(
                 "--lines",
                 lines,
                 path,
-                timeout=within(max(timeout // 2, 1)),
+                timeout=within(timeout) / 2,
             )
     failed = r if r is not None and r.returncode != 0 else None
     if r is None or failed:
@@ -511,10 +520,14 @@ def _covering(
     if r.returncode != 0:
         return None
     data = json.loads(r.stdout)
+    if not isinstance(data, list):
+        raise ValueError(f"imp:covers printed {type(data).__name__}, not a list")
     return [c for c in data if isinstance(c, dict) and isinstance(c.get("id"), str)]
 
 
-def _reminder(st: dict, found: list[tuple[Path, list[dict]]]) -> str | None:
+def _reminder(
+    st: dict, found: list[tuple[Path, list[dict]]], limit: int = 9000
+) -> str | None:
     """found 裡這個 session 還沒提醒過的 Contract；真的列出的記進 st。"""
     groups = []
     for root, contracts in found:
@@ -534,7 +547,7 @@ def _reminder(st: dict, found: list[tuple[Path, list[dict]]]) -> str | None:
             groups.append((str(root), entries))
     if not groups:
         return None
-    text, shown = sections(groups, "repo：")
+    text, shown = sections(groups, "repo：", limit)
     st["reminded"] += [f"{root}\t{cid}" for root, ids in shown.items() for cid in ids]
     return (
         "imp-contract：這次的改動受下列 Contract 管。改動不能違反 Contract；若要改 Contract 本身，"
@@ -545,15 +558,19 @@ def _reminder(st: dict, found: list[tuple[Path, list[dict]]]) -> str | None:
 def preflight(payload: dict, session: str) -> dict | None:
     path = _edited_path(payload)
     # 先問完每個 repo 再記錄：後面的 repo 出錯時，前面的不會只留下「已提醒」卻沒有訊息。
-    roots = imp_roots(path) if path else []
+    # 沒有 covers 的 repo 不必問，也不分走時間。
+    roots = [r for r in imp_roots(path) if has_covers(r)] if path else []
     lines, after = _edit_lines(payload, path) if roots else (None, None)
     notes: list[str] = []
     deadline = time.monotonic() + _int_env("IMP_CONTRACT_BUDGET", BUDGET)
     found = []
-    for root in roots:
+    for n, root in enumerate(roots):
+        now = time.monotonic()
         try:
-            contracts = _covering(root, path, lines, notes, deadline)
-        except subprocess.TimeoutExpired as e:
+            contracts = _covering(
+                root, path, lines, notes, now + (deadline - now) / (len(roots) - n)
+            )
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
             # 不留快取：PostToolUse 會照整個檔再問一次。
             print(f"imp-contract preflight: {root}: {e}", file=sys.stderr)
             continue
@@ -573,11 +590,11 @@ def preflight(payload: dict, session: str) -> dict | None:
                 + [c for c in earlier.get("contracts", []) if c["id"] not in ids],
                 "after": after,
             }
-        reminder = _reminder(st, found)
         fresh = [n for n in notes if n not in st["notes"]]
+        reminder = _reminder(st, found, 9000 - sum(len(n) + 1 for n in fresh))
         st["notes"] += fresh
     if reminder:
-        fresh.insert(0, reminder)
+        fresh.append(reminder)
     if not fresh:
         return None
     return {
@@ -713,33 +730,60 @@ def review_nudge(root: Path, rel: str, session: str) -> str | None:
 def pending(payload: dict, session: str) -> dict | None:
     path = _edited_path(payload)
     notes, failures, found = [], [], []
-    for root in imp_roots(path) if path else []:
-        rel = contract_rel(root, path)
+    roots = imp_roots(path) if path else []
+    if not roots:
+        return None
+    rels = {root: contract_rel(root, path) for root in roots}
+    # 編輯前找到的先全部存好：後面查詢逾時、甚至整支 hook 被砍，也不會漏掉。
+    cached = {}
+    with session_state(session) as st:
+        for root in roots:
+            entry = st["covers"].pop(_covers_key(payload, root, path), None)
+            if isinstance(entry, dict) and entry.get("root") == str(root):
+                cached[root] = entry
+                _await_receipts(st, root, entry["contracts"])
+    deadline = time.monotonic() + _int_env("IMP_CONTRACT_BUDGET", BUDGET)
+    # 只算真的要問的 repo，不必問的不分走時間。Contract 檔要再問：這次編輯可能才加上 tests 或
+    # covers，編輯前的答案不算數。
+    ask = [
+        root
+        for root in roots
+        if has_covers(root)
+        and (
+            root not in cached
+            or rels[root]
+            or (cached[root].get("after") and has_covers(root, _NAMED_COVERS_RE))
+        )
+    ]
+    for n, root in enumerate(ask):
+        after = cached[root].get("after") if root in cached else None
+        try:
+            now = time.monotonic()
+            later = _covering_after(
+                root, path, after, now + (deadline - now) / (len(ask) - n)
+            )
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
+            print(f"imp-contract pending: {root}: {e}", file=sys.stderr)
+            continue
+        found.append((root, later))
         with session_state(session) as st:
-            cached = st["covers"].pop(_covers_key(payload, root, path), None)
-        if isinstance(cached, dict) and cached.get("root") == str(root):
-            contracts = cached["contracts"]
-            # Contract 檔本身一定列得到自己，跟行號無關，不必再問。
-            if cached.get("after") and not rel and has_covers(root, _NAMED_COVERS_RE):
-                later = _covering_after(root, path, cached["after"])
-                contracts += later
-                found.append((root, later))
-        else:
-            contracts = _covering(root, path)
-        ids = [c["id"] for c in contracts or [] if c.get("tests")]
-        if ids:
-            with session_state(session) as st:
-                have = st["pending"].setdefault(str(root), [])
-                have += [i for i in ids if i not in have]
+            _await_receipts(st, root, later)
+    for root, rel in rels.items():
         if rel is None:
             continue
-        r = mise(root, "imp:check", timeout=_int_env("IMP_CONTRACT_TIMEOUT", TIMEOUT))
+        try:
+            r = mise(
+                root, "imp:check", timeout=_int_env("IMP_CONTRACT_TIMEOUT", TIMEOUT)
+            )
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
+            print(f"imp-contract pending: {root}: {e}", file=sys.stderr)
+            continue
         if r.returncode == 0:
             notes += [
                 n
                 for n in (
-                    blast_note(root, rel, path, session),
                     review_nudge(root, rel, session),
+                    blast_note(root, rel, path, session),
                 )
                 if n
             ]
@@ -749,11 +793,12 @@ def pending(payload: dict, session: str) -> dict | None:
                 + clean((r.stderr or r.stdout).strip())
                 + f"\nrepo：{root}"
             )
+    # 每個 repo 合成一則放最前面：總長有上限，記成已提醒的才不會被截掉。
+    with session_state(session) as st:
+        reminder = _reminder(st, found, 9000 - sum(len(f) + 2 for f in failures))
     if not failures:
-        # 每個 repo 合成一則放最前面：總長有上限，記成已提醒的才不會被截掉。
-        with session_state(session) as st:
-            if reminder := _reminder(st, found):
-                notes.insert(0, reminder)
+        if reminder:
+            notes.insert(0, reminder)
         if not notes:
             return None
         return {
@@ -762,8 +807,14 @@ def pending(payload: dict, session: str) -> dict | None:
                 "additionalContext": clean("\n\n".join(notes), 9500),
             }
         }
-    reason = "\n\n".join(failures)
+    reason = "\n\n".join(failures + ([clean(reminder, 9500)] if reminder else []))
     return {"decision": "block", "reason": reason}
+
+
+def _drop(st: dict, todo: dict[str, list[str]]) -> None:
+    """只移除 todo 裡的：驗證期間 subagent 可能又記了新的。"""
+    for root, ids in todo.items():
+        st["pending"][root] = [i for i in st["pending"].get(root, []) if i not in ids]
 
 
 def stop(payload: dict, session: str) -> dict | None:
@@ -771,14 +822,18 @@ def stop(payload: dict, session: str) -> dict | None:
         todo = {root: list(ids) for root, ids in st["pending"].items() if ids}
     if not todo:
         return None
-    missing, errors = [], []
-    for root, ids in sorted(todo.items()):
+    missing, errors, bad = [], [], {}
+    deadline = time.monotonic() + _int_env("IMP_CONTRACT_STOP_BUDGET", STOP_BUDGET)
+    for n, (root, ids) in enumerate(sorted(todo.items())):
         try:
             r = mise(
                 Path(root),
                 "imp:verify",
                 *ids,
-                timeout=3 * _int_env("IMP_CONTRACT_TIMEOUT", TIMEOUT),
+                timeout=min(
+                    3 * _int_env("IMP_CONTRACT_TIMEOUT", TIMEOUT),
+                    max(deadline - time.monotonic(), 0.01) / (len(todo) - n),
+                ),
             )
             data = json.loads(r.stdout) if r.returncode in (0, 1) else None
             if not isinstance(data, dict) or not isinstance(data.get("missing"), list):
@@ -798,20 +853,30 @@ def stop(payload: dict, session: str) -> dict | None:
             subprocess.TimeoutExpired,
         ) as e:
             errors.append(f"{root}: {e}")
+            bad[root] = ids
+    released = (
+        {
+            "systemMessage": clean(
+                "imp-contract：無法確認測試收據，已放行：" + "；".join(errors), 600
+            )
+        }
+        if errors
+        else {}
+    )
     same_limit = _int_env("IMP_CONTRACT_SAME_LIMIT", SAME_LIMIT)
     total_limit = _int_env("IMP_CONTRACT_TOTAL_LIMIT", TOTAL_LIMIT)
     with session_state(session) as st:
         if errors:
-            # 提示型偏安全：判不出來就放行，留下紀錄。
+            # 提示型偏安全：判不出來的 repo 放行，留下紀錄；其他 repo 照擋。
             audit({"event": "error-release", "session": session, "errors": errors})
-            st["pending"], st["stop"] = {}, {}
-            return {
-                "systemMessage": clean(
-                    "imp-contract：無法確認測試收據，已放行：" + "；".join(errors), 600
-                )
-            }
+            _drop(st, bad)
+        if errors and not missing:
+            _drop(st, todo)
+            st["stop"] = {}
+            return released
         if not missing:
-            st["pending"], st["stop"] = {}, {}
+            _drop(st, todo)
+            st["stop"] = {}
             return None
         fp = hashlib.sha256(
             "\n".join(sorted(f"{m['root']}\t{m['id']}" for m in missing)).encode()
@@ -830,7 +895,8 @@ def stop(payload: dict, session: str) -> dict | None:
                     "missing": ids,
                 }
             )
-            st["pending"], st["stop"] = {}, {}
+            _drop(st, todo)
+            st["stop"] = {}
             return {
                 "systemMessage": clean(
                     "imp-contract：連續 Stop 仍缺測試收據，已放行並記錄："
@@ -850,7 +916,7 @@ def stop(payload: dict, session: str) -> dict | None:
         + "\n跑到全過再結束；失敗就修好再跑。確定無法執行（例如需要使用者登入或網路）時，"
         "向使用者說明原因後結束。" + f"\n（第 {total} 次，同一組缺漏第 {same} 次）"
     )
-    return {"decision": "block", "reason": clean(reason, 9500)}
+    return {"decision": "block", "reason": clean(reason, 9500), **released}
 
 
 MODES = {"preflight": preflight, "pending": pending, "stop": stop}
