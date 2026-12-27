@@ -72,7 +72,7 @@ From the user's description, or the issue or design document they point at, writ
 id: <id>
 tests: []
 behaviors: [<behavior id>, ...] # optional
-covers: [<glob>, ...] # optional: the files this Contract governs
+covers: [<glob>, <glob>::<name>, ...] # optional: the files or functions this Contract governs
 ---
 
 # <title>
@@ -86,6 +86,14 @@ checker cannot read. Add `owner: <upstream>` only when the obligation belongs to
 project. Add `covers` when the obligation lives in known files: each glob must match a file,
 and every test of a covered Contract needs a `run` template. The agent hooks then remind
 whoever edits those files and hold the session's Stop until `mise run imp:run <id>` passes.
+
+In a file that several Contracts share, name the functions, types or constants that hold the
+obligation: `src/store.rs::load`, a method as `src/store.rs::Store::load`. The reminder then comes
+only for an edit that touches one of them or a listed test. A type's name does not include methods
+that stand outside its declaration (Rust `impl` blocks, Go receiver methods). A name that sem does
+not know, such as a module constant in Python, gives the reminder on each edit of the file. An unnamed function that also holds the
+obligation gets no reminder, so when in doubt, name it. `imp:check` reports a name that is no
+longer in the file.
 
 Write it so a reviewer reads it once:
 

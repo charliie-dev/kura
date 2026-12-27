@@ -31,7 +31,7 @@ task = sys.argv[3]
 with open(os.environ["STUB_LOG"], "a") as f:
     f.write(json.dumps({"cwd": os.getcwd(), "argv": sys.argv[1:]}) + "\n")
 ans = spec.get(task, {"exit": 9, "stderr": "no such task"})
-time.sleep(ans.get("sleep", 0))
+time.sleep(ans.get("sleep_in", {}).get(os.getcwd(), ans.get("sleep", 0)))
 sys.stdout.write(ans.get("stdout", ""))
 sys.stderr.write(ans.get("stderr", ""))
 sys.exit(ans.get("exit", 0))
@@ -297,6 +297,507 @@ class HookTest(unittest.TestCase):
             self.assertIn(str(inner), text)
             self.assertGreater(len(sections), 2)
             self.assertEqual(text.count("number-79"), 2)
+
+    # ---- covers that name functions: the hook passes the changed lines -------------------
+
+    def named_covers(self):
+        (self.repo / "docs" / "contract" / "c1.md").write_text(
+            "---\nid: c1\ncovers:\n  - src/a.rs::load\n---\n"
+        )
+        src = self.repo / "src" / "a.rs"
+        src.write_text("".join(f"line {n}\n" for n in range(1, 11)))
+        return src
+
+    def tool(self, tool, path, **ti):
+        return self.hook(
+            "preflight",
+            {
+                "session_id": "s1",
+                "tool_name": tool,
+                "tool_input": {"file_path": str(path), **ti},
+                "cwd": str(self.repo),
+            },
+        )
+
+    def covers_args(self):
+        calls = [json.loads(x)["argv"][2:] for x in self.log.read_text().splitlines()]
+        return [c[1:-1] for c in calls if c[0] == "imp:covers"]
+
+    def test_changed_lines_go_to_covers(self):
+        src = self.named_covers()
+        text = src.read_text()
+        edit = lambda old, new, **kw: {"old_string": old, "new_string": new, **kw}
+        cases = [
+            # Context lines around the change are not part of it.
+            ("Edit", edit("line 3\nline 4\nline 5", "line 3\nX\nline 5"), "4-4"),
+            ("Edit", edit("line 6\n", ""), "5-7"),
+            ("Edit", edit("line 7\n", "line 7\nnew\n"), "7-8"),  # between two lines
+            ("Edit", edit("line", "row", replace_all=True), "1-10"),
+            (
+                "MultiEdit",
+                {"edits": [edit("line 2", "X"), edit("line 9", "Y")]},
+                "2-2,9-9",
+            ),
+            ("Write", {"content": text.replace("line 8", "X")}, "8-8"),
+            ("Write", {"content": "new\n" + text}, "1-1"),
+            # A blank line that becomes code can belong to what stands below it.
+            ("Write", {"content": text.replace("line 5\n", "line 5\nx\n")}, "5-6"),
+        ]
+        for tool, ti, want in cases:
+            with self.subTest(want):
+                self.log.unlink(missing_ok=True)
+                self.tool(tool, src, **ti)
+                self.assertEqual(self.covers_args(), [["--lines", want]])
+
+    def test_a_blank_line_that_changes_reaches_its_neighbours(self):
+        src = self.named_covers()
+        src.write_text("use x;\n\nfn load() {}\n")
+        self.tool("Edit", src, old_string="use x;\n\n", new_string="use x;\n#[a]\n")
+        self.assertEqual(self.covers_args(), [["--lines", "1-3"]])
+        # The same, in one block with a change of the code above it.
+        for old in ("fn a() { x(); }\n\n", "fn a() { x(); }\n"):
+            self.log.unlink()
+            src.write_text(old + "fn load() {}\n")
+            self.tool("Edit", src, old_string=old, new_string="fn a() { y(); }\n#[b]\n")
+            want = f"1-{old.count(chr(10)) + 1}"
+            self.assertEqual(self.covers_args(), [["--lines", want]])
+        # Code added below the last line of a function, after a blank line.
+        self.log.unlink()
+        src.write_text("def load():\n    a = 1\n\n\ndef other():\n    pass\n")
+        self.tool("Edit", src, old_string="a = 1\n", new_string="a = 1\n\n    b = 2\n")
+        self.assertEqual(self.covers_args(), [["--lines", "2-5"]])
+
+    def test_edits_without_known_lines_ask_for_the_whole_file(self):
+        src = self.named_covers()
+        for tool, ti in (
+            ("Edit", {"old_string": "absent", "new_string": "x"}),
+            ("Edit", {}),
+            ("Write", {"content": src.read_text()}),  # changes nothing
+            ("NotebookEdit", {"new_source": "x"}),
+        ):
+            with self.subTest(f"{tool} {sorted(ti)}"):
+                self.log.unlink(missing_ok=True)
+                self.tool(tool, src, **ti)
+                self.assertEqual(self.covers_args(), [[]])
+        self.log.unlink()
+        self.tool("Write", self.repo / "src" / "new.rs", content="x\n")
+        self.assertEqual(self.covers_args(), [[]])
+
+    def test_the_lines_of_the_new_file_are_asked_after_the_edit(self):
+        src = self.named_covers()
+        load = "def load():\n    a = 1\n\n"
+        c2 = {**C1, "id": "c2"}
+        for n, (old, new, before, after) in enumerate((
+            # Each edit moves code into `load`, which only the new file shows.
+            ("x = 1\n", "    x = 1\n", "4-4", "4-4"),
+            ("def other():\n    b = 2\n", "# def other():\n    b = 2\n", "4-4", "4-4"),
+            ("# note\nx = 1\n", "# note\n    x = 1\n    y = 2\n", "4-6", "4-7"),
+        )):
+            with self.subTest(old=old, new=new):
+                self.log.unlink(missing_ok=True)
+                src.write_text(load + old)
+                payload = {
+                    "session_id": f"n{n}",
+                    "tool_name": "Edit",
+                    "tool_use_id": "t",
+                    "tool_input": {"file_path": str(src), "old_string": old, "new_string": new},
+                    "cwd": str(self.repo),
+                }
+                self.spec({"imp:covers": {"stdout": "[]"}})
+                self.hook("preflight", payload)
+                src.write_text(load + new)
+                self.spec({"imp:covers": {"stdout": json.dumps([c2])}, "imp:verify": missing("c2")})
+                self.hook("pending", payload)
+                self.assertEqual(self.covers_args(), [["--lines", before], ["--lines", after]])
+                self.assertIn("`c2`", self.stop(f"n{n}")["reason"])
+
+    def edit_then_ask(self, session, path, on_disk, after):
+        """One edit of `path`; `after` is what the stub answers once the file is written."""
+        payload = {
+            "session_id": session,
+            "tool_name": "Edit",
+            "tool_use_id": "t",
+            "tool_input": {"file_path": str(path), "old_string": "line 3", "new_string": "X"},
+            "cwd": str(self.repo),
+        }
+        self.log.unlink(missing_ok=True)
+        self.spec({"imp:covers": {"stdout": json.dumps([C1])}})
+        self.hook("preflight", payload)
+        path.write_text(on_disk)
+        self.spec({"imp:covers": after, "imp:verify": missing("c1")})
+        return self.hook("pending", payload)
+
+    def test_a_contract_found_after_the_edit_is_named_once(self):
+        src = self.named_covers()
+        done = src.read_text().replace("line 3", "X")
+        c2 = {**C1, "id": "c2", "tests": []}  # no receipt will ask for it
+        both = {"stdout": json.dumps([C1, c2])}
+        text = self.edit_then_ask("s1", src, done, both)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("`c2`", text)
+        self.assertNotIn("`c1`", text)  # named before the edit
+        src.write_text(done.replace("X", "line 3"))
+        self.assertIsNone(self.edit_then_ask("s1", src, done, both))
+
+    def nested_repo(self):
+        """A second repository in the first; returns a source file of both."""
+        self.named_covers()
+        inner = self.repo / "inner"
+        (inner / "docs" / "contract").mkdir(parents=True)
+        (inner / ".imp.toml").write_text("approvals = 0\n")
+        (inner / "docs" / "contract" / "c1.md").write_text(
+            "---\nid: c1\ncovers: [src/a.rs::load]\n---\n"
+        )
+        (inner / "src").mkdir()
+        src = inner / "src" / "a.rs"
+        src.write_text("line 1\nline 3\n")
+        return src
+
+    def test_a_slow_repository_does_not_take_the_time_of_the_hook(self):
+        src = self.nested_repo()
+        for slow, quick in ((src.parents[1], self.repo), (self.repo, src.parents[1])):
+            with self.subTest(slow=slow):
+                self.spec({"imp:covers": {"stdout": json.dumps([C1]), "sleep_in": {str(slow): 60}}})
+                payload = {
+                    "session_id": f"s-{slow.name}",
+                    "tool_name": "Edit",
+                    "tool_input": {"file_path": str(src), "old_string": "line 3", "new_string": "X"},
+                    "cwd": str(self.repo),
+                }
+                # The slow one uses 1 s with --lines and 2 s without; both stay in the budget.
+                env = {"IMP_CONTRACT_TIMEOUT": "2", "IMP_CONTRACT_BUDGET": "6"}
+                out = self.hook("preflight", payload, env=env)
+                text = out["hookSpecificOutput"]["additionalContext"]
+                self.assertIn(f"repo：{quick}\n", text)
+                self.assertNotIn(f"repo：{slow}\n", text)
+        # The budget is the limit, not the number of repositories times the timeout.
+        self.spec({"imp:covers": {"stdout": "[]", "sleep": 60}})
+        start = time.monotonic()
+        self.hook("preflight", payload, env={"IMP_CONTRACT_BUDGET": "2"})
+        self.assertLess(time.monotonic() - start, 6)
+
+    def edit_of(self, session, path):
+        return {
+            "session_id": session,
+            "tool_name": "Edit",
+            "tool_use_id": "t",
+            "tool_input": {"file_path": str(path), "old_string": "line 3", "new_string": "X"},
+            "cwd": str(self.repo),
+        }
+
+    def test_a_hook_killed_after_the_edit_keeps_what_was_found_before(self):
+        src = self.named_covers()
+        payload = self.edit_of("s1", src)
+        self.spec({"imp:covers": {"stdout": json.dumps([C1])}})
+        self.hook("preflight", payload)
+        src.write_text(src.read_text().replace("line 3", "X"))
+        self.spec({"imp:covers": {"stdout": "[]", "sleep": 8}, "imp:verify": missing("c1")})
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.hook("pending", payload, timeout=3)
+        self.assertIn("`c1`", self.stop("s1")["reason"])
+
+    def test_a_slow_repository_after_the_edit_does_not_stop_the_others(self):
+        src = self.nested_repo()
+        inner = src.parents[1]
+        for slow, quick in ((inner, self.repo), (self.repo, inner)):
+            with self.subTest(slow=slow):
+                payload = self.edit_of(f"s-{slow.name}", src)
+                slowly = {"stdout": json.dumps([C1]), "sleep_in": {str(slow): 60}}
+                self.spec({"imp:covers": slowly, "imp:verify": missing("c1")})
+                env = {"IMP_CONTRACT_TIMEOUT": "2", "IMP_CONTRACT_BUDGET": "4"}
+                self.hook("preflight", payload, env=env)  # no cache for the slow one
+                self.hook("pending", payload, env=env)
+                self.assertIn(str(quick), self.stop(f"s-{slow.name}")["reason"])
+
+    def test_a_contract_that_was_too_slow_before_the_edit_is_named_after_it(self):
+        src = self.named_covers()
+        payload = self.edit_of("s1", src)
+        c2 = {**C1, "id": "c2", "tests": []}
+        self.spec({"imp:covers": {"stdout": "[]", "sleep": 60}})
+        self.assertIsNone(self.hook("preflight", payload, env={"IMP_CONTRACT_BUDGET": "1"}))
+        self.spec({"imp:covers": {"stdout": json.dumps([c2])}})
+        out = self.hook("pending", payload)
+        self.assertIn("`c2`", out["hookSpecificOutput"]["additionalContext"])
+
+    def test_a_slow_repository_leaves_time_for_the_others(self):
+        src = self.nested_repo()
+        inner = src.parents[1]
+        # The timeout of one lookup is as long as the whole budget, as in the defaults.
+        env = {"IMP_CONTRACT_TIMEOUT": "4", "IMP_CONTRACT_BUDGET": "4"}
+        slowly = {"stdout": json.dumps([C1]), "sleep_in": {str(inner): 60}}
+        self.spec({"imp:covers": slowly})
+        out = self.hook("preflight", self.edit_of("s1", src), env=env)
+        self.assertIn(f"repo：{self.repo}\n", out["hookSpecificOutput"]["additionalContext"])
+
+    def test_a_repository_that_is_not_asked_takes_no_time(self):
+        src = self.nested_repo()
+        inner = src.parents[1]
+        for contract in (self.repo / "docs" / "contract").glob("*.md"):
+            contract.write_text("---\nid: c1\n---\n")  # no covers
+        self.spec({"imp:covers": {"stdout": json.dumps([C1]), "sleep_in": {str(inner): 2.5}}})
+        env = {"IMP_CONTRACT_TIMEOUT": "8", "IMP_CONTRACT_BUDGET": "8"}
+        out = self.hook("preflight", self.edit_of("s1", src), env=env)
+        self.assertIn(f"repo：{inner}\n", out["hookSpecificOutput"]["additionalContext"])
+
+    def test_bad_output_of_one_repository_does_not_hide_the_others(self):
+        src = self.nested_repo()
+        inner = src.parents[1]
+        stub = Path(self.env["IMP_CONTRACT_MISE"])
+        for bad in ("no json", "null"):
+            with self.subTest(bad):
+                stub.write_text(
+                    STUB.replace(
+                        "ans = spec",
+                        f"if os.getcwd() == {str(inner)!r}: print({bad!r}); sys.exit(0)\nans = spec",
+                    )
+                )
+                self.spec({"imp:covers": {"stdout": json.dumps([C1])}})
+                out = self.hook("preflight", self.edit_of(f"s-{bad[:2]}", src))
+                self.assertIn("`c1`", out["hookSpecificOutput"]["additionalContext"])
+
+    def test_a_failed_check_still_names_the_contract(self):
+        self.named_covers()
+        contract = self.repo / "docs" / "contract" / "c1.md"
+        contract.write_text(contract.read_text() + "line 3\n")
+        c2 = {**C1, "id": "c2", "tests": [], "title": "a\u202eb"}
+        self.spec(
+            {
+                "imp:covers": {"stdout": json.dumps([c2])},
+                "imp:check": {"exit": 1, "stderr": "bad front matter"},
+            }
+        )
+        out = self.hook("pending", self.edit_of("s1", contract))
+        self.assertIn("bad front matter", out["reason"])
+        self.assertIn("`c2`", out["reason"])
+        self.assertNotIn("\u202e", out["reason"])
+
+    def test_a_large_rewrite_does_not_take_the_time_of_the_hook(self):
+        src = self.named_covers()
+        src.write_text("a\n" * 1990)
+        self.spec({"imp:covers": {"stdout": json.dumps([C1])}})
+        start = time.monotonic()
+        out = self.tool("Write", src, content="a\nb\n" * 995)
+        self.assertLess(time.monotonic() - start, 10)
+        self.assertIn("`c1`", out["hookSpecificOutput"]["additionalContext"])
+
+    def test_the_note_about_an_old_meta_leaves_no_contract_out(self):
+        self.named_covers()
+        root = self.repo
+        for depth in range(3):
+            root = root / f"{depth}{'d' * 100}"
+            (root / "docs" / "contract").mkdir(parents=True)
+            (root / ".imp.toml").write_text("approvals = 0\n")
+            (root / "docs" / "contract" / "c1.md").write_text(
+                "---\nid: c1\ncovers: [a.rs::load]\n---\n"
+            )
+        src = root / "a.rs"
+        src.write_text("line 3\n")
+        ids = self.many(400)
+        stub = Path(self.env["IMP_CONTRACT_MISE"])
+        stub.write_text(
+            STUB.replace("ans = spec", 'if "--lines" in sys.argv: sys.exit(2)\nans = spec')
+        )
+        out = self.hook("preflight", self.edit_of("s1", src))
+        text = out["hookSpecificOutput"]["additionalContext"]
+        self.assertEqual(text.count("mise run meta:bump"), 4)  # one for each repository
+        state = json.loads((self.state / "imp-contract" / "s1.json").read_text())
+        shown = [i for i in self.named(text, ids) for _ in range(text.count(f"`{i}`"))]
+        self.assertEqual(len(shown), len(state["reminded"]))
+
+    def pend(self, session, *paths):
+        for path in paths:
+            self.hook("pending", self.edit_of(session, path))
+
+    def test_an_error_in_one_repository_does_not_release_the_others(self):
+        src = self.nested_repo()
+        inner = src.parents[1]
+        self.spec({"imp:covers": {"stdout": json.dumps([C1])}, "imp:verify": missing("c1")})
+        self.pend("s1", src)
+        inner.rename(self.tmp / "gone")
+        out = self.stop("s1")
+        self.assertIn(str(self.repo), out["reason"])
+        self.assertNotIn(str(inner), out["reason"])
+        self.assertIn(str(inner), out["systemMessage"])  # released, and named
+
+    def test_stop_ends_within_its_budget(self):
+        src = self.nested_repo()
+        self.spec(
+            {
+                "imp:covers": {"stdout": json.dumps([C1])},
+                "imp:verify": {"stdout": "{}", "sleep": 60},
+            }
+        )
+        self.pend("s1", src)
+        start = time.monotonic()
+        out = self.stop("s1", env={"IMP_CONTRACT_STOP_BUDGET": "2"})
+        self.assertLess(time.monotonic() - start, 6)
+        self.assertIn("已放行", out["systemMessage"])
+
+    def test_stop_verifies_again_what_an_edit_touched_meanwhile(self):
+        src = self.named_covers()
+        for late in ("c1", "c2"):  # the Contract under verification, and another one
+            with self.subTest(late):
+                session = f"s-{late}"
+                self.spec({"imp:covers": {"stdout": json.dumps([C1])}})
+                self.pend(session, src)
+                # During the first verification a subagent edits a file of `late`.
+                hook = [sys.executable, str(HOOK), "pending"]
+                once = self.tmp / f"{late}.done"
+                stub = Path(self.env["IMP_CONTRACT_MISE"])
+                stub.write_text(
+                    STUB.replace(
+                        "ans = spec",
+                        f"""if task == "imp:verify" and not os.path.exists({str(once)!r}):
+    open({str(once)!r}, "w").close()
+    import subprocess
+    subprocess.run({hook!r}, input={json.dumps(self.edit_of(session, src))!r}, text=True, stdout=subprocess.DEVNULL)
+    print({json.dumps({"missing": []})!r}); sys.exit(0)
+ans = spec""",
+                    )
+                )
+                self.spec(
+                    {
+                        "imp:covers": {"stdout": json.dumps([{**C1, "id": late}])},
+                        "imp:verify": missing(late),
+                    }
+                )
+                self.assertIn(f"`{late}`", self.stop(session)["reason"])
+
+    def test_two_repositories_share_the_reminder_after_the_edit(self):
+        src = self.nested_repo()
+        many = [{**C1, "id": f"number-{n}", "title": "y" * 80} for n in range(80)]
+        out = self.edit_then_ask("s1", src, "line 1\nX\n", {"stdout": json.dumps([C1, *many])})
+        text = out["hookSpecificOutput"]["additionalContext"]
+        ids = [c["id"] for c in many]
+        self.assertEqual(self.named(text, ids), ids)
+        self.assertEqual(text.count("number-79"), 2)  # once for each repository
+
+    def test_a_failure_after_the_edit_keeps_what_was_found_before(self):
+        src = self.named_covers()
+        done = src.read_text().replace("line 3", "X")
+        self.edit_then_ask("s1", src, done, {"stdout": "no json"})
+        self.assertIn("`c1`", self.stop("s1")["reason"])
+
+    def test_a_file_that_a_formatter_changed_is_asked_as_a_whole(self):
+        src = self.named_covers()
+        done = "import x\n" + src.read_text().replace("line 3", "X")
+        self.edit_then_ask("s1", src, done, {"stdout": "[]"})
+        self.assertEqual(self.covers_args(), [["--lines", "3-3"], []])
+
+    def test_a_contract_that_gains_tests_reaches_the_stop_gate(self):
+        self.named_covers()
+        contract = self.repo / "docs" / "contract" / "c1.md"
+        contract.write_text(contract.read_text() + "line 3\n")
+        payload = self.edit_of("s1", contract)
+        self.spec({"imp:covers": {"stdout": json.dumps([{**C1, "tests": []}])}, "imp:check": {}})
+        self.hook("preflight", payload)
+        contract.write_text(contract.read_text().replace("line 3", "X"))
+        self.spec(
+            {
+                "imp:covers": {"stdout": json.dumps([C1])},
+                "imp:check": {},
+                "imp:verify": missing("c1"),
+            }
+        )
+        self.hook("pending", payload)
+        self.assertIn("`c1`", self.stop("s1")["reason"])
+
+    def test_an_attribute_reaches_the_declaration_below_it(self):
+        src = self.named_covers()
+        src.write_text("#[cfg(all())]\n// note\n\nfn load() {}\nfn other() {}\n")
+        self.tool("Edit", src, old_string="all()", new_string="any()")
+        self.assertEqual(self.covers_args(), [["--lines", "1-4"]])
+
+    def test_bad_output_for_lines_falls_back_to_the_whole_file(self):
+        src = self.named_covers()
+        stub = Path(self.env["IMP_CONTRACT_MISE"])
+        for bad in ("no json", "null"):
+            with self.subTest(bad):
+                self.log.unlink(missing_ok=True)
+                stub.write_text(
+                    STUB.replace(
+                        "ans = spec",
+                        f'if "--lines" in sys.argv: print({bad!r}); sys.exit(0)\nans = spec',
+                    )
+                )
+                self.hook("pending", self.edit_of(f"p{bad[:2]}", src))
+                out = self.hook("preflight", self.edit_of(f"s{bad[:2]}", src))
+                self.assertIn("`c1`", out["hookSpecificOutput"]["additionalContext"])
+
+    def test_a_name_that_starts_with_a_sign_is_a_name(self):
+        src = self.named_covers()
+        (self.repo / "docs" / "contract" / "c1.md").write_text(
+            "---\nid: c1\ncovers: [src/a.js::$load]\n---\n"
+        )
+        self.tool("Edit", src, old_string="line 3", new_string="X")
+        self.assertEqual(self.covers_args(), [["--lines", "3-3"]])
+
+    def test_a_repo_whose_contracts_name_no_function_gets_no_lines(self):
+        src = self.named_covers()
+        (self.repo / "docs" / "contract" / "c1.md").write_text(
+            "---\nid: c1\ncovers: [src/**]\n---\n"
+        )
+        self.tool("Edit", src, old_string="line 3", new_string="X")
+        self.assertEqual(self.covers_args(), [[]])
+
+    def test_a_meta_without_lines_falls_back_to_the_whole_file(self):
+        src = self.named_covers()
+        stub = Path(self.env["IMP_CONTRACT_MISE"])
+        stub.write_text(
+            STUB.replace(
+                "ans = spec",
+                'if "--lines" in sys.argv: sys.exit(2)\nans = spec',
+            )
+        )
+        out = self.tool("Edit", src, old_string="line 3", new_string="X")
+        text = out["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("`c1`", text)
+        self.assertIn("mise run meta:bump", text)
+        self.assertEqual(self.covers_args(), [["--lines", "3-3"], []])
+        # An old meta takes a name for a part of the glob and finds nothing; the note comes once.
+        self.spec({"imp:covers": {"stdout": "[]"}})
+        self.assertIsNone(self.tool("Edit", src, old_string="line 4", new_string="X"))
+
+    def test_a_second_edit_of_the_file_keeps_the_contracts_of_the_first(self):
+        src = self.named_covers()
+        c2 = {**C1, "id": "c2"}
+        for first, second in (("a", "b"), (None, None)):  # with and without tool_use_id
+            with self.subTest(first):
+                session = f"s-{first}"
+
+                def run(mode, use, session=session):
+                    return self.hook(
+                        mode,
+                        {
+                            "session_id": session,
+                            "tool_name": "Edit",
+                            "tool_input": {
+                                "file_path": str(src),
+                                "old_string": "line 3",
+                                "new_string": "X",
+                            },
+                            "cwd": str(self.repo),
+                            **({"tool_use_id": use} if use else {}),
+                        },
+                    )
+
+                self.spec({"imp:covers": {"stdout": json.dumps([C1])}})
+                run("preflight", first)
+                self.spec({"imp:covers": {"stdout": json.dumps([c2])}})
+                run("preflight", second)
+                run("pending", first)
+                self.spec({"imp:verify": missing("c1")})
+                self.assertIn("`c1`", self.stop(session)["reason"])
+                state = json.loads(
+                    (self.state / "imp-contract" / f"{session}.json").read_text()
+                )
+                self.assertIn("c1", state["pending"][str(self.repo)])
+
+    def test_an_edit_that_touches_no_contract_leaves_nothing_pending(self):
+        src = self.named_covers()
+        self.spec({"imp:covers": {"stdout": "[]"}, "imp:verify": missing("c1")})
+        self.assertIsNone(self.tool("Edit", src, old_string="line 3", new_string="X"))
+        self.edit("pending", src)
+        self.assertIsNone(self.stop())
 
     def test_pending_without_preflight_still_records(self):
         self.spec(
