@@ -31,7 +31,7 @@ task = sys.argv[3]
 with open(os.environ["STUB_LOG"], "a") as f:
     f.write(json.dumps({"cwd": os.getcwd(), "argv": sys.argv[1:]}) + "\n")
 ans = spec.get(task, {"exit": 9, "stderr": "no such task"})
-time.sleep(ans.get("sleep", 0))
+time.sleep(ans.get("sleep_in", {}).get(os.getcwd(), ans.get("sleep", 0)))
 sys.stdout.write(ans.get("stdout", ""))
 sys.stderr.write(ans.get("stderr", ""))
 sys.exit(ans.get("exit", 0))
@@ -438,7 +438,8 @@ class HookTest(unittest.TestCase):
         src.write_text(done.replace("X", "line 3"))
         self.assertIsNone(self.edit_then_ask("s1", src, done, both))
 
-    def test_two_repositories_share_the_reminder_after_the_edit(self):
+    def nested_repo(self):
+        """A second repository in the first; returns a source file of both."""
         self.named_covers()
         inner = self.repo / "inner"
         (inner / "docs" / "contract").mkdir(parents=True)
@@ -449,6 +450,33 @@ class HookTest(unittest.TestCase):
         (inner / "src").mkdir()
         src = inner / "src" / "a.rs"
         src.write_text("line 1\nline 3\n")
+        return src
+
+    def test_a_slow_repository_does_not_take_the_time_of_the_hook(self):
+        src = self.nested_repo()
+        for slow, quick in ((src.parents[1], self.repo), (self.repo, src.parents[1])):
+            with self.subTest(slow=slow):
+                self.spec({"imp:covers": {"stdout": json.dumps([C1]), "sleep_in": {str(slow): 60}}})
+                payload = {
+                    "session_id": f"s-{slow.name}",
+                    "tool_name": "Edit",
+                    "tool_input": {"file_path": str(src), "old_string": "line 3", "new_string": "X"},
+                    "cwd": str(self.repo),
+                }
+                # The slow one uses 1 s with --lines and 2 s without; both stay in the budget.
+                env = {"IMP_CONTRACT_TIMEOUT": "2", "IMP_CONTRACT_BUDGET": "6"}
+                out = self.hook("preflight", payload, env=env)
+                text = out["hookSpecificOutput"]["additionalContext"]
+                self.assertIn(f"repo：{quick}\n", text)
+                self.assertNotIn(f"repo：{slow}\n", text)
+        # The budget is the limit, not the number of repositories times the timeout.
+        self.spec({"imp:covers": {"stdout": "[]", "sleep": 60}})
+        start = time.monotonic()
+        self.hook("preflight", payload, env={"IMP_CONTRACT_BUDGET": "2"})
+        self.assertLess(time.monotonic() - start, 6)
+
+    def test_two_repositories_share_the_reminder_after_the_edit(self):
+        src = self.nested_repo()
         many = [{**C1, "id": f"number-{n}", "title": "y" * 80} for n in range(80)]
         out = self.edit_then_ask("s1", src, "line 1\nX\n", {"stdout": json.dumps([C1, *many])})
         text = out["hookSpecificOutput"]["additionalContext"]

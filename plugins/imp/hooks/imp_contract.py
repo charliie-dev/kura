@@ -88,6 +88,7 @@ EDIT_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit"})
 SAME_LIMIT = 3  # IMP_CONTRACT_SAME_LIMIT：同一組缺漏連續出現幾次就放行
 TOTAL_LIMIT = 6  # IMP_CONTRACT_TOTAL_LIMIT：一個 session 累計 block 幾次就放行
 TIMEOUT = 20  # IMP_CONTRACT_TIMEOUT：covers / check 的秒數；verify 給三倍
+BUDGET = 25  # IMP_CONTRACT_BUDGET：編輯前查 covers 的總秒數，所有 repo 共用；hook 上限是 30 秒
 DIFF_LIMIT = 4_000_000  # 差異兩邊的行數相乘超過這個數就不逐行比，整段都算改到
 BLAST_BUDGET = 15  # IMP_BLAST_BUDGET：imp:blast 掃描的秒數上限（mise 呼叫再多給 15 秒）
 _SESSION_RE = re.compile(r"[^A-Za-z0-9_-]")
@@ -257,7 +258,7 @@ def has_covers(root: Path, pattern: re.Pattern = _COVERS_RE) -> bool:
 
 
 def mise(
-    root: Path, task: str, *args: str, timeout: int
+    root: Path, task: str, *args: str, timeout: float
 ) -> subprocess.CompletedProcess:
     exe = os.environ.get("IMP_CONTRACT_MISE") or shutil.which("mise")
     if not exe:
@@ -471,16 +472,25 @@ def _covers_key(payload: dict, root: Path, path: str) -> str:
 
 
 def _covering(
-    root: Path, path: str, lines: str | None = None, notes: list[str] | None = None
+    root: Path,
+    path: str,
+    lines: str | None = None,
+    notes: list[str] | None = None,
+    deadline: float | None = None,
 ) -> list[dict] | None:
     # None：repo 沒有任何 covers（不必呼叫 mise）或 mise 失敗，都不留快取。
+    def within(seconds: float) -> float:
+        if deadline is None:
+            return seconds
+        return min(seconds, max(deadline - time.monotonic(), 0.01))
+
     if not has_covers(root):
         return None
     timeout = _int_env("IMP_CONTRACT_TIMEOUT", TIMEOUT)
     r = None
     if lines and has_covers(root, _NAMED_COVERS_RE):
         # 失敗多半是 repo 的 meta 還沒有 --lines，或 sem 裝不起來：退回整個檔。只給一半秒數，
-        # 逾時後那次重問才來得及在 hook 的 30 秒內做完。
+        # 留時間給那次重問。
         with contextlib.suppress(subprocess.TimeoutExpired):
             r = mise(
                 root,
@@ -488,11 +498,11 @@ def _covering(
                 "--lines",
                 lines,
                 path,
-                timeout=max(timeout // 2, 1),
+                timeout=within(max(timeout // 2, 1)),
             )
     failed = r if r is not None and r.returncode != 0 else None
     if r is None or failed:
-        r = mise(root, "imp:covers", path, timeout=timeout)
+        r = mise(root, "imp:covers", path, timeout=within(timeout))
     if failed and r.returncode == 0 and notes is not None:
         notes.append(
             f"{root} 的 `mise run imp:covers --lines` 失敗（exit {failed.returncode}）。meta 若是舊版，"
@@ -538,11 +548,17 @@ def preflight(payload: dict, session: str) -> dict | None:
     roots = imp_roots(path) if path else []
     lines, after = _edit_lines(payload, path) if roots else (None, None)
     notes: list[str] = []
-    found = [
-        (root, contracts)
-        for root in roots
-        if (contracts := _covering(root, path, lines, notes)) is not None
-    ]
+    deadline = time.monotonic() + _int_env("IMP_CONTRACT_BUDGET", BUDGET)
+    found = []
+    for root in roots:
+        try:
+            contracts = _covering(root, path, lines, notes, deadline)
+        except subprocess.TimeoutExpired as e:
+            # 不留快取：PostToolUse 會照整個檔再問一次。
+            print(f"imp-contract preflight: {root}: {e}", file=sys.stderr)
+            continue
+        if contracts is not None:
+            found.append((root, contracts))
     with session_state(session) as st:
         for root, contracts in found:
             # 空結果也快取，PostToolUse 就不必再問一次 mise。
