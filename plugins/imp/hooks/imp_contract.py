@@ -6,6 +6,9 @@
 
 - preflight（PreToolUse Write/Edit/MultiEdit/NotebookEdit）：改到某份 Contract `covers` 的檔，
   每個 session 每份 Contract 注入一次提醒（id、標題、tests、要跑的指令；份數多時只列 id）。不擋。
+  covers 可以只寫檔案裡的函式（`src/a.rs::load`）：本檔算出這次改到舊檔的哪幾行，交給
+  imp:covers --lines 判斷碰到誰；算不出行號，或 --lines 失敗，就照整個檔列。meta 舊到不認得
+  這種寫法時，寫函式的 Contract 查不出來，提醒裡會請 agent 更新 meta。
 - pending（PostToolUse 同上）：把該 Contract 記入本 session 待驗清單。改的是
   docs/contract/*.md 或 .imp.toml 時當場跑 imp:check，失敗就以 decision=block 把錯誤回給 agent。
   Contract 通過 imp:check 且 frontmatter 跟本 session 上次不同時，再跑 imp:blast（sem 找 covers
@@ -25,6 +28,8 @@
   4. Contract 的 `tests: []` 只提醒不要求收據；Contract 內容寫得對不對不在這裡判。
   5. imp:blast 是靜態分析的參考：sem 解不開的動態呼叫、dot 目錄裡的檔都不在清單內，
      沒列出的呼叫端不代表不存在。
+  6. covers 寫函式的 Contract，只在改到那些函式（或它列出的測試）時提醒；改到沒有任何 Contract
+     寫到的函式就不提醒。漏寫的函式要靠 Contract 審查與 repo 自己的全套測試補上。
 
 1. Surface 四分表：
 | 類別 | 範圍 |
@@ -63,6 +68,7 @@ Locked 面三路徑：
 from __future__ import annotations
 
 import contextlib
+import difflib
 import fcntl
 import hashlib
 import json
@@ -80,9 +86,12 @@ EDIT_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit"})
 SAME_LIMIT = 3  # IMP_CONTRACT_SAME_LIMIT：同一組缺漏連續出現幾次就放行
 TOTAL_LIMIT = 6  # IMP_CONTRACT_TOTAL_LIMIT：一個 session 累計 block 幾次就放行
 TIMEOUT = 20  # IMP_CONTRACT_TIMEOUT：covers / check 的秒數；verify 給三倍
+DIFF_LIMIT = 4_000_000  # 差異兩邊的行數相乘超過這個數就不逐行比，整段都算改到
 BLAST_BUDGET = 15  # IMP_BLAST_BUDGET：imp:blast 掃描的秒數上限（mise 呼叫再多給 15 秒）
 _SESSION_RE = re.compile(r"[^A-Za-z0-9_-]")
 _COVERS_RE = re.compile(r"^covers:", re.MULTILINE)
+# covers 裡寫了名稱的項目（src/a.rs::load）；內文誤中只會多帶一個 --lines，結果不變。
+_NAMED_COVERS_RE = re.compile(r"^(?:covers:|\s+- ).*[^\s:]::\w", re.MULTILINE)
 _CONTRACT_RE = re.compile(r"docs/contract/[^/]+\.md")
 _CONTROL_RE = re.compile(
     "[\x00-\x08\x0b-\x1f\x7f\u200e\u200f\u202a-\u202e\u2066-\u2069]"
@@ -237,10 +246,10 @@ def contract_rel(root: Path, path: str) -> str | None:
     return None
 
 
-def has_covers(root: Path) -> bool:
+def has_covers(root: Path, pattern: re.Pattern = _COVERS_RE) -> bool:
     for f in (root / "docs" / "contract").glob("*.md"):
         with contextlib.suppress(OSError):
-            if _COVERS_RE.search(f.read_text(encoding="utf-8", errors="replace")):
+            if pattern.search(f.read_text(encoding="utf-8", errors="replace")):
                 return True
     return False
 
@@ -310,6 +319,7 @@ def session_state(session: str):
             ("stop", {}),
             ("blast", {}),
             ("review_nudged", []),
+            ("notes", []),
         ):
             if not isinstance(state.get(key), type(empty)):
                 state[key] = empty
@@ -369,13 +379,99 @@ def _edited_path(payload: dict) -> str | None:
     )
 
 
-def _covering(root: Path, path: str) -> list[dict] | None:
+def _proposed(payload: dict, text: str) -> str | None:
+    """改完之後的內容；工具會自己報錯的（old_string 不在檔內）與 NotebookEdit 回 None。"""
+    tool, ti = payload.get("tool_name"), payload.get("tool_input") or {}
+    if tool == "Write":
+        content = ti.get("content")
+        return content if isinstance(content, str) else None
+    edits = ti.get("edits") if tool == "MultiEdit" else [ti] if tool == "Edit" else None
+    if not isinstance(edits, list):
+        return None
+    for e in edits:
+        e = e if isinstance(e, dict) else {}
+        old, new = e.get("old_string"), e.get("new_string")
+        if not isinstance(old, str) or not isinstance(new, str) or old not in text:
+            return None
+        text = text.replace(old, new, -1 if e.get("replace_all") else 1)
+    return text
+
+
+def changed_lines(old: str, new: str) -> str | None:
+    """new 改到 old 的哪幾行（從 1 起算），寫成 imp:covers --lines 的格式；沒有差異回 None。
+
+    純插入、或只換掉空行，算到前後最近的非空行，寧可多列。先去掉相同的頭尾，大檔只改一處時 difflib 才不會慢。"""
+    a, b = old.split("\n"), new.split("\n")
+    head = 0
+    while head < min(len(a), len(b)) and a[head] == b[head]:
+        head += 1
+    tail = 0
+    while tail < min(len(a), len(b)) - head and a[-1 - tail] == b[-1 - tail]:
+        tail += 1
+    x, y = a[head : len(a) - tail], b[head : len(b) - tail]
+    if not x and not y:
+        return None
+    if len(x) * len(y) > DIFF_LIMIT:
+        blocks = [(0, len(x))]
+    else:
+        ops = difflib.SequenceMatcher(None, x, y, autojunk=False).get_opcodes()
+        blocks = [(i1, i2) for tag, i1, i2, _, _ in ops if tag != "equal"]
+    out = []
+    for i1, i2 in blocks:
+        first, last = head + i1 + 1, head + i2
+        if not any(line.strip() for line in x[i1:i2]):
+            first, last = first - 1, last + 1
+            # 隔著空行加在函式或 class 尾端的程式也屬於它（Python 沒有結尾的括號可以碰到）。
+            while first > 1 and not a[first - 1].strip():
+                first -= 1
+            while last < len(a) and not a[last - 1].strip():
+                last += 1
+        out.append(f"{max(first, 1)}-{min(max(last, 1), len(a))}")
+    return ",".join(out)
+
+
+def _edit_lines(payload: dict, path: str) -> str | None:
+    try:
+        old = _read_regular(Path(os.path.realpath(path)))
+    except OSError:
+        return None
+    new = _proposed(payload, old) if old is not None else None
+    return changed_lines(old, new) if new is not None else None
+
+
+def _covers_key(payload: dict, root: Path, path: str) -> str:
+    # 帶 tool_use_id：每次編輯碰到的函式不同，同檔的另一次編輯不能蓋掉這次的答案。
+    return f"{root}\t{os.path.realpath(path)}\t{payload.get('tool_use_id') or ''}"
+
+
+def _covering(
+    root: Path, path: str, lines: str | None = None, notes: list[str] | None = None
+) -> list[dict] | None:
     # None：repo 沒有任何 covers（不必呼叫 mise）或 mise 失敗，都不留快取。
     if not has_covers(root):
         return None
-    r = mise(
-        root, "imp:covers", path, timeout=_int_env("IMP_CONTRACT_TIMEOUT", TIMEOUT)
-    )
+    timeout = _int_env("IMP_CONTRACT_TIMEOUT", TIMEOUT)
+    r = None
+    if lines and has_covers(root, _NAMED_COVERS_RE):
+        # 失敗多半是 repo 的 meta 還沒有 --lines，或 sem 裝不起來：退回整個檔。只給一半秒數，
+        # 逾時後那次重問才來得及在 hook 的 30 秒內做完。
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            r = mise(
+                root,
+                "imp:covers",
+                "--lines",
+                lines,
+                path,
+                timeout=max(timeout // 2, 1),
+            )
+    failed = r if r is not None and r.returncode != 0 else None
+    if r is None or failed:
+        r = mise(root, "imp:covers", path, timeout=timeout)
+    if failed and r.returncode == 0 and notes is not None:
+        notes.append(
+            f"{root} 的 `mise run imp:covers --lines` 失敗（exit {failed.returncode}）。meta 若是舊版，"
+            "covers 只寫函式的 Contract 不會列在這裡；跑 `mise run meta:bump` 更新後再改。"
+        )
     if r.returncode != 0:
         return None
     data = json.loads(r.stdout)
@@ -385,18 +481,26 @@ def _covering(root: Path, path: str) -> list[dict] | None:
 def preflight(payload: dict, session: str) -> dict | None:
     path = _edited_path(payload)
     # 先問完每個 repo 再記錄：後面的 repo 出錯時，前面的不會只留下「已提醒」卻沒有訊息。
+    roots = imp_roots(path) if path else []
+    lines = _edit_lines(payload, path) if roots else None
+    notes: list[str] = []
     found = [
         (root, contracts)
-        for root in (imp_roots(path) if path else [])
-        if (contracts := _covering(root, path)) is not None
+        for root in roots
+        if (contracts := _covering(root, path, lines, notes)) is not None
     ]
     groups = []
     with session_state(session) as st:
         for root, contracts in found:
             # 空結果也快取，PostToolUse 就不必再問一次 mise。
-            st["covers"][f"{root}\t{os.path.realpath(path)}"] = {
+            key = _covers_key(payload, root, path)
+            earlier = st["covers"].get(key)
+            earlier = earlier["contracts"] if isinstance(earlier, dict) else []
+            ids = {c["id"] for c in contracts}
+            st["covers"][key] = {
                 "root": str(root),
-                "contracts": contracts,
+                # 沒有 tool_use_id 的 client 共用一格，所以合併而不是取代。
+                "contracts": contracts + [c for c in earlier if c["id"] not in ids],
             }
             entries = []
             for c in contracts:
@@ -416,16 +520,20 @@ def preflight(payload: dict, session: str) -> dict | None:
         st["reminded"] += [
             f"{root}\t{cid}" for root, ids in shown.items() for cid in ids
         ]
-    if not groups:
+        fresh = [n for n in notes if n not in st["notes"]]
+        st["notes"] += fresh
+    if not groups and not fresh:
         return None
+    if groups:
+        fresh.insert(
+            0,
+            "imp-contract：這次的改動受下列 Contract 管。改動不能違反 Contract；若要改 Contract 本身，"
+            "先跟使用者確認。\n" + text,
+        )
     return {
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
-            "additionalContext": clean(
-                "imp-contract：這次要改的檔受下列 Contract 管。改動不能違反 Contract；若要改 Contract 本身，"
-                "先跟使用者確認。\n" + text,
-                9500,
-            ),
+            "additionalContext": clean("\n".join(fresh), 9500),
         }
     }
 
@@ -523,7 +631,7 @@ def blast_note(root: Path, rel: str, path: str, session: str) -> str | None:
         )
     if data.get("incomplete"):
         lines.append(
-            f"有 {data['incomplete']} 個 entity 的呼叫端 sem 沒能全部解析（別名、動態呼叫），"
+            f"有 {data['incomplete']} 個 entity 的呼叫端 sem 沒能全部找到（別名、動態呼叫、不認得的名稱），"
             "清單可能不完整。"
         )
     if data.get("truncated"):
@@ -557,7 +665,7 @@ def pending(payload: dict, session: str) -> dict | None:
     notes, failures = [], []
     for root in imp_roots(path) if path else []:
         with session_state(session) as st:
-            cached = st["covers"].pop(f"{root}\t{os.path.realpath(path)}", None)
+            cached = st["covers"].pop(_covers_key(payload, root, path), None)
         contracts = (
             cached["contracts"]
             if isinstance(cached, dict) and cached.get("root") == str(root)

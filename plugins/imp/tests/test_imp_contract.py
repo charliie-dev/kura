@@ -298,6 +298,152 @@ class HookTest(unittest.TestCase):
             self.assertGreater(len(sections), 2)
             self.assertEqual(text.count("number-79"), 2)
 
+    # ---- covers that name functions: the hook passes the changed lines -------------------
+
+    def named_covers(self):
+        (self.repo / "docs" / "contract" / "c1.md").write_text(
+            "---\nid: c1\ncovers:\n  - src/a.rs::load\n---\n"
+        )
+        src = self.repo / "src" / "a.rs"
+        src.write_text("".join(f"line {n}\n" for n in range(1, 11)))
+        return src
+
+    def tool(self, tool, path, **ti):
+        return self.hook(
+            "preflight",
+            {
+                "session_id": "s1",
+                "tool_name": tool,
+                "tool_input": {"file_path": str(path), **ti},
+                "cwd": str(self.repo),
+            },
+        )
+
+    def covers_args(self):
+        calls = [json.loads(x)["argv"][2:] for x in self.log.read_text().splitlines()]
+        return [c[1:-1] for c in calls if c[0] == "imp:covers"]
+
+    def test_changed_lines_go_to_covers(self):
+        src = self.named_covers()
+        text = src.read_text()
+        edit = lambda old, new, **kw: {"old_string": old, "new_string": new, **kw}
+        cases = [
+            # Context lines around the change are not part of it.
+            ("Edit", edit("line 3\nline 4\nline 5", "line 3\nX\nline 5"), "4-4"),
+            ("Edit", edit("line 6\n", ""), "6-6"),
+            ("Edit", edit("line 7\n", "line 7\nnew\n"), "7-8"),  # between two lines
+            ("Edit", edit("line", "row", replace_all=True), "1-10"),
+            (
+                "MultiEdit",
+                {"edits": [edit("line 2", "X"), edit("line 9", "Y")]},
+                "2-2,9-9",
+            ),
+            ("Write", {"content": text.replace("line 8", "X")}, "8-8"),
+            ("Write", {"content": "new\n" + text}, "1-1"),
+            # A blank line that becomes code can belong to what stands below it.
+            ("Write", {"content": text.replace("line 5\n", "line 5\nx\n")}, "5-6"),
+        ]
+        for tool, ti, want in cases:
+            with self.subTest(want):
+                self.log.unlink(missing_ok=True)
+                self.tool(tool, src, **ti)
+                self.assertEqual(self.covers_args(), [["--lines", want]])
+
+    def test_a_blank_line_that_changes_reaches_its_neighbours(self):
+        src = self.named_covers()
+        src.write_text("use x;\n\nfn load() {}\n")
+        self.tool("Edit", src, old_string="use x;\n\n", new_string="use x;\n#[a]\n")
+        self.assertEqual(self.covers_args(), [["--lines", "1-3"]])
+        # Code added below the last line of a function, after a blank line.
+        self.log.unlink()
+        src.write_text("def load():\n    a = 1\n\n\ndef other():\n    pass\n")
+        self.tool("Edit", src, old_string="a = 1\n", new_string="a = 1\n\n    b = 2\n")
+        self.assertEqual(self.covers_args(), [["--lines", "2-5"]])
+
+    def test_edits_without_known_lines_ask_for_the_whole_file(self):
+        src = self.named_covers()
+        for tool, ti in (
+            ("Edit", {"old_string": "absent", "new_string": "x"}),
+            ("Edit", {}),
+            ("Write", {"content": src.read_text()}),  # changes nothing
+            ("NotebookEdit", {"new_source": "x"}),
+        ):
+            with self.subTest(f"{tool} {sorted(ti)}"):
+                self.log.unlink(missing_ok=True)
+                self.tool(tool, src, **ti)
+                self.assertEqual(self.covers_args(), [[]])
+        self.log.unlink()
+        self.tool("Write", self.repo / "src" / "new.rs", content="x\n")
+        self.assertEqual(self.covers_args(), [[]])
+
+    def test_a_repo_whose_contracts_name_no_function_gets_no_lines(self):
+        src = self.named_covers()
+        (self.repo / "docs" / "contract" / "c1.md").write_text(
+            "---\nid: c1\ncovers: [src/**]\n---\n"
+        )
+        self.tool("Edit", src, old_string="line 3", new_string="X")
+        self.assertEqual(self.covers_args(), [[]])
+
+    def test_a_meta_without_lines_falls_back_to_the_whole_file(self):
+        src = self.named_covers()
+        stub = Path(self.env["IMP_CONTRACT_MISE"])
+        stub.write_text(
+            STUB.replace(
+                "ans = spec",
+                'if "--lines" in sys.argv: sys.exit(2)\nans = spec',
+            )
+        )
+        out = self.tool("Edit", src, old_string="line 3", new_string="X")
+        text = out["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("`c1`", text)
+        self.assertIn("mise run meta:bump", text)
+        self.assertEqual(self.covers_args(), [["--lines", "3-3"], []])
+        # An old meta takes a name for a part of the glob and finds nothing; the note comes once.
+        self.spec({"imp:covers": {"stdout": "[]"}})
+        self.assertIsNone(self.tool("Edit", src, old_string="line 4", new_string="X"))
+
+    def test_a_second_edit_of_the_file_keeps_the_contracts_of_the_first(self):
+        src = self.named_covers()
+        c2 = {**C1, "id": "c2"}
+        for first, second in (("a", "b"), (None, None)):  # with and without tool_use_id
+            with self.subTest(first):
+                session = f"s-{first}"
+
+                def run(mode, use, session=session):
+                    return self.hook(
+                        mode,
+                        {
+                            "session_id": session,
+                            "tool_name": "Edit",
+                            "tool_input": {
+                                "file_path": str(src),
+                                "old_string": "line 3",
+                                "new_string": "X",
+                            },
+                            "cwd": str(self.repo),
+                            **({"tool_use_id": use} if use else {}),
+                        },
+                    )
+
+                self.spec({"imp:covers": {"stdout": json.dumps([C1])}})
+                run("preflight", first)
+                self.spec({"imp:covers": {"stdout": json.dumps([c2])}})
+                run("preflight", second)
+                run("pending", first)
+                self.spec({"imp:verify": missing("c1")})
+                self.assertIn("`c1`", self.stop(session)["reason"])
+                state = json.loads(
+                    (self.state / "imp-contract" / f"{session}.json").read_text()
+                )
+                self.assertIn("c1", state["pending"][str(self.repo)])
+
+    def test_an_edit_that_touches_no_contract_leaves_nothing_pending(self):
+        src = self.named_covers()
+        self.spec({"imp:covers": {"stdout": "[]"}, "imp:verify": missing("c1")})
+        self.assertIsNone(self.tool("Edit", src, old_string="line 3", new_string="X"))
+        self.edit("pending", src)
+        self.assertIsNone(self.stop())
+
     def test_pending_without_preflight_still_records(self):
         self.spec(
             {"imp:covers": {"stdout": json.dumps([C1])}, "imp:verify": missing("c1")}

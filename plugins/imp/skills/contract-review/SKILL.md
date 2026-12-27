@@ -55,8 +55,9 @@ Read and Grep the repo; they edit nothing). Give each the packet and its brief b
 3. *Guarded*: map each obligation to the listed `tests` that would fail if it broke. An
    obligation no test guards, and a listed test that guards nothing in the Contract, are
    findings. `tests: []` is a finding unless the Contract says why review alone holds it.
-4. *Covers*: too wide (globs over files the obligation does not touch) or too narrow (callers in
-   the `imp:blast` result that the obligation reaches but `covers` leaves out).
+4. *Covers*: too wide (globs over files the obligation does not touch, or a whole file where a few
+   functions hold it) or too narrow (callers in the `imp:blast` result that the obligation reaches
+   but `covers` leaves out; a function that holds the obligation but has no `<file>::<name>` entry).
 5. *Unasked for*: classify each obligation by source: the requirement's own words, measured
    evidence (with where it was measured), or inferred. For an inferred one, state the concrete
    loss if it were dropped; no loss → `demote` or `drop`.
