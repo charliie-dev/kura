@@ -696,7 +696,7 @@ def review_nudge(root: Path, rel: str, session: str) -> str | None:
 
 def pending(payload: dict, session: str) -> dict | None:
     path = _edited_path(payload)
-    notes, failures = [], []
+    notes, failures, found = [], [], []
     for root in imp_roots(path) if path else []:
         rel = contract_rel(root, path)
         with session_state(session) as st:
@@ -707,9 +707,7 @@ def pending(payload: dict, session: str) -> dict | None:
             if cached.get("after") and not rel and has_covers(root, _NAMED_COVERS_RE):
                 later = _covering_after(root, path, cached["after"])
                 contracts += later
-                with session_state(session) as st:
-                    if reminder := _reminder(st, [(root, later)]):
-                        notes.append(reminder)
+                found.append((root, later))
         else:
             contracts = _covering(root, path)
         ids = [c["id"] for c in contracts or [] if c.get("tests")]
@@ -736,6 +734,10 @@ def pending(payload: dict, session: str) -> dict | None:
                 + f"\nrepo：{root}"
             )
     if not failures:
+        # 每個 repo 合成一則放最前面：總長有上限，記成已提醒的才不會被截掉。
+        with session_state(session) as st:
+            if reminder := _reminder(st, found):
+                notes.insert(0, reminder)
         if not notes:
             return None
         return {

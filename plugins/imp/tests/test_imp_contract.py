@@ -438,6 +438,24 @@ class HookTest(unittest.TestCase):
         src.write_text(done.replace("X", "line 3"))
         self.assertIsNone(self.edit_then_ask("s1", src, done, both))
 
+    def test_two_repositories_share_the_reminder_after_the_edit(self):
+        self.named_covers()
+        inner = self.repo / "inner"
+        (inner / "docs" / "contract").mkdir(parents=True)
+        (inner / ".imp.toml").write_text("approvals = 0\n")
+        (inner / "docs" / "contract" / "c1.md").write_text(
+            "---\nid: c1\ncovers: [src/a.rs::load]\n---\n"
+        )
+        (inner / "src").mkdir()
+        src = inner / "src" / "a.rs"
+        src.write_text("line 1\nline 3\n")
+        many = [{**C1, "id": f"number-{n}", "title": "y" * 80} for n in range(80)]
+        out = self.edit_then_ask("s1", src, "line 1\nX\n", {"stdout": json.dumps([C1, *many])})
+        text = out["hookSpecificOutput"]["additionalContext"]
+        ids = [c["id"] for c in many]
+        self.assertEqual(self.named(text, ids), ids)
+        self.assertEqual(text.count("number-79"), 2)  # once for each repository
+
     def test_a_failure_after_the_edit_keeps_what_was_found_before(self):
         src = self.named_covers()
         done = src.read_text().replace("line 3", "X")
