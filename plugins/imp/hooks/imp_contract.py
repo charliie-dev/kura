@@ -9,7 +9,8 @@
   covers 可以只寫檔案裡的函式（`src/a.rs::load`）：本檔算出這次改到舊檔的哪幾行，交給
   imp:covers --lines 判斷碰到誰；算不出行號，或 --lines 失敗，就照整個檔列。meta 舊到不認得
   這種寫法時，寫函式的 Contract 查不出來，提醒裡會請 agent 更新 meta。
-- pending（PostToolUse 同上）：把該 Contract 記入本 session 待驗清單。改的是
+- pending（PostToolUse 同上）：把該 Contract 記入本 session 待驗清單。covers 寫函式時，再用新檔的
+  行號問一次，併進隔壁函式的程式才不會漏；磁碟上的檔跟預期不同（例如 formatter 改過）就問整個檔。改的是
   docs/contract/*.md 或 .imp.toml 時當場跑 imp:check，失敗就以 decision=block 把錯誤回給 agent。
   Contract 通過 imp:check 且 frontmatter 跟本 session 上次不同時，再跑 imp:blast（sem 找 covers
   以外的呼叫端），有結果就以 additionalContext 提示；只提示，出錯只記稽核。
@@ -400,8 +401,8 @@ def _proposed(payload: dict, text: str) -> str | None:
 def changed_lines(old: str, new: str) -> str | None:
     """new 改到 old 的哪幾行（從 1 起算），寫成 imp:covers --lines 的格式；沒有差異回 None。
 
-    行數有增減、或縮排變深時，前後都算到最近的非空行，寧可多列：改到的行可能併進隔壁的函式，
-    或屬於它（例如它的 attribute）。改到的頭或尾是空行時，那一側也一樣。
+    行數有增減時，前後都算到最近的非空行，寧可多列：增減的行可能屬於隔壁的函式（例如它的
+    attribute）。改到的頭或尾是空行時，那一側也一樣。
     先去掉相同的頭尾，大檔只改一處時 difflib 才不會慢。"""
     a, b = old.split("\n"), new.split("\n")
     head = 0
@@ -421,16 +422,13 @@ def changed_lines(old: str, new: str) -> str | None:
     out = []
     for i1, i2, j1, j2 in blocks:
         first, last = head + i1 + 1, head + i2
-        moved = j2 - j1 != i2 - i1 or any(
-            len(q) - len(q.lstrip()) > len(p) - len(p.lstrip())
-            for p, q in zip(x[i1:i2], y[j1:j2])
-        )
+        resized = j2 - j1 != i2 - i1
         # 隔著空行加在函式或 class 尾端的程式也屬於它（Python 沒有結尾的括號可以碰到）。
-        if moved or not x[i1].strip():
+        if resized or not x[i1].strip():
             first -= 1
             while first > 1 and not a[first - 1].strip():
                 first -= 1
-        if moved or not x[i2 - 1].strip():
+        if resized or not x[i2 - 1].strip():
             last += 1
             while last < len(a) and not a[last - 1].strip():
                 last += 1
@@ -438,13 +436,32 @@ def changed_lines(old: str, new: str) -> str | None:
     return ",".join(out)
 
 
-def _edit_lines(payload: dict, path: str) -> str | None:
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _edit_lines(payload: dict, path: str) -> tuple[str | None, dict | None]:
+    """這次改到舊檔的哪幾行，以及新檔的行號與內容指紋（給 pending 用）。"""
     try:
         old = _read_regular(Path(os.path.realpath(path)))
     except OSError:
-        return None
+        return None, None
     new = _proposed(payload, old) if old is not None else None
-    return changed_lines(old, new) if new is not None else None
+    if new is None or new == old:
+        return None, None
+    after = {"lines": changed_lines(new, old), "digest": _digest(new)}
+    return changed_lines(old, new), after
+
+
+def _covering_after(root: Path, path: str, after: dict) -> list[dict]:
+    """改完後新檔的那些行屬於哪些 Contract；出錯回空清單，preflight 找到的照樣記入。"""
+    with contextlib.suppress(
+        OSError, RuntimeError, ValueError, subprocess.TimeoutExpired
+    ):
+        now = _read_regular(Path(os.path.realpath(path)))
+        same = now is not None and _digest(now) == after["digest"]
+        return _covering(root, path, after["lines"] if same else None) or []
+    return []
 
 
 def _covers_key(payload: dict, root: Path, path: str) -> str:
@@ -490,7 +507,7 @@ def preflight(payload: dict, session: str) -> dict | None:
     path = _edited_path(payload)
     # 先問完每個 repo 再記錄：後面的 repo 出錯時，前面的不會只留下「已提醒」卻沒有訊息。
     roots = imp_roots(path) if path else []
-    lines = _edit_lines(payload, path) if roots else None
+    lines, after = _edit_lines(payload, path) if roots else (None, None)
     notes: list[str] = []
     found = [
         (root, contracts)
@@ -503,12 +520,14 @@ def preflight(payload: dict, session: str) -> dict | None:
             # 空結果也快取，PostToolUse 就不必再問一次 mise。
             key = _covers_key(payload, root, path)
             earlier = st["covers"].get(key)
-            earlier = earlier["contracts"] if isinstance(earlier, dict) else []
+            earlier = earlier if isinstance(earlier, dict) else {}
             ids = {c["id"] for c in contracts}
             st["covers"][key] = {
                 "root": str(root),
                 # 沒有 tool_use_id 的 client 共用一格，所以合併而不是取代。
-                "contracts": contracts + [c for c in earlier if c["id"] not in ids],
+                "contracts": contracts
+                + [c for c in earlier.get("contracts", []) if c["id"] not in ids],
+                "after": after,
             }
             entries = []
             for c in contracts:
@@ -672,19 +691,21 @@ def pending(payload: dict, session: str) -> dict | None:
     path = _edited_path(payload)
     notes, failures = [], []
     for root in imp_roots(path) if path else []:
+        rel = contract_rel(root, path)
         with session_state(session) as st:
             cached = st["covers"].pop(_covers_key(payload, root, path), None)
-        contracts = (
-            cached["contracts"]
-            if isinstance(cached, dict) and cached.get("root") == str(root)
-            else _covering(root, path)
-        )
+        if isinstance(cached, dict) and cached.get("root") == str(root):
+            contracts = cached["contracts"]
+            # Contract 檔本身一定列得到自己，跟行號無關，不必再問。
+            if cached.get("after") and not rel and has_covers(root, _NAMED_COVERS_RE):
+                contracts += _covering_after(root, path, cached["after"])
+        else:
+            contracts = _covering(root, path)
         ids = [c["id"] for c in contracts or [] if c.get("tests")]
         if ids:
             with session_state(session) as st:
                 have = st["pending"].setdefault(str(root), [])
                 have += [i for i in ids if i not in have]
-        rel = contract_rel(root, path)
         if rel is None:
             continue
         r = mise(root, "imp:check", timeout=_int_env("IMP_CONTRACT_TIMEOUT", TIMEOUT))

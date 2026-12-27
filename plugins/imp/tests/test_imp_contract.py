@@ -383,19 +383,69 @@ class HookTest(unittest.TestCase):
         self.tool("Write", self.repo / "src" / "new.rs", content="x\n")
         self.assertEqual(self.covers_args(), [[]])
 
-    def test_code_that_moves_into_a_neighbour_reaches_it(self):
+    def test_the_lines_of_the_new_file_are_asked_after_the_edit(self):
         src = self.named_covers()
         load = "def load():\n    a = 1\n\n"
-        for old, new, want in (
-            ("x = 1\n", "    b = 2\n    c = 3\n", "2-5"),  # grows
-            ("x = 1\n", "    x = 1\n", "2-5"),  # the same number of lines, indented
-            ("def other():\n    b = 2\n", "    b = 2\n", "2-5"),  # its header goes away
-        ):
+        c2 = {**C1, "id": "c2"}
+        for n, (old, new, before, after) in enumerate((
+            # Each edit moves code into `load`, which only the new file shows.
+            ("x = 1\n", "    x = 1\n", "4-4", "4-4"),
+            ("def other():\n    b = 2\n", "# def other():\n    b = 2\n", "4-4", "4-4"),
+            ("# note\nx = 1\n", "# note\n    x = 1\n    y = 2\n", "4-6", "4-7"),
+        )):
             with self.subTest(old=old, new=new):
                 self.log.unlink(missing_ok=True)
                 src.write_text(load + old)
-                self.tool("Edit", src, old_string=old, new_string=new)
-                self.assertEqual(self.covers_args(), [["--lines", want]])
+                payload = {
+                    "session_id": f"n{n}",
+                    "tool_name": "Edit",
+                    "tool_use_id": "t",
+                    "tool_input": {"file_path": str(src), "old_string": old, "new_string": new},
+                    "cwd": str(self.repo),
+                }
+                self.spec({"imp:covers": {"stdout": "[]"}})
+                self.hook("preflight", payload)
+                src.write_text(load + new)
+                self.spec({"imp:covers": {"stdout": json.dumps([c2])}, "imp:verify": missing("c2")})
+                self.hook("pending", payload)
+                self.assertEqual(self.covers_args(), [["--lines", before], ["--lines", after]])
+                self.assertIn("`c2`", self.stop(f"n{n}")["reason"])
+
+    def edit_then_ask(self, session, path, on_disk, after):
+        """One edit of `path`; `after` is what the stub answers once the file is written."""
+        payload = {
+            "session_id": session,
+            "tool_name": "Edit",
+            "tool_use_id": "t",
+            "tool_input": {"file_path": str(path), "old_string": "line 3", "new_string": "X"},
+            "cwd": str(self.repo),
+        }
+        self.log.unlink(missing_ok=True)
+        self.spec({"imp:covers": {"stdout": json.dumps([C1])}})
+        self.hook("preflight", payload)
+        path.write_text(on_disk)
+        self.spec({"imp:covers": after, "imp:verify": missing("c1")})
+        self.hook("pending", payload)
+
+    def test_a_failure_after_the_edit_keeps_what_was_found_before(self):
+        src = self.named_covers()
+        done = src.read_text().replace("line 3", "X")
+        self.edit_then_ask("s1", src, done, {"stdout": "no json"})
+        self.assertIn("`c1`", self.stop("s1")["reason"])
+
+    def test_a_file_that_a_formatter_changed_is_asked_as_a_whole(self):
+        src = self.named_covers()
+        done = "import x\n" + src.read_text().replace("line 3", "X")
+        self.edit_then_ask("s1", src, done, {"stdout": "[]"})
+        self.assertEqual(self.covers_args(), [["--lines", "3-3"], []])
+
+    def test_an_edit_of_a_contract_is_asked_once(self):
+        self.named_covers()
+        contract = self.repo / "docs" / "contract" / "c1.md"
+        contract.write_text(contract.read_text() + "line 3\n")
+        done = contract.read_text().replace("line 3", "X")
+        self.edit_then_ask("s1", contract, done, {"stdout": "[]"})
+        self.assertEqual(len(self.covers_args()), 1)
 
     def test_a_name_that_starts_with_a_sign_is_a_name(self):
         src = self.named_covers()
