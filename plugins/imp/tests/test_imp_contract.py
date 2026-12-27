@@ -425,7 +425,18 @@ class HookTest(unittest.TestCase):
         self.hook("preflight", payload)
         path.write_text(on_disk)
         self.spec({"imp:covers": after, "imp:verify": missing("c1")})
-        self.hook("pending", payload)
+        return self.hook("pending", payload)
+
+    def test_a_contract_found_after_the_edit_is_named_once(self):
+        src = self.named_covers()
+        done = src.read_text().replace("line 3", "X")
+        c2 = {**C1, "id": "c2", "tests": []}  # no receipt will ask for it
+        both = {"stdout": json.dumps([C1, c2])}
+        text = self.edit_then_ask("s1", src, done, both)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("`c2`", text)
+        self.assertNotIn("`c1`", text)  # named before the edit
+        src.write_text(done.replace("X", "line 3"))
+        self.assertIsNone(self.edit_then_ask("s1", src, done, both))
 
     def test_a_failure_after_the_edit_keeps_what_was_found_before(self):
         src = self.named_covers()

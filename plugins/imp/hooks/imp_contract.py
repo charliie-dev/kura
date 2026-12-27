@@ -10,8 +10,9 @@
   imp:covers --lines 判斷碰到誰；算不出行號，或 --lines 失敗，就照整個檔列。meta 舊到不認得
   這種寫法時，寫函式的 Contract 查不出來，提醒裡會請 agent 更新 meta。
 - pending（PostToolUse 同上）：把該 Contract 記入本 session 待驗清單。covers 寫函式時，再用新檔的
-  行號問一次，併進隔壁函式的程式才不會漏；磁碟上的檔跟預期不同（例如 formatter 改過）就問整個檔。改的是
-  docs/contract/*.md 或 .imp.toml 時當場跑 imp:check，失敗就以 decision=block 把錯誤回給 agent。
+  行號問一次，併進隔壁函式的程式才不會漏；磁碟上的檔跟預期不同（例如 formatter 改過）就問整個檔。
+  這時才找到的 Contract 也提醒一次。
+  改的是 docs/contract/*.md 或 .imp.toml 時當場跑 imp:check，失敗就以 decision=block 把錯誤回給 agent。
   Contract 通過 imp:check 且 frontmatter 跟本 session 上次不同時，再跑 imp:blast（sem 找 covers
   以外的呼叫端），有結果就以 additionalContext 提示；只提示，出錯只記稽核。
   同一時點，每個 session 每份 Contract 提示一次用 contract-review skill 審內容。
@@ -503,6 +504,34 @@ def _covering(
     return [c for c in data if isinstance(c, dict) and isinstance(c.get("id"), str)]
 
 
+def _reminder(st: dict, found: list[tuple[Path, list[dict]]]) -> str | None:
+    """found 裡這個 session 還沒提醒過的 Contract；真的列出的記進 st。"""
+    groups = []
+    for root, contracts in found:
+        entries = []
+        for c in contracts:
+            if f"{root}\t{c['id']}" in st["reminded"]:
+                continue
+            tests = ", ".join(map(str, c.get("tests") or []))
+            tail = (
+                f"tests：{tests} → 收工前在 repo 根目錄跑 `mise run imp:run {c['id']}`"
+                if tests
+                else "沒有 tests，只靠 review 守住"
+            )
+            line = f"- `{c['id']}`（{c.get('path', '')}）：{c.get('title', '')}；{tail}"
+            entries.append((c["id"], line))
+        if entries:
+            groups.append((str(root), entries))
+    if not groups:
+        return None
+    text, shown = sections(groups, "repo：")
+    st["reminded"] += [f"{root}\t{cid}" for root, ids in shown.items() for cid in ids]
+    return (
+        "imp-contract：這次的改動受下列 Contract 管。改動不能違反 Contract；若要改 Contract 本身，"
+        "先跟使用者確認。\n" + text
+    )
+
+
 def preflight(payload: dict, session: str) -> dict | None:
     path = _edited_path(payload)
     # 先問完每個 repo 再記錄：後面的 repo 出錯時，前面的不會只留下「已提醒」卻沒有訊息。
@@ -514,7 +543,6 @@ def preflight(payload: dict, session: str) -> dict | None:
         for root in roots
         if (contracts := _covering(root, path, lines, notes)) is not None
     ]
-    groups = []
     with session_state(session) as st:
         for root, contracts in found:
             # 空結果也快取，PostToolUse 就不必再問一次 mise。
@@ -529,34 +557,13 @@ def preflight(payload: dict, session: str) -> dict | None:
                 + [c for c in earlier.get("contracts", []) if c["id"] not in ids],
                 "after": after,
             }
-            entries = []
-            for c in contracts:
-                if f"{root}\t{c['id']}" in st["reminded"]:
-                    continue
-                tests = ", ".join(map(str, c.get("tests") or []))
-                tail = (
-                    f"tests：{tests} → 收工前在 repo 根目錄跑 `mise run imp:run {c['id']}`"
-                    if tests
-                    else "沒有 tests，只靠 review 守住"
-                )
-                line = f"- `{c['id']}`（{c.get('path', '')}）：{c.get('title', '')}；{tail}"
-                entries.append((c["id"], line))
-            if entries:
-                groups.append((str(root), entries))
-        text, shown = sections(groups, "repo：")
-        st["reminded"] += [
-            f"{root}\t{cid}" for root, ids in shown.items() for cid in ids
-        ]
+        reminder = _reminder(st, found)
         fresh = [n for n in notes if n not in st["notes"]]
         st["notes"] += fresh
-    if not groups and not fresh:
+    if reminder:
+        fresh.insert(0, reminder)
+    if not fresh:
         return None
-    if groups:
-        fresh.insert(
-            0,
-            "imp-contract：這次的改動受下列 Contract 管。改動不能違反 Contract；若要改 Contract 本身，"
-            "先跟使用者確認。\n" + text,
-        )
     return {
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
@@ -698,7 +705,11 @@ def pending(payload: dict, session: str) -> dict | None:
             contracts = cached["contracts"]
             # Contract 檔本身一定列得到自己，跟行號無關，不必再問。
             if cached.get("after") and not rel and has_covers(root, _NAMED_COVERS_RE):
-                contracts += _covering_after(root, path, cached["after"])
+                later = _covering_after(root, path, cached["after"])
+                contracts += later
+                with session_state(session) as st:
+                    if reminder := _reminder(st, [(root, later)]):
+                        notes.append(reminder)
         else:
             contracts = _covering(root, path)
         ids = [c["id"] for c in contracts or [] if c.get("tests")]
@@ -730,7 +741,7 @@ def pending(payload: dict, session: str) -> dict | None:
         return {
             "hookSpecificOutput": {
                 "hookEventName": "PostToolUse",
-                "additionalContext": clean("\n\n".join(notes), 3500),
+                "additionalContext": clean("\n\n".join(notes), 9500),
             }
         }
     reason = "\n\n".join(failures)
