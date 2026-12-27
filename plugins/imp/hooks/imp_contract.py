@@ -319,6 +319,7 @@ def session_state(session: str):
         for key, empty in (
             ("reminded", []),
             ("pending", {}),
+            ("edits", {}),  # 待驗 Contract 各被記過幾次；Stop 用它認出驗證期間的編輯
             ("covers", {}),
             ("stop", {}),
             ("blast", {}),
@@ -473,6 +474,9 @@ def _await_receipts(st: dict, root: Path, contracts: list[dict]) -> None:
     if ids:
         have = st["pending"].setdefault(str(root), [])
         have += [i for i in ids if i not in have]
+        for i in ids:
+            key = f"{root}\t{i}"
+            st["edits"][key] = st["edits"].get(key, 0) + 1
 
 
 def _covers_key(payload: dict, root: Path, path: str) -> str:
@@ -811,19 +815,34 @@ def pending(payload: dict, session: str) -> dict | None:
     return {"decision": "block", "reason": reason}
 
 
-def _drop(st: dict, todo: dict[str, list[str]]) -> None:
-    """只移除 todo 裡的：驗證期間 subagent 可能又記了新的。"""
+def _drop(st: dict, todo: dict[str, list[str]], edits: dict[str, int]) -> None:
+    """只移除 todo 裡、開始驗證後沒再被編輯碰到的：subagent 可能同時在改檔。"""
     for root, ids in todo.items():
-        st["pending"][root] = [i for i in st["pending"].get(root, []) if i not in ids]
+        st["pending"][root] = [
+            i
+            for i in st["pending"].get(root, [])
+            if i not in ids
+            or st["edits"].get(f"{root}\t{i}") != edits.get(f"{root}\t{i}")
+        ]
 
 
 def stop(payload: dict, session: str) -> dict | None:
+    deadline = time.monotonic() + _int_env("IMP_CONTRACT_STOP_BUDGET", STOP_BUDGET)
+    for _ in range(3):
+        out, again = _verify_pending(session, deadline)
+        if not again:
+            return out
+    return None  # 一直有新的編輯：留在待驗清單，下次 Stop 再驗。
+
+
+def _verify_pending(session: str, deadline: float) -> tuple[dict | None, bool]:
+    """驗一次待驗清單。第二個值：全過，但驗證期間又有新的編輯，要再驗一次。"""
     with session_state(session) as st:
         todo = {root: list(ids) for root, ids in st["pending"].items() if ids}
+        edits = dict(st["edits"])
     if not todo:
-        return None
+        return None, False
     missing, errors, bad = [], [], {}
-    deadline = time.monotonic() + _int_env("IMP_CONTRACT_STOP_BUDGET", STOP_BUDGET)
     for n, (root, ids) in enumerate(sorted(todo.items())):
         try:
             r = mise(
@@ -869,15 +888,15 @@ def stop(payload: dict, session: str) -> dict | None:
         if errors:
             # 提示型偏安全：判不出來的 repo 放行，留下紀錄；其他 repo 照擋。
             audit({"event": "error-release", "session": session, "errors": errors})
-            _drop(st, bad)
+            _drop(st, bad, edits)
         if errors and not missing:
-            _drop(st, todo)
+            _drop(st, todo, edits)
             st["stop"] = {}
-            return released
+            return released, False
         if not missing:
-            _drop(st, todo)
+            _drop(st, todo, edits)
             st["stop"] = {}
-            return None
+            return None, any(st["pending"].values())
         fp = hashlib.sha256(
             "\n".join(sorted(f"{m['root']}\t{m['id']}" for m in missing)).encode()
         ).hexdigest()
@@ -895,7 +914,7 @@ def stop(payload: dict, session: str) -> dict | None:
                     "missing": ids,
                 }
             )
-            _drop(st, todo)
+            _drop(st, todo, edits)
             st["stop"] = {}
             return {
                 "systemMessage": clean(
@@ -903,7 +922,7 @@ def stop(payload: dict, session: str) -> dict | None:
                     + ", ".join(ids),
                     600,
                 )
-            }
+            }, False
         st["stop"] = {"fp": fp, "same": same, "total": total}
     by_root: dict[str, list[tuple[str, str]]] = {}
     for m in missing:
@@ -916,7 +935,7 @@ def stop(payload: dict, session: str) -> dict | None:
         + "\n跑到全過再結束；失敗就修好再跑。確定無法執行（例如需要使用者登入或網路）時，"
         "向使用者說明原因後結束。" + f"\n（第 {total} 次，同一組缺漏第 {same} 次）"
     )
-    return {"decision": "block", "reason": clean(reason, 9500), **released}
+    return {"decision": "block", "reason": clean(reason, 9500), **released}, False
 
 
 MODES = {"preflight": preflight, "pending": pending, "stop": stop}

@@ -632,26 +632,35 @@ class HookTest(unittest.TestCase):
         self.assertLess(time.monotonic() - start, 6)
         self.assertIn("已放行", out["systemMessage"])
 
-    def test_stop_keeps_a_contract_that_came_while_it_verified(self):
+    def test_stop_verifies_again_what_an_edit_touched_meanwhile(self):
         src = self.named_covers()
-        self.spec({"imp:covers": {"stdout": json.dumps([C1])}})
-        self.pend("s1", src)
-        # The verification itself plays the subagent that records another Contract.
-        state = self.state / "imp-contract" / "s1.json"
-        stub = Path(self.env["IMP_CONTRACT_MISE"])
-        stub.write_text(
-            STUB.replace(
-                "ans = spec",
-                f"""if task == "imp:verify":
-    s = json.load(open({str(state)!r}))
-    s["pending"][os.getcwd()].append("c2")
-    json.dump(s, open({str(state)!r}, "w"))
+        for late in ("c1", "c2"):  # the Contract under verification, and another one
+            with self.subTest(late):
+                session = f"s-{late}"
+                self.spec({"imp:covers": {"stdout": json.dumps([C1])}})
+                self.pend(session, src)
+                # During the first verification a subagent edits a file of `late`.
+                hook = [sys.executable, str(HOOK), "pending"]
+                once = self.tmp / f"{late}.done"
+                stub = Path(self.env["IMP_CONTRACT_MISE"])
+                stub.write_text(
+                    STUB.replace(
+                        "ans = spec",
+                        f"""if task == "imp:verify" and not os.path.exists({str(once)!r}):
+    open({str(once)!r}, "w").close()
+    import subprocess
+    subprocess.run({hook!r}, input={json.dumps(self.edit_of(session, src))!r}, text=True, stdout=subprocess.DEVNULL)
+    print({json.dumps({"missing": []})!r}); sys.exit(0)
 ans = spec""",
-            )
-        )
-        self.spec({"imp:verify": missing()})
-        self.assertIsNone(self.stop("s1"))
-        self.assertEqual(json.loads(state.read_text())["pending"], {str(self.repo): ["c2"]})
+                    )
+                )
+                self.spec(
+                    {
+                        "imp:covers": {"stdout": json.dumps([{**C1, "id": late}])},
+                        "imp:verify": missing(late),
+                    }
+                )
+                self.assertIn(f"`{late}`", self.stop(session)["reason"])
 
     def test_two_repositories_share_the_reminder_after_the_edit(self):
         src = self.nested_repo()
