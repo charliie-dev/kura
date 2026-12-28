@@ -154,6 +154,44 @@ Both pin `--model claude-opus-5-5` and a cost ceiling (3 and 6 USD). Add
 `plugins/<p>/evals/results/`, which git ignores. Suites so far: compose-lint, gate-authoring,
 handoff (trigger only: delivering a handoff needs Rex).
 
+## Related reading
+
+Many plugins here are adapted, in whole or in part, from [gggodlin-cc-harness][harness]; adapted
+files name their upstream in a header comment. Its author explains the reasoning behind several of
+the originals on [blog.gggodlin.com][blog] (in Traditional Chinese):
+
+- model-routing-gate: [model-routing] (a gate that blocks subagent dispatches naming no model)
+- pr-review: [decouple-review-standards] (one standards catalog, shared reviewer method),
+  [one-model-not-enough] (Codex and Gemini seats, cross-verification), [review-materiality-gate]
+  (the final materiality gate), [sem-blast-radius] (the sem blast-radius step)
+- imp (contract-review): [spec-review-round] (reviewing a spec before implementation)
+- read-image-shrink: [compress-storage-not-meaning] (the 150 KB / 1568 px `sips` hook)
+- always-on-size-gate: [workflow-change-backtest] (backtesting the gate on past commits; the
+  net-growth condition)
+- model-drift-watch: [decouple-workflow-from-models] (the motivation only: an alias such as `opus`
+  can start resolving to another model)
+
+Different approaches to the same problem; these plugins are not adapted from them:
+
+- agent-guard: [dcg-safety-lock] (a third-party shell guard with a human-entered release code;
+  agent-guard's ask explainer is adapted from the harness, and no post covers it)
+- precompact-handoff: [compact-guard] (a checkpoint restored after compaction, where this plugin
+  adds instructions to the compaction prompt)
+
+[harness]: https://github.com/GGGODLIN/gggodlin-cc-harness
+[blog]: https://blog.gggodlin.com/
+[model-routing]: https://blog.gggodlin.com/blog/model-routing/
+[decouple-review-standards]: https://blog.gggodlin.com/blog/decouple-review-standards/
+[one-model-not-enough]: https://blog.gggodlin.com/blog/one-model-not-enough/
+[review-materiality-gate]: https://blog.gggodlin.com/blog/review-materiality-gate/
+[sem-blast-radius]: https://blog.gggodlin.com/blog/sem-blast-radius/
+[spec-review-round]: https://blog.gggodlin.com/blog/spec-review-round/
+[compress-storage-not-meaning]: https://blog.gggodlin.com/blog/compress-storage-not-meaning/
+[workflow-change-backtest]: https://blog.gggodlin.com/blog/workflow-change-backtest/
+[decouple-workflow-from-models]: https://blog.gggodlin.com/blog/decouple-workflow-from-models/
+[dcg-safety-lock]: https://blog.gggodlin.com/blog/dcg-safety-lock/
+[compact-guard]: https://blog.gggodlin.com/blog/compact-guard/
+
 ## License
 
 MIT. Plugins adapted from other projects carry their upstream license beside the code
