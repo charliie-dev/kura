@@ -74,6 +74,9 @@ class JoinedLines(Fixture):
             ("cat <<'EOF' 2>&1 | head\nx\nEOF\ngit commit --no-gpg-sign -m x", SIGNING),
             # Data that looks like one, a here-document on another descriptor, text in a string.
             ("cat > f <<'O'\na <<'EOF' 2>&1 | b\nO\ncat <<'EOF' 2>&1 | head\nx\nEOF", None),
+            ("cat <<EOF 2>&1 >/dev/null | head\n$(ls)\nEOF", None),
+            # The data of this one may look at the file, which has to be opened after it is read.
+            ("cat <<EOF > log | head\n$(cat log)\nEOF", "could not be parsed"),
             ("cat 3<<'EOF' 2>&1 | head\nx\nEOF", "could not be parsed"),
             ("exec 3>&1; cat <<'EOF' >&3 | head\nx\nEOF", "could not be parsed"),
             ("cat <<-'EOF' 2>&1 | head\nx\n\tEOF\ncat <<'EOF' 2>&1 | head\nx\nEOF", None),

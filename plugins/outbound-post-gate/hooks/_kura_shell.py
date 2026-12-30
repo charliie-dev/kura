@@ -28,11 +28,19 @@ WORD_LISTS = {
 WORD = rb"""(?:[^\s;&|<>()'"`\\]|"[^"\n`\\]*"|'[^'\n]*')+"""
 # A here-document on stdin, then redirects of stdout and stderr. `>&3` could name what an earlier
 # redirect of the line opened, and a here-document on another descriptor could be what `>&` copies.
-HEREDOC = rb"""<<-?[ \t]*(?:'[\w.-]+'|"[\w.-]+"|\\?[\w.-]+)"""
-REDIRECT = rb"(?:[12]?>&[12](?![\w.])|(?:[12]?>[>|]?|&>>?)[ \t]*(?![&(])" + WORD + rb")"
-MOVABLE = re.compile(
-    rb"(?<![<\d])(?P<heredoc>" + HEREDOC + rb")(?P<redirects>(?:[ \t]+" + REDIRECT + rb")+)(?=[ \t]*(?:[|;&\n)]|$))"
-)
+# The data of one whose delimiter is not quoted may look at the files (`$(cat log)`), so only a
+# redirect that opens none goes in front of it.
+QUOTED = rb"""<<-?[ \t]*(?:'[\w.-]+'|"[\w.-]+"|\\[\w.-]+)"""
+PLAIN = rb"<<-?[ \t]*[\w.-]+"
+COPY = rb"[12]?>&[12](?![\w.])"
+OPENS = rb"(?:[12]?>[>|]?|&>>?)[ \t]*"
+MOVABLE = [
+    re.compile(
+        rb"(?<![<\d])(?P<heredoc>%b)(?P<redirects>(?:[ \t]+(?:%b|%b))+)(?=[ \t]*(?:[|;&\n)]|$))"
+        % (heredoc, COPY, OPENS + target)
+    )
+    for heredoc, target in ((QUOTED, rb"(?![&(])" + WORD), (PLAIN, rb"/dev/null(?![^\s|;&)])"))
+]
 DELIMITER = re.compile(rb"""(?<!<)<<(?!<)(-?)[ \t]*(['"\\]?)([\w.-]+)""")
 
 
@@ -96,7 +104,7 @@ def redirects_first(source):
                 waiting.pop(0)
         else:
             waiting = [(m[1], m[3]) for m in DELIMITER.finditer(line)]
-            found = MOVABLE.search(line)
+            found = next(filter(None, (form.search(line) for form in MOVABLE)), None)
             if found:
                 before, redirects = line[: found.start()], found["redirects"].strip()
                 moved.add(size + len(before) + len(redirects) + 2)
