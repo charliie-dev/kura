@@ -9,8 +9,9 @@ Two shapes of valid Bash that the parser gets wrong, each with an equivalent it 
   with a backslash, and read the next line as more words of the command: a `;` ends the line.
 - A redirect behind a here-document on a line that goes on (`cmd <<'EOF' 2>&1 | tail`,
   tree-sitter/tree-sitter-bash#350) is a syntax error to it: the redirect goes in front.
-Neither changes what the shell does. The text is for judging; the call runs as it was written unless
-a hook rewrites it for another reason.
+Both run the same commands. The text is for judging: the order of a redirect and a here-document can
+matter (`cat <<EOF > log` with `$(cat log)` in the data), so no call is rewritten from a text whose
+redirect moved, only from one with a `;` more.
 """
 
 import itertools
@@ -28,19 +29,11 @@ WORD_LISTS = {
 WORD = rb"""(?:[^\s;&|<>()'"`\\]|"[^"\n`\\]*"|'[^'\n]*')+"""
 # A here-document on stdin, then redirects of stdout and stderr. `>&3` could name what an earlier
 # redirect of the line opened, and a here-document on another descriptor could be what `>&` copies.
-# The data of one whose delimiter is not quoted may look at the files (`$(cat log)`), so only a
-# redirect that opens none goes in front of it.
-QUOTED = rb"""<<-?[ \t]*(?:'[\w.-]+'|"[\w.-]+"|\\[\w.-]+)"""
-PLAIN = rb"<<-?[ \t]*[\w.-]+"
-COPY = rb"[12]?>&[12](?![\w.])"
-OPENS = rb"(?:[12]?>[>|]?|&>>?)[ \t]*"
-MOVABLE = [
-    re.compile(
-        rb"(?<![<\d])(?P<heredoc>%b)(?P<redirects>(?:[ \t]+(?:%b|%b))+)(?=[ \t]*(?:[|;&\n)]|$))"
-        % (heredoc, COPY, OPENS + target)
-    )
-    for heredoc, target in ((QUOTED, rb"(?![&(])" + WORD), (PLAIN, rb"/dev/null(?![^\s|;&)])"))
-]
+HEREDOC = rb"""<<-?[ \t]*(?:'[\w.-]+'|"[\w.-]+"|\\?[\w.-]+)"""
+REDIRECT = rb"(?:[12]?>&[12](?![\w.])|(?:[12]?>[>|]?|&>>?)[ \t]*(?![&(])" + WORD + rb")"
+MOVABLE = re.compile(
+    rb"(?<![<\d])(?P<heredoc>" + HEREDOC + rb")(?P<redirects>(?:[ \t]+" + REDIRECT + rb")+)(?=[ \t]*(?:[|;&\n)]|$))"
+)
 DELIMITER = re.compile(rb"""(?<!<)<<(?!<)(-?)[ \t]*(['"\\]?)([\w.-]+)""")
 
 
@@ -104,7 +97,7 @@ def redirects_first(source):
                 waiting.pop(0)
         else:
             waiting = [(m[1], m[3]) for m in DELIMITER.finditer(line)]
-            found = next(filter(None, (form.search(line) for form in MOVABLE)), None)
+            found = MOVABLE.search(line)
             if found:
                 before, redirects = line[: found.start()], found["redirects"].strip()
                 moved.add(size + len(before) + len(redirects) + 2)

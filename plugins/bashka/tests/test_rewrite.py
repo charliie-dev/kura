@@ -58,9 +58,11 @@ class Rewrite(Fixture):
 
     def test_a_grep_on_a_line_of_its_own_is_rewritten(self):
         self.rewritten("a | b | c;\ngrep -rn s /a 2>/dev/null | head", "a | b | c;\ncommand grep -rn s /a 2>/dev/null | head")
-        # Two texts the parser reads wrong as they are (lib/shell_text.py).
+        # A text the parser reads wrong as it is (lib/shell_text.py).
         self.rewritten("a | b | c\ngrep -rn s /a 2>/dev/null | head", "a | b | c;\ncommand grep -rn s /a 2>/dev/null | head")
-        self.rewritten("cat <<'EOF' 2>&1 | head\nx\nEOF\ngrep -rn s /a | head", "cat  2>&1 <<'EOF' | head\nx\nEOF\ncommand grep -rn s /a | head")
+        # With its redirect in front this one may do something else, so it is not sent back.
+        self.passes("cat <<'EOF' 2>&1 | head\nx\nEOF\ngrep -rn s /a | head")
+        self.denied("cat <<'EOF' 2>&1 | head\nx\nEOF\npytest | tail", "pytest")
 
     def test_pipefail_prefix(self):
         self.rewritten("pytest -x 2>&1 | tail -n 20", "set -o pipefail; pytest -x 2>&1 | tail -n 20")

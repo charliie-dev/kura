@@ -793,10 +793,13 @@ class Classifier:
 
     def parse(self, source, nested=False, pipefail=False):
         self.budget.source(source, nested)
+        written = source
         source = readable(source, lambda text: getattr(self.tree(text), "root_node", None))
         if not nested:
-            # What the offsets of the rewrites count in.
+            # What the offsets of the rewrites count in, and whether it may be sent back: not with a
+            # redirect in another place (lib/shell_text.py).
             self.text = source
+            self.sendable = source.replace(b";", b"") == written.replace(b";", b"")
         return self.judge(source, nested, pipefail)
 
     def tree(self, source):
@@ -1739,6 +1742,7 @@ def main():
             # (anthropics/claude-code#109300): those get the denies.
             if (
                 claude
+                and classifier.sendable
                 and tool_name(payload) != "Monitor"
                 and payload.get("permission_mode") != "auto"
             ):

@@ -62,8 +62,9 @@ Nonmatches produce no output. Malformed JSON, conflicting aliases, truncated inp
 and controlled resource failures produce a valid deny. Two shapes of valid Bash that
 tree-sitter-bash 0.25.1 gets wrong are judged in an equivalent spelling (`lib/shell_text.py`), and the
 call runs as written unless a rule below rewrites it: a redirect after a heredoc on a line that goes
-on (`cmd <<'EOF' 2>&1 | tail`, tree-sitter/tree-sitter-bash#350) in front of the heredoc, and a line
-that the parser reads as more words of the one before it with a `;` in between. agent-guard and outbound-post-gate read the call
+on (`cmd <<'EOF' 2>&1 | tail`, tree-sitter/tree-sitter-bash#350) in front of the heredoc (such a call
+is never rewritten), and a line that the parser reads as more words of the one before it with a `;`
+in between. agent-guard and outbound-post-gate read the call
 the same way; update the three plugins together, since an older one does not see such a line. A
 syntax-error deny also names other valid Bash that the parser rejects and its rewrite: a bare `==` word, two heredocs on one line, and
 parentheses inside `${var:+...}`. The parser takes the words of a group, loop, branch or function
