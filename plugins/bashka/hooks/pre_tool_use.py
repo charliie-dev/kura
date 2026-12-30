@@ -34,7 +34,7 @@ Bypasses and where they stop:
 | `time git commit --no-gpg-sign`, `time curl …` piped into a shell | `time` is unwrapped like env and sudo |
 | a second hook also rewriting the command | out of this hook's reach: the last finisher wins, so only one hook may rewrite |
 | a project settings file or a `cd` hiding the sandbox setting | settings are searched from CLAUDE_PROJECT_DIR and the payload cwd up to the repository root (first `.git`), the worktree's main checkout and the managed files; any file enabling counts, no project file can turn the rules off; `--settings`, MDM and server-managed settings are invisible |
-| a line the parser joins to the command or redirect before it | `JOINED_LINES` deny (command, declaration, unset, file redirect) |
+| a line the parser joins to the command or redirect before it | `readable` ends the line before it, so it is judged as its own; where that does not help, `JOINED_LINES` deny (command, declaration, unset, file redirect) |
 """
 
 import time
@@ -50,6 +50,14 @@ import shlex
 import signal
 import sys
 from dataclasses import dataclass
+
+# The runner starts Python with -I, which leaves the script's directory out of sys.path.
+sys.path.append(os.path.dirname(os.path.realpath(__file__)))
+# No __pycache__ in the plugin's directory.
+sys.dont_write_bytecode, _kept = True, sys.dont_write_bytecode
+from _kura_shell import joined, readable
+
+sys.dont_write_bytecode = _kept
 
 # The fixed installer entry named in the deny message, resolved from this file, never from CWD.
 ENTRY = os.path.join(
@@ -110,7 +118,8 @@ PARSE_FAILURE = "shell syntax could not be parsed completely"
 # the next line as more arguments of the last stage, without an error node: that line's command
 # (`… | sort | head\ngit commit …`) is then hidden from every rule here and in agent-guard. It also
 # drops the newline after a command when the next line starts with a backslash (`ls\n\git …`); the
-# newline is then part of that line's first word.
+# newline is then part of that line's first word. `readable` (lib/shell_text.py) ends the earlier line
+# with `;` first; this is what it could not help.
 JOINED_LINES = "the parser read two lines as one command"
 JOINED_HINT = (
     "End the line before the joined one with `;` (the parser can lose the newline after a "
@@ -187,8 +196,7 @@ PIPE_STATUS = {"PIPESTATUS", "pipestatus"}
 # tree-sitter-bash 0.25.1 (grammar) rejects these valid forms; most refused transcript commands
 # were one of them, and the installer text alone gave the agent no way forward.
 PARSE_HINT = (
-    "The parser rejects some valid Bash: write redirects before a heredoc "
-    "(cmd 2>&1 <<'EOF' | head, not cmd <<'EOF' 2>&1 | head), quote a bare == "
+    "The parser rejects some valid Bash: write redirects before a heredoc, quote a bare == "
     "(echo '=='), start only one heredoc per line, and keep parentheses out of ${var:+...} "
     "words; or save a long "
     "script with the Write tool and run that file. If the command itself is "
@@ -296,16 +304,6 @@ def static_word(kind, text, children):
         return parts[0] if len(parts) == 1 else None
     except ValueError:
         return None
-
-
-def ends_heredoc_line(node, row):
-    """Whether the line `row` starts a here-document around the node, so that the next line is
-    its data."""
-    while node is not None and node.type != "heredoc_redirect":
-        node = node.parent
-    return node is not None and any(
-        c.type == "heredoc_start" and c.start_point[0] == row for c in node.children
-    )
 
 
 def shared_tmp(value):
@@ -795,15 +793,26 @@ class Classifier:
 
     def parse(self, source, nested=False, pipefail=False):
         self.budget.source(source, nested)
+        written = source
+        source = readable(source, lambda text: getattr(self.tree(text), "root_node", None))
+        if not nested:
+            # What the offsets of the rewrites count in, and whether it may be sent back: not with a
+            # redirect in another place (lib/shell_text.py).
+            self.text = source
+            self.sendable = source.replace(b";", b"") == written.replace(b";", b"")
         return self.judge(source, nested, pipefail)
 
-    def judge(self, source, nested, pipefail, reads_stages=False):
+    def tree(self, source):
         def read(offset, _point):
             self.budget.check()
             return source[offset : offset + 4096]
 
         tree = self.parser.parse(read, progress_callback=self.budget.progress)
         self.budget.check()
+        return tree
+
+    def judge(self, source, nested, pipefail, reads_stages=False):
+        tree = self.tree(source)
         if tree is None or tree.root_node.has_error:
             raise Deny(PARSE_FAILURE)
         # `set -o pipefail` turns it on when its command is visited, in source order;
@@ -971,25 +980,8 @@ class Classifier:
                 shared_tmp(i.literal) for c, i in named if c.type != "file_descriptor"
             ):
                 self.sandbox_rule("a redirect that writes under /tmp")
-        if node.type in {
-            "command",
-            "declaration_command",
-            "unset_command",
-            "file_redirect",
-        }:
-            # A simple command never holds a bare newline between two of its words. After
-            # `A=1 B=2` the parser reads on into the next line, but still names its command, and
-            # after a here-document's own line it reads on into the data.
-            if any(
-                (
-                    source[b.start_byte : b.start_byte + 1] == b"\n"
-                    or b"\n" in source[a.end_byte : b.start_byte].replace(b"\\\n", b"")
-                    and not (node.type == "command" and a.type == "variable_assignment")
-                )
-                and not ends_heredoc_line(node, a.end_point[0])
-                for a, b in itertools.pairwise(node.children)
-            ):
-                raise Deny(JOINED_LINES)
+        if joined(node, source):
+            raise Deny(JOINED_LINES)
         if node.type == "function_definition":
             defined = {source[c.start_byte : c.end_byte] for c in node.children[:2]}
             self.defines_grep |= b"grep" in defined
@@ -1750,10 +1742,11 @@ def main():
             # (anthropics/claude-code#109300): those get the denies.
             if (
                 claude
+                and classifier.sendable
                 and tool_name(payload) != "Monitor"
                 and payload.get("permission_mode") != "auto"
             ):
-                ok, rewritten = rewrite(classifier, command, parser, budget, sandbox)
+                ok, rewritten = rewrite(classifier, classifier.text, parser, budget, sandbox)
                 if ok:
                     issues = []
                 if rewritten is not None:

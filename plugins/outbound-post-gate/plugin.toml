@@ -1,5 +1,5 @@
 name = "outbound-post-gate"
-version = "0.1.0"
+version = "0.1.1"
 description = "Asks before a gh command posts text that names your private terms to a repository outside your own owners; the terms and owners come from your own config file"
 category = "security"
 keywords = ["hooks", "github", "privacy", "gh", "guard"]
@@ -17,4 +17,5 @@ matcher = "Bash"
 script = "outbound_post_gate.py"
 gate = "advisory"
 pydeps = true
+shell_text = true
 timeout = 10

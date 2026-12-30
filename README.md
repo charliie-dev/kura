@@ -111,6 +111,7 @@ timeout = 10
 # agents = ["grok"]                # run only under these agents (default: all)
 # pydeps = true                    # import the plugin-level `pydeps = "<lock>"` packages
 # explain = true                   # PreToolUse only: append the ask explainer's reading to asks
+# shell_text = true                # copy lib/shell_text.py next to the core as _kura_shell.py
 ```
 
 `explain = true` copies `lib/ask_explainer.py` into the plugin as `hooks/_kura_explain.py` (with its
@@ -119,6 +120,11 @@ a short Haiku reading of the call (`claude -p --model haiku --safe-mode`, at mos
 decisions pass through untouched, and `~/.local/state/agent-hooks/ask-explainer.disabled` turns it
 off. Claude Code shows a hook's reason only when that hook is the dialog's sole cause, so an ask a
 `permissions.ask` rule also matches, or an unsandboxed Bash call, shows no reading.
+
+`shell_text = true` copies `lib/shell_text.py` into the plugin as `hooks/_kura_shell.py`: a text that
+tree-sitter-bash reads the way the shell reads the command, for the few valid shapes it gets wrong.
+Every hook that parses the Bash call uses it, so that none passes a line another one cannot see.
+Release those plugins together.
 
 A security gate's hooks.json entry also gets `"onFailure": "block"`: Claude Code (2.1.295 and
 later) and Codex then block the call when the hook cannot start, crashes or times out. Grok ignores

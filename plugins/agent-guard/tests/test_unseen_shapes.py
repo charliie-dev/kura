@@ -284,6 +284,7 @@ class Unseen(Base):
         self.saved("git diff --name-only | xargs git checkout --", "A")
         self.saved("ls | xargs -n 1 echo", "")
         self.saved("git ls-files -m | xargs git checkout", "A")
+        self.saved("git checkout -- --detach", "A")
         self.saved('xargs "$OPTS" -n 1 git checkout -- < list', "A")
         self.saved('echo "$(cd @B && git log -1)"; git reset --hard', "A")
         self.saved('cd "$(git reset --hard; pwd)"', "A")
@@ -298,6 +299,113 @@ class Unseen(Base):
         for code in ("({} cd @B)", "{{ {} cd @B; }} | cat", "{{ {} cd @B; }} &"):
             self.saved(code.format("trap 'git reset --hard' EXIT;"), "AB")
         self.saved("(undo() { git reset --hard; }; trap undo EXIT; cd @B)", "AB")
+
+    def test_lines_and_heredocs_the_parser_reads_wrong(self):
+        self.check(
+            [
+                ("git log | sort | head\nterraform apply 2>&1 | tail", "ask"),
+                ("git log | sort | head\nterraform plan 2>&1 | tail", None),
+                ("ssh prod-web1 'bash -s' <<'EOF' 2>&1 | head\nsystemctl restart x\nEOF", "ask"),
+                ("cat <<'EOF' 2>&1 | head\nx\nEOF\nterraform apply", "ask"),
+                ("bash -c 'a | b | c\nterraform apply 2>&1 | tail'", "ask"),
+            ]
+        )
+        self.saved("cd @B\nls | sort | head\ngit reset --hard", "B")
+
+    def test_a_command_named_by_a_variable(self):
+        self.check(
+            [
+                ("TF=terraform; $TF apply", "ask"),
+                ("TF=terraform; $TF plan", None),
+                ('V=1.2; TF="mise x terraform@$V -- terraform"; nohup $TF apply x.tfplan &', "ask"),
+                ('if x; then TF=terraform; else TF=tofu; fi; "$TF" destroy', "ask"),
+                ("export G=gcloud; $G projects delete x --quiet", "ask"),
+                ('cmd=(terraform); cmd+=(apply -auto-approve); "${cmd[@]}"', "ask"),
+                ('cmd=(terraform); cmd+=(plan); "${cmd[@]}"', None),
+                ('cmd=(\n# deploy\nterraform apply\n); "${cmd[@]}"', "ask"),
+                ('c=(terraform); if x; then c+=(plan); else c+=(apply); fi; "${c[@]}"', "ask"),
+                ('c=(); [ -n "$DRY" ] && c+=(echo); c+=(terraform apply); "${c[@]}"', "ask"),
+                ("c=(terraform); " + "".join(f"x && c+=(-x{n}); " for n in range(12)) + 'c+=(apply); "${c[@]}"', "ask"),
+                ('run() { "$@"; }; c=(terraform apply); run "${c[@]}"', "ask"),
+                ('run() { "$@"; }; c=(terraform plan); run "${c[@]}"; say() { echo "$1"; }; T="terraform apply"; say "$T"', None),
+                ("C=sudo; $C id", "ask"),
+                # With no value the next word is the command.
+                ('RUN=""; [ -n "$DRY" ] && RUN=echo; $RUN terraform apply', "ask"),
+                ('DRY=; run() { $DRY "$@"; }; run terraform apply', "ask"),
+                ('RUN=echo; $RUN terraform apply; NONE=; $NONE; "$NONE" terraform apply', None),
+                ("TF=terraform; $TF >/dev/null 2>&1 apply", "ask"),
+                # One word with a blank in it, which names no command.
+                ('C="terraform apply"; "$C"', None),
+                # What a substitution prints is not the words it is written with.
+                ('C="git commit $(flags --no-verify )"; $C', None),
+                # Judged with some of its values only, within the time a call has.
+                ("\n".join(f'C="git log -{n}"; $C' for n in range(300)), None),
+                ('C="terraform apply"; $C; ' + "; ".join(f"C=c{n}" for n in range(31)), "ask"),
+            ]
+        )
+
+    def test_a_function_that_runs_its_arguments(self):
+        self.check(
+            [
+                ('run() { echo "+ $*"; "$@"; }; run terraform apply', "ask"),
+                ('run() { "$@"; }; run terraform plan; run git commit -m sudo', None),
+                ('try() { local n=$1; shift; "$@"; }; try 3 sudo id', "ask"),
+                ('try() { "${@:2}"; }; try 3 terraform apply', "ask"),
+                ('tf() { terraform -chdir=x "$@"; }; tf apply', "ask"),
+                ('a() { b "$@"; }; b() { "$@"; }; a terraform apply', "ask"),
+                ('f() { f "$@" x; }; f a', None),
+                ('run() { "$@"; }; run run terraform apply', "ask"),
+                # Each definition may be the one that runs.
+                ('if x; then run() { "$@"; }; else run() { echo "$@"; }; fi; run terraform apply', "ask"),
+                ('run() { "$@"; }; x && run() { echo "$@"; }; run terraform plan', None),
+                ('run() { echo; }; go() { run terraform apply; }; go; run() { "$@"; }; go', "ask"),
+                ('run() { echo; }; go() { for i in 1; do run sudo id; done; }; go; run() { "$@"; }; go', "ask"),
+                ('each() { [ $# = 0 ] && return; $1; shift; each "$@"; }; each ls id w "sudo id"', "ask"),
+                ('w() { q sudo id; }; trap w EXIT; q() { "$@"; }; q ls', "ask"),
+                ('for i in 1 2; do q sudo id; q() { "$@"; }; done', "ask"),
+                ('w() { q sudo id; }; q() { [ "$1" = ls ] && w; "$@"; }; q ls', "ask"),
+                ('go() { run sudo id; }; go; run() { "$@"; }; go', "ask"),
+                ("for i in 1; do eval 'f() { :; }'; done", None),
+                ('f() { f() { echo "$1"; }; f "$@"; }; f a', None),
+                ('a() { b() { a "$@"; }; a() { b "$@"; }; a x; }; b() { a y; }; a z; b', None),
+                ('try() { for i in 1 2; do "$@" && return; done; }; try ls; try terraform apply', "ask"),
+                # Only an unquoted one is split into words.
+                ('run() { $1; }; run "terraform apply"', "ask"),
+                ('run() { "$1"; }; run "terraform apply"', None),
+                ('run() { git commit -m "$*"; }; run fix --no-verify', None),
+                # The name of the file it writes there can be read.
+                ('run() { "$@"; }; run cp "$D/notes.txt" ~/.claude/', None),
+                ('run() { "$@"; }; run cp "$D/settings.json" ~/.claude/', "ask"),
+            ]
+        )
+        self.saved('run() { "$@"; }; cd @B; run git reset --hard', "B")
+
+    def test_arguments_that_shift_or_set_change(self):
+        self.check(
+            [
+                ('run() { shift; "$@"; }; run terraform apply', None),
+                ('run() { set -x; "$@"; }; run terraform apply', "ask"),
+                ('run() { if [ "$1" = -v ]; then shift; fi; "$@"; }; run terraform apply', "ask"),
+                ('run() { [ "$1" = -v ] && shift; "$@"; }; run -v terraform apply', "ask"),
+                ('run() { while [ "$1" = -v ]; do shift; done; "$@"; }; run -v -v terraform apply', "ask"),
+                ('run() { shift $((OPTIND - 1)); "$@"; }; run -v terraform apply', "ask"),
+                ('run() { shift $((OPTIND - 1)); "$@"; }; run -v terraform plan', None),
+                ('run() { while [ $# -gt 0 ]; do $1; shift; done; }; run ls "terraform apply"', "ask"),
+                ('run() { while x; do set -- "$@" y; done; "$@"; }; run terraform apply', "ask"),
+                ('run() { (shift); "$@"; }; run terraform apply', "ask"),
+                ('set -- terraform apply; "$@"', "ask"),
+                ('set -- sudo id; shift & "$@"', "ask"),
+                ('set -- terraform plan; "$@"', None),
+                ('run() { set -- terraform "$@"; "$@"; }; run apply', "ask"),
+            ]
+        )
+        # The second round runs it somewhere else.
+        self.saved('set -- git reset --hard; for d in 1 2; do "$@"; cd "$D"; done', "A", "ask")
+        # Within the time a call has.
+        defines = 'cc_() { for f in $D; do set -- "$@" -D "$f"; done; cc -c "$@"; }; '
+        self.check([(defines + "; ".join(f"cc_ f{n}.c" for n in range(60)), None)])
+        flags = "".join(f'[ -n "$O{n}" ] && set -- "$@" --o{n}; ' for n in range(20))
+        self.check([(f'go() {{ {flags}"$@"; }}; go {c}', v) for c, v in (("git log", None), ("terraform apply", "ask"))])
 
     def test_a_repository_named_at_run_time_asks(self):
         self.saved("GIT_DIR=@B/.git GIT_WORK_TREE=@B sh -c 'git reset --hard'", "", "ask")

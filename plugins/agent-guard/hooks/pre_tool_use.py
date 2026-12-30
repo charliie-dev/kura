@@ -23,15 +23,35 @@ arguments of a function that runs them), when a declaration or printf -v takes i
 expansion, when the parser misread the structure (a command named `}` or `do`, two lines joined into
 one command) and when the text holds a space the parser skips and the shells take for part of a word
 (a CR, a no-break or full-width space). A use is replaced when it is an argument, an assigned value
-or a redirect target (never the command's name; behind `time` the parser takes that for an
-argument), and not: before the assignment, before `:`, `[`, a non-ASCII byte or a line continuation,
+or a redirect target (never the command's name, see below; behind `time` the parser takes that for
+an argument), and not: before the assignment, before `:`, `[`, a non-ASCII byte or a line continuation,
 unquoted when the text mentions IFS or the word holds `{`, `}`, `~` or a following `<`/`>`, in a cd
 that may not run or that a wrapper runs (in a branch or loop, backgrounded, `command cd`), in a word
 whose own code holds such a cd or is misread (`bash -c "[ -d x ] && cd $R; …"`), or after the first
 `<<` unless a line scan confirms every heredoc: it ends on the parser's line, its own line does not
 go on below it (`<<EOF &&`), and any other `<<` is plain data. Everything else is analysed as before
 and asks as before; nothing is tracked through branches, loops or functions. Not covered: a name
-written by a word that only exists at run time (`read "$k"`).
+written by a word that only exists at run time (`read "$k"`). The same literal assigned again counts
+as one assignment.
+
+Commands named at run time (Shell.may_run): a command whose name is a variable (`$TF apply`,
+`"${cmd[@]}"`), or the first argument of a function (`run "${cmd[@]}"`), is judged once more with
+every value the text gives that variable, wherever it does, and one in a function that uses its
+arguments (`run() { "$@"; }`, `$1`, `--sql="$1"`) with the arguments of each call, in every
+definition it has by then. `shift` and `set --` are followed in the order they are written; one that
+may not run (`[ "$1" = -v ] && shift`) leaves the arguments as they were and as they would be, and
+both are judged. That only adds questions and snapshots: where the shell moves is still read from
+the words as written. Not covered: a value that comes from a command (`TF=$(command -v terraform)`),
+from the arguments (`local cmd=("$@")`), from another variable or a default (`TF=${TF:-terraform}`),
+one set by element (`cmd[0]=terraform`) or by a builtin (`read`, `printf -v`), a loop variable, a
+word with more to it (`$BIN/terraform`, `${TF:-terraform}`) or put together (`TF=terra; TF+=form`), arguments changed by `set` without `--`
+in front (`set terraform apply`), a redirect target (`cat > "$1"`), more than the last 32 values of
+a variable or the first 32 ways the arguments may be, a function handed its arguments by another
+program (xargs).
+
+Listing or printing a credential path (NAMES_ONLY: ls, stat, test, [, echo, printf) passes, unless
+the output is fed to something other than a read or filter tool, is kept in a file, or becomes words
+of another command (`ls ~/.ssh/id_* | xargs cat`, `ls … > keys`, `cat $(ls …)`).
 
 Human-controlled switches (Claude settings.json/settings.local.json in the config dir or
 any .claude dir, <config>/hooks/, the global state file .claude.json, ~/.local/state/
@@ -86,7 +106,8 @@ files, and .claude/settings[.local].json of $CLAUDE_PROJECT_DIR, the payload cwd
 ancestors up to the first .git (none without one) and a worktree's main checkout); a file that
 says true, or exists
 and cannot be read or parsed, keeps it on. --settings, MDM and server-managed settings cannot be
-seen. A runner called only for --version/--help passes; `go run mod@<exact version>` counts as a
+seen. With the sandbox off nothing contains what a runner fetches; it passes all the same, by the
+owner's choice. A runner called only for --version/--help passes; `go run mod@<exact version>` counts as a
 one-shot runner. Installs that persist (npm -g, pnpm/yarn/bun add, brew, pip, uv add, pipx, cargo, go install, gem, nix profile, nix-env -i, mise use/install
 with a backend) always ask. The sandbox is the containment: writes stay in its allowlist,
 credentials stay hidden, network goes through its proxy. A malicious package can still
@@ -244,9 +265,19 @@ import tempfile
 import tomllib
 from datetime import datetime
 
+# The runner starts Python with -I, which leaves the script's directory out of sys.path.
+sys.path.append(os.path.dirname(os.path.realpath(__file__)))
+# No __pycache__ in the plugin's directory.
+sys.dont_write_bytecode, _kept = True, sys.dont_write_bytecode
+from _kura_shell import readable
+
+sys.dont_write_bytecode = _kept
+
 TOTAL_SECONDS = 8.0
 MAX_BYTES = 1024 * 1024
 MAX_NESTING = 4
+# How many values of a variable, and ways the arguments of a function may be, are judged.
+MAX_KNOWN = 32
 MAX_PLACES = 24
 # Words that open a compound command. Behind `time` and `!` the parser takes them, and what
 # follows, for plain words.
@@ -469,6 +500,7 @@ MUTATE_VERB = re.compile(
 )
 AWS_READ_PREFIXES = (
     "describe-",
+    "count-",
     "get-",
     "list-",
     "head-",
@@ -505,6 +537,10 @@ AWS_GLOBAL_VALUES = {
 AWS_SECRET_OPERATIONS = {"get-secret-value", "get-login-password", "get-session-token"}
 TF_WRITE = {"apply", "destroy", "import", "taint", "untaint", "force-unlock", "refresh"}
 TF_STATE_WRITE = {"mv", "rm", "push", "replace-provider"}
+# cf command families whose every changing command takes --dry-run (cf 1.4.0).
+CF_DRY_RUN = {"accounts", "addressing", "dns", "iam", "rulesets", "ssl", "zones"}
+# Tools that show the name, size or date of a path they are given, never what is in it.
+NAMES_ONLY = {"ls", "stat", "test", "[", "echo", "printf"}
 CLOUD_VERB_FIRST = {"gcloud", "gsutil", "bq", "az", "cf", "gws"}
 CLOUD_API = re.compile(
     r"(^|[/@.])(api\.cloudflare\.com|[a-z0-9-]+\.googleapis\.com|"
@@ -524,6 +560,23 @@ CURL_DATA = (
     "-T",
     "--upload-file",
 )
+
+# curl options whose value is sent or printed, never a URL.
+CURL_TEXT = {
+    *CURL_DATA,
+    "-H",
+    "--header",
+    "-A",
+    "--user-agent",
+    "-e",
+    "--referer",
+    "-b",
+    "--cookie",
+    "-u",
+    "--user",
+    "-w",
+    "--write-out",
+}
 
 RUNNERS = {"just", "make", "task"}
 DEPLOY_ACTIONS = {
@@ -1547,14 +1600,27 @@ class Shell:
         # Where each loop and function around the code being read was left (break, return), and where
         # a function did what leaves the loop that calls it.
         self.leaves, self.returns, self.broken = [], [], frozenset()
-        # Bodies of the functions defined so far, read where they are called; defining holds the
-        # definitions being read.
-        self.functions, self.defining = {}, []
+        # Bodies of the functions defined so far, read where they are called: of each name the
+        # newest first, then those it replaced, any of which may be the one that runs (`[ -n "$DRY" ]
+        # && run() { echo "$@"; }`). redefined holds each change of them, for the keys of known;
+        # defining, the definitions being read.
+        self.functions, self.redefined, self.defining = {}, set(), []
         # Where the shell was after a loop or function body, per place it was read from. The node
         # is kept with it, so that no other tree gets its id.
         self.known = {}
+        # The words each variable of the text may hold, for a command that one names; the arguments
+        # the function being read may have, with None among them when they are not known; those
+        # each function being called was called with, the outermost call first; and whether what is
+        # being read is only what a name known at run time may call.
+        self.values, self.arguments, self.calling, self.guess = {}, (None,), {}, False
+        # The body of the function being read, and the SQL that functions take from their arguments:
+        # (body, reason, record) of the question it is, unless the calls settle it.
+        self.body, self.uncalled = None, []
         # Code of `trap` with what it knows, and the places the shell was in since.
         self.traps, self.visited = [], frozenset()
+        # Whether what the command prints becomes words or input of a command that may open it
+        # (`ls ~/.ssh/id_* | xargs cat`, `cat $(ls …)`).
+        self.fed = False
         # The left side of the list being read, once it was read itself, and where the shell was
         # then.
         self.walked, self.halfway = None, frozenset()
@@ -1563,6 +1629,7 @@ class Shell:
     def child(self):
         """A child shell: where it goes and what it defines ends with it."""
         saved = self.at, self.failed, self.functions, self.leaves, self.returns, self.broken
+        arguments = self.arguments
         self.functions, self.leaves, self.returns = dict(self.functions), [], []
         try:
             yield
@@ -1570,6 +1637,7 @@ class Shell:
             if self.traps:
                 self.visited |= self.at
             self.at, self.failed, self.functions, self.leaves, self.returns, self.broken = saved
+            self.arguments = arguments
 
     def lost(self):
         """The places after a cd to somewhere the text does not tell."""
@@ -1604,7 +1672,7 @@ class Shell:
 
     def parse(self, source):
         """(root node, text it was read from), None when the parser cannot read it."""
-        data, read = Source(source.encode("utf-8")), None
+        data, read = Source(self.readable(source).encode("utf-8")), None
         while data is not None:
             tree = self.parser.parse(data)
             if tree is None or tree.root_node.has_error:
@@ -1614,7 +1682,89 @@ class Shell:
                 break
             read = tree.root_node, data
             data = without_prefixes(*read)
+        if read is not None:
+            self.remember(*read)
         return read
+
+    def readable(self, source):
+        """The text for the parser: see lib/shell_text.py. Bashka passes such a call too."""
+
+        def parse(data):
+            return getattr(self.parser.parse(data), "root_node", None)
+
+        return readable(source.encode("utf-8"), parse).decode("utf-8")
+
+    def remember(self, root, data):
+        """Note every value the text gives a variable: `TF=terraform`, `T="mise x tf -- terraform"`,
+        `cmd=(terraform apply)`, `cmd+=(-auto-approve)`, and none at all with `RUN=`."""
+        for node in _walk(root):
+            if node.type != "variable_assignment":
+                continue
+            name, value = node.child_by_field_name("name"), node.child_by_field_name("value")
+            if name is None:
+                continue
+            if value is None:
+                words = ()
+            elif value.type == "array":
+                words = tuple(
+                    (self.literal(c, data), (str if one_word(c) else Loose)(self.text(c, data)))
+                    for c in value.named_children
+                    if c.type != "comment"
+                )
+            else:
+                spelled = self.literal(value, data)
+                if spelled is None and value.type == "string":
+                    spelled = self.text(value, data)[1:-1]
+                if spelled is None or "$(" in spelled or "`" in spelled:
+                    continue
+                words = tuple((None if "$" in word else word, word) for word in spelled.split())
+            known = self.values.setdefault(self.text(name, data), [])
+            added = [words]
+            if known and any(child.type == "+=" for child in node.children):
+                # Any of them may be the one it is added to (`if …; then cmd+=(a); else cmd+=(b); fi`).
+                added = [value + words for value in known]
+            known[:] = list(dict.fromkeys([*known, *added]))[-MAX_KNOWN:]
+
+    def may_run(self, words):
+        """The commands that one with run-time words may be, as far as the text tells: with the
+        arguments of the function it stands in, or with a value of the variable that names it or is
+        the first argument of a function (`run "${cmd[@]}"`)."""
+        texts = getattr(words, "texts", [])
+        if None not in words or len(texts) != len(words):
+            return
+        if any(text and ARGUMENT_WORD.fullmatch(text) for text in texts):
+            filled = [words.with_arguments(a) for a in self.arguments if a is not None]
+            filled = [f for index, f in enumerate(filled) if f is not words and f not in filled[:index]]
+            if filled:
+                yield from filled
+                return
+        index = words.index(None)
+        found = texts[index] and VARIABLE_WORD.fullmatch(texts[index])
+        name, before = unwrap(words[:index])
+        if not found or name is not None and (before or name not in self.functions):
+            return
+        quote, name, braced, array = found.groups()
+        for value in self.values.get(name or braced, ()):
+            if array or not quote or len(value) == 1:
+                yield words.filled(index, value)
+
+    def shifted(self, words, args):
+        """The arguments after `shift` or `set --`: both ways when it may not run, and every rest of
+        them when the count is not known."""
+        found, certain = [], self.certain(words.node)
+        for known in self.arguments:
+            if words[len(words) - len(args) - 1] == "set":
+                filled = words if known is None else words.with_arguments(known)
+                after = [filled.held(len(words) - len(args) + 1)]
+            elif known is None:
+                after = [None]
+            elif args and not (args[0] or "").isdigit():
+                after = [known[count:] for count in range(len(known) + 1)]
+            else:
+                count = int(args[0]) if args else 1
+                after = [known[count:] if count <= len(known) else known]
+            found += after if certain else [known, *after]
+        return tuple(dict.fromkeys(found))[:MAX_KNOWN]
 
     def text(self, node, data):
         return data[node.start_byte : node.end_byte].decode("utf-8")
@@ -1699,6 +1849,7 @@ class Shell:
                 # may make a directory in the last one.
                 self.at = self.lost()
             words, assignments, inner = Words(), [], []
+            words.node = node
             words._data, words._start = data, node.start_byte
             words._end = (outer or node).end_byte
             words._gaps = heredoc_bodies(outer or node)
@@ -1709,15 +1860,18 @@ class Shell:
                 elif field in {"name", "argument"}:
                     value = self.literal(child, data)
                     words.append(value)
-                    words.tails.append(
-                        static_tail(self.text(child, data)) if value is None else None
-                    )
+                    spelled = self.text(child, data) if value is None else None
+                    if value is None and not one_word(child):
+                        spelled = Loose(spelled)
+                    words.tails.append(static_tail(spelled) if value is None else None)
+                    words.texts.append(spelled)
                 elif child.type.endswith("redirect"):
                     inner.append(child)
             for redirect in redirects:
                 for late in self.late_words(redirect, data):
                     words.append(self.literal(late, data))
                     words.tails.append(None)
+                    words.texts.append(None)
             before, self.failed = self.at, None
             yield words, assignments, tuple(redirects) + tuple(inner)
             if self.traps:
@@ -1744,10 +1898,14 @@ class Shell:
         if kind == "pipeline":
             # Each stage runs in a child shell of its own; zsh runs the last one in this shell.
             start = failed = self.at
+            stages, fed = [c for c in node.children if c.is_named], self.fed
             for child in node.children:
                 self.at = start
                 last = (redirects, outer) if child == node.children[-1] else ()
+                later = stages[stages.index(child) + 1 :] if child in stages else []
+                self.fed = fed or not all(self.filter_stage(s, data) for s in later)
                 failed = yield from self.commands(child, data, *last)
+            self.fed = fed
             self.at |= start | failed
             return self.at
         if kind == "negated_command":
@@ -1757,8 +1915,10 @@ class Shell:
         if kind == "list":
             return (yield from self.commands(node.children[-1], data, redirects, outer))
         if kind in {"subshell", "command_substitution", "process_substitution"}:
+            fed, self.fed = self.fed, self.fed or kind != "subshell"
             with self.child():
                 yield from self.sequence(node.children, data)
+            self.fed = fed
             return self.at
         if kind in {"program", "compound_statement", "do_group"}:
             failed = yield from self.sequence(node.children, data)
@@ -1781,11 +1941,20 @@ class Shell:
                 # Read here for what it may ask about, and again where it is called.
                 name, body = node.child_by_field_name("name"), node.child_by_field_name("body")
                 self.defining.append(body)
+                around, self.body = self.body, body
                 with self.child():
+                    self.arguments = (None,)
                     for child in node.children:
                         yield from self.commands(child, data)
                 self.defining.pop()
-                self.functions[self.text(name, data)] = (body, data)
+                self.body = around
+                name = self.text(name, data)
+                before = self.functions.get(name, ())
+                newest = before[0][0].text if before else None
+                if newest != body.text:
+                    self.redefined.add((name, newest, body.text))
+                    others = (known for known in before if known[0].text != body.text)
+                    self.functions[name] = ((body, data), *others)
             else:
                 for child in node.children:
                     yield from self.commands(child, data)
@@ -1793,6 +1962,19 @@ class Shell:
         if node.start_byte in data.negated and kind in GROUPS:
             self.at, failed = failed, self.at
         return failed
+
+    def certain(self, node):
+        """Whether a command is a statement of its own of the function or script it is in, so that it
+        runs for sure."""
+        above, after = node.parent, node.next_sibling
+        if above is None or after is not None and after.type == "&":
+            return False
+        return (
+            above.type == "program"
+            and not self.nesting
+            or above.parent is not None
+            and above.parent.type == "function_definition"
+        )
 
     def sequence(self, nodes, data):
         """Statements one after the other, each from where the one before may have ended."""
@@ -1834,13 +2016,14 @@ class Shell:
         """A loop, read once from the same places. Where a `break 2` or `return` in it leaves
         counts for what is around it each time."""
         key = node.id, self.at, bool(self.defining), bool(self.traps), len(self.created)
+        key += self.arguments, self.fed, len(self.redefined), self.guess
         if key not in self.known:
             leaves, returns = self.leaves, self.returns
             self.leaves, self.returns = [frozenset()], [frozenset() for _ in returns[-1:]]
             yield from self.rounds(node, data)
-            self.known[key] = self.at, (*self.leaves, *self.returns), node
+            self.known[key] = self.at, (*self.leaves, *self.returns), self.arguments, node
             self.leaves, self.returns = leaves, returns
-        self.at, (broken, *returned), _ = self.known[key]
+        self.at, (broken, *returned), self.arguments, _ = self.known[key]
         self.leaves = [places | broken for places in self.leaves]
         self.broken |= broken
         if returned:
@@ -1848,24 +2031,34 @@ class Shell:
         return self.at
 
     def rounds(self, node, data):
-        """Rounds of a loop until one starts nowhere new. It may end before each of them."""
+        """Rounds of a loop until one starts nowhere new, and with no other arguments (`shift`) or
+        functions. It may end before each of them."""
         body = node.child_by_field_name("body")
         head = [c for c in node.children if c != body]
         condition = head[0].type in {"while", "until"}
         if not condition:
             yield from self.sequence(head, data)
         self.leaves.append(frozenset())
-        start, ends, settled = self.at, frozenset(), False
+        start, ends, seen, settled = self.at, self.at, self.arguments, False
         while not settled:
+            if not ends <= start:
+                # From a new place all of them count again, else those the last round added.
+                self.arguments = seen
             start |= ends
             self.at = over = start
+            functions = dict(self.functions)
             if condition:
                 over = yield from self.sequence(head, data)
                 if head[0].type == "until":
                     self.at, over = over, self.at
             failed = yield from self.commands(body, data)
             ends = self.at | failed | self.leaves[-1]
-            settled = ends <= start
+            self.arguments = added = tuple(a for a in self.arguments if a not in seen)
+            settled = ends <= start and (not added or len(seen) >= MAX_KNOWN)
+            seen += added
+            if functions != self.functions:
+                self.arguments, settled = seen, False
+        self.arguments = seen
         self.at = over | self.leaves.pop()
 
     @staticmethod
@@ -1886,7 +2079,15 @@ class Shell:
         extra = tuple(c for c in node.named_children if c != body)
         before = failed = self.at
         if body is not None:
+            # `a <<E | b`: the pipeline hangs under the here-document.
+            piped = body.type == "command" and any(
+                c.type == "pipeline" for redirect in extra for c in redirect.children
+            )
+            kept = self.keeps_output(extra, data)
+            fed, self.fed = self.fed, self.fed or piped or kept
             failed = yield from self.commands(body, data, redirects + extra, node)
+            # `exec > f`: from here on the output goes there.
+            self.fed = fed or kept and body.text == b"exec"
         # tree-sitter-bash hangs the redirect of `cd x && echo > f` or `a | b > f` on the whole
         # statement; Bash applies it to the last command.
         last = body
@@ -1991,6 +2192,10 @@ class Shell:
             self.nested(code, seen)
         # What a definition said does not count once its function was read where it is called.
         called = {node for node, _, defining, *_ in self.known if not defining}
+        exported = HANDS_OUT_FUNCTIONS.search(source)
+        for body, *question in self.uncalled:
+            if exported or body.id not in called:
+                self.decisions.ask_cloud(*question)
         self.decisions.discards = [
             (repos, operation, moves, not any(body.id in called for body in definition))
             for repos, operation, moves, definition in self.decisions.discards
@@ -2267,6 +2472,12 @@ class Shell:
         if any(a is not None and len(expand_braces(a)) > 1 for a in args):
             # `| sort {-o,copy.py}`: an option hidden in a brace group.
             return False
+        if base in self.functions or any(
+            (a or "").startswith("--file") or base == "file" and re.match(r"-\w*f", a or "")
+            for a in args
+        ):
+            # `sort --files0-from=-` opens the files that its input names.
+            return False
         if base in FILTER_TOOLS:
             return not filter_writes(base, args)
         return base in READ_TOOLS and not (
@@ -2296,7 +2507,7 @@ class Shell:
     def own_shell(self, code, words_seen, elsewhere=False):
         """Check code that a new shell runs: it knows no function of this one."""
         with self.child():
-            self.functions = {}
+            self.functions, self.arguments = {}, (None,)
             if elsewhere:
                 self.at = self.elsewhere()
             self.nested(code, words_seen)
@@ -2361,6 +2572,10 @@ class Shell:
         return None
 
     def local(self, words, assignments, redirects, data, words_seen):
+        for known in self.may_run(words):
+            # Only adds: what the words as written ask for, and where they move the shell, stays.
+            with self.child():
+                self.local(known, assignments, redirects, data, words_seen)
         name, args = unwrap(words)
         # sudo anywhere among the leading wrappers (`sudo x`, `env A=1 sudo x`, `timeout 5 sudo
         # x`, a bare `sudo -v`): formerly the settings rule Bash(sudo:*), moved here so the
@@ -2383,8 +2598,11 @@ class Shell:
         while name in {"builtin", "--"} and args and args[0] is not None:
             name, args = args[0], args[1:]
         before, prefixed = self.at, len(words) > len(args) + 1
+        if isinstance(words, Words) and (name == "shift" or name == "set" and args[:1] == ["--"]):
+            self.arguments = self.shifted(words, args)
         if name in self.functions:
-            self.call(name, words_seen)
+            known = words.held(len(words) - len(args)) if isinstance(words, Words) else None
+            self.call(name, words_seen, known)
             if prefixed:
                 # `env go` and `nohup go` find no function.
                 self.at, self.failed = self.at | before, self.failed | before
@@ -2441,7 +2659,7 @@ class Shell:
             replaced = any(n in GIT_CONFIG_ENV for n, _ in assignments) or any(
                 w is not None and w.split("=", 1)[0] in GIT_CONFIG_ENV for w in words
             )
-            self.git(args, elsewhere, replaced)
+            self.git(args, elsewhere, replaced, word_texts(words, args))
         elif base == "ssh":
             self.ssh(args, redirects, data, words_seen)
         elif base in {"scp", "rsync"}:
@@ -2466,7 +2684,7 @@ class Shell:
             self.installers(base, args, words_seen, redirects, data)
         # The redirects are opened before a function or `eval` moves the shell.
         after, self.at = self.at, before
-        self.credentials(base, args)
+        self.credentials(base, args, self.only_shows(name, args, assignments, redirects, data))
         self.redirect_reads(base, redirects, data)
         self.prod_arguments(base, args, words)
         # unwrap returns a suffix of words, so the arguments' tails are the same suffix.
@@ -2475,10 +2693,27 @@ class Shell:
         self.switch_writes(base, args, redirects, data, tails)
         self.at = after
 
-    def call(self, name, words_seen):
-        """Read a function's body from where it is called."""
-        body, data = self.functions[name]
+    def call(self, name, words_seen, args=None):
+        """Read a function's body from where it is called, with its arguments when they are known
+        and the body uses them."""
+        (body, data), *replaced = self.functions[name]
+        if replaced:
+            with self.child():
+                # Only adds, as in local().
+                self.functions[name] = tuple(replaced)
+                self.call(name, words_seen, args)
+        outside = self.calling.get(name, ())
+        if not ARGUMENT_USE.search(body.text):
+            args = None
+        elif outside and args is None:
+            args = outside[-1]
+        elif outside and args not in outside and len(args) >= len(outside[-1] or ()):
+            # Called again from inside itself, and not with fewer (`run run terraform apply`): the
+            # second such call has arguments that count as not known, so that it ends.
+            again = any(len(calls) > 1 for calls in self.calling.values())
+            args = None if self.guess or again else args
         key = body.id, self.at, bool(self.defining), bool(self.traps), len(self.created)
+        key += args, self.fed, len(self.redefined), self.guess
         if key not in self.known:
             # A call of itself from the same places adds nothing.
             self.known[key] = self.at, self.at, frozenset(), body
@@ -2486,7 +2721,11 @@ class Shell:
             broken, self.broken = self.broken, frozenset()
             walked, self.walked = self.walked, None
             self.returns.append(frozenset())
+            outer = self.arguments, self.calling, self.body
+            self.arguments, self.calling = (args,), {**self.calling, name: (*outside, args)}
+            self.body = body
             failed = self.run(body, data, words_seen)
+            self.arguments, self.calling, self.body = outer
             left = self.returns.pop()
             self.known[key] = self.at | left, failed | left, self.broken, body
             self.leaves, self.broken, self.walked = leaves, broken, walked
@@ -2498,11 +2737,12 @@ class Shell:
     def call_any(self, words_seen):
         """A command named only at run time (`"$fn"`, `"$@"`) may be any function defined so far."""
         start = ends = failed = self.at
+        guess, self.guess = self.guess, True
         for name in list(self.functions):
             self.at = start
             self.call(name, words_seen)
             ends, failed = ends | self.at, failed | self.failed
-        self.at, self.failed = ends, failed
+        self.at, self.failed, self.guess = ends, failed, guess
 
     def leave(self, name, args):
         """exit, return, break, continue: nothing behind it runs from here. `return` does nothing
@@ -2719,12 +2959,12 @@ class Shell:
 
     # -- H4: git ---------------------------------------------------------------------
 
-    def git(self, args, elsewhere=False, replaced=False):
+    def git(self, args, elsewhere=False, replaced=False, texts=()):
         sub, rest = git_parts(args, None)[1:]
         if sub is None:
             # A subcommand that cannot be told may be one that runs the hooks: a hook option
             # spelled out before it asks, unless it is core.hooksPath=/dev/null.
-            self.git_hooks(args, None, [], set())
+            self.git_hooks(args, None, [], set(), texts)
             # `git --git-dir="$X" reset --hard`: what looks like a discard behind a word known
             # only at run time.
             for index, word in enumerate(args if None in args else []):
@@ -2745,7 +2985,7 @@ class Shell:
             self.decisions.ask(
                 f"git {sub} with GIT_CONFIG_* set may drop the configured git hooks"
             )
-        self.git_hooks(args, sub, rest, flags)
+        self.git_hooks(args, sub, rest, flags, texts)
         if (
             sub == "worktree"
             and rest[:1] == ["remove"]
@@ -2782,7 +3022,7 @@ class Shell:
             found.add((repo, fresh))
         self.decisions.discards.append((found, operation, moves, self.defining[:1]))
 
-    def git_hooks(self, args, sub, rest, flags):
+    def git_hooks(self, args, sub, rest, flags, texts):
         """Skipping or rerouting git hooks (main-pre-push among them) asks."""
         if sub in HOOKED and "--no-verify" in flags:
             self.decisions.ask(f"git {sub} --no-verify skips the git hooks")
@@ -2795,7 +3035,12 @@ class Shell:
             if value == sub and (index == 0 or args[index - 1] not in GIT_VALUE_OPTIONS):
                 break
             if value == "-c" and index + 1 < len(args):
-                options.append(args[index + 1])
+                # `-c "user.email=$E"`: which setting it is can be read.
+                key = SPELLED_KEY.match(texts[index + 1] or "")
+                # An included file may hold any setting.
+                known = key and not key[1].lower().startswith("include")
+                known = known and not isinstance(texts[index + 1], Loose)
+                options.append(key[1] if known else args[index + 1])
             elif value is not None and value.startswith("--config-env="):
                 options.append(value.removeprefix("--config-env="))
             elif value == "--config-env" and index + 1 < len(args):
@@ -3003,7 +3248,11 @@ class Shell:
             self.decisions.ask("bq query may change data (not a plain SELECT/WITH)")
             return
         verb = first_verb(args)
-        if verb is None:
+        texts = word_texts(words, args)
+        if verb is None or base == "cf" and cf_only_shows(args, texts):
+            return
+        calls_decide = base == "gcloud" and self.sql_of_call(texts)
+        if base == "gcloud" and reads_sql(args, texts) or calls_decide and not self.defining:
             return
         reason = f"{base} {verb} changes cloud or account state"
         if base != "gcloud":
@@ -3011,16 +3260,36 @@ class Shell:
             return
         facts = {gcloud_facts(words, assignments, place) for place, _ in self.at}
         state, project = facts.pop() if len(facts) == 1 else ("hard", None)
-        self.decisions.ask_cloud(
-            reason,
-            {
-                "state": state,
-                "project": project,
-                "summary": gcloud_command_name(words),
-            },
-        )
+        record = {
+            "state": state,
+            "project": project,
+            "summary": gcloud_command_name(words),
+        }
+        if calls_decide:
+            self.uncalled.append((self.defining[-1], reason, record))
+        else:
+            self.decisions.ask_cloud(reason, record)
+
+    def sql_of_call(self, texts):
+        """Whether the calls of the function a command stands in decide about its SQL
+        (`q() { gcloud sql instances execute-sql i --sql="$1"; }`): each is read with its arguments
+        filled in. In a definition that holds until the end, when a function that nothing here
+        called asks; in a call whose argument is not known it does not, nor in a function that may
+        change its arguments."""
+        if self.body is None or re.search(rb"\b(?:shift|set)\b", self.body.text):
+            return False
+        for text in texts:
+            found = text and text.startswith("--sql=") and ARGUMENT_WORD.fullmatch(text)
+            if found and (one := found["one"] or found["long"]):
+                return bool(self.defining) or all(
+                    known is not None and known_sql(known, int(one)) for known in self.arguments
+                )
+        return False
 
     def aws(self, args):
+        if any(a is not None and a.split("=", 1)[0] == "--generate-cli-skeleton" for a in args):
+            # Prints the parameters of the operation; no request is sent.
+            return
         # Read operations are a small, regular set; everything else changes state.
         operands = positional(args, set(), AWS_GLOBAL_VALUES)
         if len(operands) < 2:
@@ -3061,7 +3330,18 @@ class Shell:
             )
 
     def curl(self, args):
-        if not any(a is not None and CLOUD_API.search(a) for a in args):
+        # A cloud host in a body or header (an S3 xmlns) is not where the request goes, unless the
+        # URL is only known at run time.
+        urls, text = [], False
+        for index, arg in enumerate(args):
+            if arg == "--" and not text:
+                urls += args[index + 1 :]
+                break
+            if not text and (arg or "").split("=", 1)[0] not in CURL_TEXT:
+                urls.append(arg)
+            text = not text and arg in CURL_TEXT
+        known = args if None in urls else urls
+        if not any(a is not None and CLOUD_API.search(a) for a in known):
             return
         method = None
         for index, arg in enumerate(args):
@@ -3346,8 +3626,20 @@ class Shell:
                 self.decisions.ask(f"{base} touches credential path {arg}")
                 return
 
-    def credentials(self, base, args):
-        self.credential_path(base, args)
+    def only_shows(self, name, args, assignments, redirects, data):
+        """Whether the command shows the paths it is given to the reader, and to nothing that may
+        open them."""
+        stores = name == "printf" and args and (args[0] is None or args[0].startswith("-v"))
+        return (
+            posixpath.basename(name) in NAMES_ONLY
+            and posixpath.dirname(name) in {"", "/bin", "/usr/bin"}
+            and not any(variable == "PATH" for variable, _ in assignments)
+            and not (stores or self.fed or self.keeps_output(redirects, data))
+        )
+
+    def credentials(self, base, args, shown=False):
+        if not shown:
+            self.credential_path(base, args)
         operands = [a for a in args if a is not None and not a.startswith("-")]
         token = (
             (base == "gh" and operands[:2] == ["auth", "token"])
@@ -4157,6 +4449,96 @@ class Words(list):
     def __init__(self):
         super().__init__()
         self.tails = []
+        # The text of each run-time word, None for a static one.
+        self.texts = []
+        # The command they were read from.
+        self.node = None
+
+    def held(self, start):
+        """The words from start on as arguments: each with its text, for one known only at run time."""
+        return tuple(zip(self[start:], self.texts[start:]))
+
+    def filled(self, index, values):
+        """A copy with the word at index replaced by the given words and their texts. A run-time word
+        keeps what its text starts with (`--project=`), and no `$` that would be filled in again."""
+        copy = Words()
+        texts = [text if word is None else None for word, text in values]
+        copy.extend([*self[:index], *(word for word, _ in values), *self[index + 1 :]])
+        tails = [text and static_tail(text) for text in texts]
+        copy.tails = [*self.tails[:index], *tails, *self.tails[index + 1 :]]
+        starts = [text and type(text)(re.split(r"[$`]", text)[0]) for text in texts]
+        copy.texts = [*self.texts[:index], *starts, *self.texts[index + 1 :]]
+        copy.node = self.node
+        return copy
+
+    def with_arguments(self, known):
+        """The words with the arguments of a function filled in, itself when none of them takes any."""
+        filled = self
+        for index in range(len(self) - 1, -1, -1):
+            found = self.texts[index] and ARGUMENT_WORD.fullmatch(self.texts[index])
+            if not found:
+                continue
+            every = found["every"] or found["rest"]
+            if every:
+                taken = known[max(int(found["start"] or 1) - 1, 0) :]
+                if every == "*" and found["quote"]:
+                    words = [word for word, _ in taken]
+                    taken = ((None if None in words else " ".join(words), None),)
+            else:
+                at = int(found["one"] or found["long"]) - 1
+                taken = known[at : at + 1]
+            if found["option"]:
+                if len(taken) != 1 or taken[0][0] is None:
+                    continue
+                taken = ((found["option"] + taken[0][0], None),)
+            elif not found["quote"]:
+                # Bash splits the value of an unquoted one into words.
+                taken = [
+                    pair
+                    for word, text in taken
+                    for pair in ([(None, text)] if word is None else [(w, None) for w in word.split()])
+                ]
+            filled = filled.filled(index, taken)
+        return filled
+
+
+# A word that is one variable (`$TF`, `"${TF}"`, `"${cmd[@]}"`) or takes the arguments of a function
+# or script (`"$@"`, `"${@:2}"`, `$1`, `--sql="$1"`).
+VARIABLE_WORD = re.compile(r"(\"?)\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)(\[[@*]\])?\})\1")
+SPELLED_KEY = re.compile(r"\"?([A-Za-z][\w.-]*=)")
+ARGUMENT_USE = re.compile(rb"\$\{?[@*1-9]")
+ARGUMENT_WORD = re.compile(
+    r"(?P<option>--[\w-]+=)?(?P<quote>\"?)\$(?:(?P<every>[@*])|(?P<one>[1-9])"
+    r"|\{(?:(?P<rest>[@*])(?::(?P<start>\d+))?|(?P<long>\d+))\})(?P=quote)"
+)
+# What runs a function where its calls are not read: exported to another shell or printed into its
+# code, behind `coproc`, or in an alias.
+HANDS_OUT_FUNCTIONS = re.compile(
+    r"\b(?:export|declare|typeset)\s+(?:-\w+\s+)*-\w*f|\ballexport\b|\bset\s+(?:-\w+\s+)*-\w*a"
+    r"|\b(?:coproc|alias)\s"
+)
+
+
+class Loose(str):
+    """The text of a run-time word that may be no argument or several (`$X`, `"${a[@]}"`)."""
+
+    __slots__ = ()
+
+
+def one_word(node):
+    """Whether the shell makes exactly one argument of a word, whatever its expansions hold."""
+    if node.type == "string":
+        return not any("expansion" in c.type and b"@" in c.text for c in node.children)
+    if node.type == "concatenation":
+        return all(map(one_word, node.named_children))
+    return node.type in {"word", "raw_string", "ansi_c_string", "number", "arithmetic_expansion"}
+
+
+def word_texts(words, args):
+    """How each run-time word among the arguments is written, None where not known. unwrap returns a
+    suffix of the words, so the texts are the same suffix."""
+    texts = getattr(words, "texts", [])
+    return texts[len(words) - len(args) :] if len(texts) == len(words) else [None] * len(args)
 
 
 # A run-time word ending in /NAME with NAME spelled out, optionally closing a "…" string.
@@ -4816,6 +5198,9 @@ def git_discard(sub, rest, flags):
         if "--force" in flags or "f" in letters:
             # -f throws local changes away, also when it creates (-b) or resets (-B) a branch.
             return "checkout -f -B" if "B" in letters else "checkout"
+        if "--detach" in rest[: rest.index("--") if "--" in rest else None] or "d" in letters:
+            # Takes a commit, never a path, and refuses to overwrite a local change.
+            return None
         creates = "--orphan" in flags or not letters.isdisjoint("bB")
         operand = "--" in flags or any(a is None or not a.startswith("-") for a in rest)
         return "checkout" if operand and not creates else None
@@ -4910,6 +5295,190 @@ def short_has(word, letters):
         and not word.startswith("--")
         and len(word) > 1
         and any(letter in word[1:] for letter in letters)
+    )
+
+
+def loose(text):
+    """Whether a run-time word may be no argument or several, by its text."""
+    return text is None or isinstance(text, Loose)
+
+
+def cf_only_shows(args, texts):
+    """A cf call that changes nothing: `cf schema …` prints an API schema, --dry-run the request it
+    would send. cf reads `--dry-run false` as off. texts holds what a run-time word looks like."""
+    if "--" in args:
+        # What follows is no option to cf.
+        args = args[: args.index("--")]
+    operands = positional(args, set("zm"), {"--zone", "--profile", "--mode", "--persist-to"})
+    if operands[:1] == ["schema"]:
+        return True
+
+    def on(flag):
+        # The last one counts, and `--no-dry-run` turns it off.
+        if args.count(flag) != 1:
+            return False
+        spelled = [a if a is not None else (t or "").lstrip("\"'") for a, t in zip(args, texts)]
+        if any(a is None and loose(t) for a, t in zip(args, texts)) or any(
+            s.startswith((f"{flag}=", f"--no-{flag[2:]}")) for s in spelled
+        ):
+            return False
+        after = args.index(flag) + 1
+        # What follows is another option, an operand of the command, or `false`.
+        return (
+            after == len(args)
+            or spelled[after].startswith("--")
+            or args[after] not in {None, "", "false"}
+        )
+
+    return (operands[:1] or [None])[0] in CF_DRY_RUN and on("--dry-run") or (
+        # The server checks the rules and keeps nothing.
+        operands[:3] == ["rulesets", "entrypoint", "replace"] and on("--validate-only")
+    )
+
+
+# Strings, quoted names and comments of SQL, in the order a database reads them. A `--` without a
+# blank behind it is a comment in PostgreSQL and two minus signs in MySQL.
+SQL_QUOTED = re.compile(
+    r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|`[^`]*`|--(?=\s|$)[^\r\n]*|/\*(?![!+])(?:(?!/\*).)*?\*/", re.DOTALL
+)
+# What the databases may end a quoted text by differently (backslashes, `$$`, `#`, nested comments).
+SQL_UNSURE = re.compile(r"[\\$#@'\"`]|--|/\*|\*/")
+# What a statement that starts with SELECT or WITH may still change something with, or start another
+# statement with: T-SQL needs no semicolon in between.
+SQL_CHANGES = re.compile(
+    r"\b(?:insert|update|delete|merge|into|share|truncate|create|alter|drop|grant|revoke|deny|exec"
+    r"|execute|set|begin|commit|rollback|save|backup|restore|kill|shutdown|reconfigure|dbcc|bulk"
+    r"|waitfor|use|declare|receive|enable|disable|openrowset|openquery|opendatasource"
+    r"|next\s+value|writetext|updatetext|add|checkpoint)\b",
+    re.IGNORECASE,
+)
+SQL_CALL = re.compile(r"([\w.?]+)\s*\(")
+# Words of SQL that a parenthesis may follow, types with a length, and functions that only compute
+# or look something up. Any other name (nextval, setval, dblink, a function of the database) may
+# change something.
+SQL_READS = frozenset(
+    """select distinct all from where and or not on using join lateral as with materialized by in
+    any some exists over filter within group rollup cube sets partition order having limit offset
+    fetch union intersect except case when then else between like ilike similar is values array row
+    interval
+    varchar char character varying nvarchar nchar numeric decimal float time timestamp timestamptz
+    bit binary varbinary datetime
+    count sum avg min max string_agg array_agg json_agg jsonb_agg json_object_agg jsonb_object_agg
+    bool_and bool_or every group_concat stddev variance percentile_cont percentile_disc mode
+    row_number rank dense_rank ntile lag lead first_value last_value
+    cast convert coalesce nullif greatest least isnull ifnull if
+    abs ceil ceiling floor round trunc mod power sqrt sign log exp
+    length char_length octet_length len lower upper initcap left right substr substring trim ltrim
+    rtrim btrim lpad rpad concat concat_ws format position strpos split_part regexp_match
+    regexp_matches regexp_replace regexp_split_to_array regexp_split_to_table string_to_array
+    array_to_string repeat replace reverse translate starts_with md5 sha256 encode decode quote_ident
+    quote_literal ascii chr to_hex
+    now current_date current_time current_timestamp date_trunc date_part extract age to_char to_date
+    to_timestamp to_number make_interval make_date date datediff date_format unix_timestamp
+    from_unixtime
+    array_length array_position cardinality unnest generate_series
+    to_json to_jsonb row_to_json json_build_object jsonb_build_object json_build_array
+    jsonb_build_array json_array_elements jsonb_array_elements json_array_elements_text
+    jsonb_array_elements_text json_each jsonb_each json_each_text jsonb_each_text json_object_keys
+    jsonb_object_keys json_array_length jsonb_array_length json_typeof jsonb_typeof
+    json_extract_path_text jsonb_extract_path_text jsonb_pretty json_extract json_unquote
+    version current_database current_schema current_schemas current_setting current_user session_user
+    pg_typeof pg_backend_pid pg_is_in_recovery pg_postmaster_start_time
+    has_table_privilege has_column_privilege has_any_column_privilege has_sequence_privilege
+    has_function_privilege has_schema_privilege has_database_privilege pg_has_role
+    pg_get_userbyid pg_get_indexdef pg_get_functiondef pg_get_function_arguments
+    pg_get_function_identity_arguments pg_get_function_result pg_get_constraintdef pg_get_viewdef
+    pg_get_triggerdef pg_get_expr pg_get_serial_sequence pg_get_partkeydef format_type
+    obj_description col_description shobj_description to_regclass to_regproc to_regprocedure
+    to_regnamespace to_regrole to_regtype pg_size_pretty pg_database_size pg_relation_size
+    pg_table_size pg_indexes_size pg_total_relation_size pg_table_is_visible pg_encoding_to_char
+    pg_partition_tree pg_blocking_pids""".split()
+)
+SQL_FLAGS = {
+    "--sql",
+    "--database",
+    "-d",
+    "--user",
+    "--password-secret-version",
+    "--row-limit",
+    "--partial-result-mode",
+    "--project",
+    "--account",
+    "--format",
+    "--flatten",
+    "--verbosity",
+}
+
+
+def known_sql(known, position):
+    """Whether the SQL that a helper takes from this argument is the word at this place of its call.
+    An unquoted `$X` or `"${a[@]}"` in front of it may be no word or several, and then it may be any
+    of the words behind it, which have to read as well; `{a,b}` and `*` are several."""
+    before, after = known[: position - 1], known[position:]
+    if any(word is None for word, _ in known[position - 1 : position]):
+        return False
+    if any(word is not None and re.search(r"[{*?\[]", word) for word, _ in before):
+        return False
+    return all(word is not None or not loose(text) for word, text in before) or all(
+        word is not None and only_reads(word) for word, _ in after
+    )
+
+
+def reads_sql(args, texts):
+    """`gcloud sql instances execute-sql` whose SQL is spelled out and is one query that only reads:
+    a SELECT can change data (`nextval()`, `INTO`, `WITH d AS (DELETE …)`, a function of the
+    database), so every word it may do that with has to be a known one."""
+    operands, sql, index = [], [], 0
+    while index < len(args):
+        arg = args[index]
+        index += 1
+        if arg is None:
+            # Where the query runs may be known only at run time, not what it is. An unquoted
+            # `--project=$P` counts as one word: a name that holds SQL is no slip.
+            known = (texts[index - 1] or "").partition("=")[0].lstrip("\"'")
+            if known in SQL_FLAGS - {"--sql"}:
+                continue
+            if operands[-1:] == ["execute-sql"] and not known.startswith("-"):
+                operands.append(None)
+                continue
+            return False
+        if not arg.startswith("-"):
+            operands.append(arg)
+            continue
+        flag, joined, value = arg.partition("=")
+        if flag in {"--quiet", "-q"}:
+            continue
+        if flag not in SQL_FLAGS:
+            return False
+        if not joined:
+            if index >= len(args):
+                return False
+            value = args[index]
+            index += 1
+        if flag == "--sql":
+            sql.append(value)
+    if operands[:1] in (["alpha"], ["beta"]):
+        operands = operands[1:]
+    return (
+        operands[:3] == ["sql", "instances", "execute-sql"]
+        and len(sql) == 1
+        and sql[0] is not None
+        and only_reads(sql[0])
+    )
+
+
+def only_reads(sql):
+    if "\\" in sql or sql.startswith("@"):
+        return False
+    # A quoted name becomes `?`: in front of a parenthesis it is a function no list knows.
+    bare = SQL_QUOTED.sub(lambda m: {"'": " 0 ", '"': "?", "`": "?"}.get(m[0][0], " "), sql)
+    bare = re.sub(r"\s*\.\s*", ".", re.sub(r";\s*$", "", bare))
+    return (
+        re.match(r"\s*(?:select|with)\b", bare, re.IGNORECASE) is not None
+        and ";" not in bare
+        and not SQL_UNSURE.search(bare)
+        and not SQL_CHANGES.search(bare)
+        and all(call.lower() in SQL_READS for call in SQL_CALL.findall(bare))
     )
 
 
@@ -5996,16 +6565,21 @@ def _substitute_literals(source, parser):
     stepped = {before or after for before, after in STEPPED.findall(source)}
     reliable = _reliable_end(nodes, data)
     edits = []
+    assigned = collections.defaultdict(list)
     for node in nodes:
-        if node.type != "variable_assignment":
-            continue
+        if node.type == "variable_assignment":
+            assigned[data[node.start_byte : node.end_byte]].append(node)
+    # Written again, the same literal changes nothing: one entry for all of them.
+    for node, *again in assigned.values():
         name = data[node.start_byte : node.end_byte].split(b"=")[0].decode()
         value = node.child_by_field_name("value")
         if name not in uses or value is None or name in SHELL_SET_NAMES or name in stepped:
             continue
         if name.startswith("BASH_"):
             continue
-        if not _certain(node, {"program"}) or mentions[name] != 1 + len(uses[name]):
+        if mentions[name] != 1 + len(again) + len(uses[name]):
+            continue
+        if not all(_certain(n, {"program"}) for n in (node, *again)):
             continue
         text = _render(data, edits, value.start_byte, value.end_byte)
         if text.startswith("~/") and HOME and not re.search(r"\bHOME=", source):
@@ -6086,7 +6660,9 @@ def analyse(payload, decisions):
         cwd,
         sandboxed_claude(tool_input, cwd),
     )
-    command = substitute_literals(command, shell.parser)
+    # A text the parser reads wrong is judged in another spelling, but gets no cloud permit.
+    whole = shell.readable(command) == command
+    command = substitute_literals(shell.readable(command), shell.parser)
     shell.analyse(command)
     if decisions.denies:
         return
@@ -6115,9 +6691,8 @@ def analyse(payload, decisions):
         for _, reason in problems if runs else []:
             decisions.ask(reason)
     if decisions.clouds:
-        settle_cloud(
-            decisions, command, targets.get("values", []), read_reliably(shell.parser, command)
-        )
+        reliable = whole and read_reliably(shell.parser, command)
+        settle_cloud(decisions, command, targets.get("values", []), reliable)
 
 
 def main():

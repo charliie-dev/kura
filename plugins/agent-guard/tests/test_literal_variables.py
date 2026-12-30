@@ -119,9 +119,9 @@ class Literal(Fixture):
                 self.assertEqual(self.decision(command), "ask")
                 self.assertIn(fragment, self.reason(command))
 
-    def test_a_command_name_is_not_replaced(self):
-        # Typing the value out could only add questions; the call is judged as without it.
-        self.assertEqual(self.decision("C=sudo; $C id"), self.decision("C=$X; $C id"))
+    def test_the_same_literal_assigned_again_is_one_assignment(self):
+        self.unchanged("R=@R; true && R=@R; cd $R; git reset --hard")
+        self.resolves("R=@R; echo $R & R=@R; cd $R; git reset --hard")
 
     def test_a_c_string_that_stops_parsing_once_filled_in_keeps_the_ask(self):
         command = 'D=/data; bash -c "exec 3<> $D/f; sudo rm -rf /x"'
@@ -275,14 +275,16 @@ class Literal(Fixture):
         self.unchanged('R=@R\n[ -d x ] && ! { true; cd "$R"; }\ngit reset --hard')
         self.unchanged('time for f in x; do true; R=@R; done\ncd "$R"; git reset --hard')
 
-    def test_lines_the_parser_joins_leave_the_call_alone(self):
+    def test_code_from_elsewhere_on_a_joined_line_leaves_the_call_alone(self):
         # tree-sitter can drop the newline before a line that starts with a backslash and after
         # a pipeline of three stages, which hides what the second line runs.
         for line in ("true", "export X=1", "unset X", "echo x > f"):
             self.unchanged(f"R=@R; {line}\n\\. ./env.sh\ncd $R; git reset --hard")
-        self.unchanged("R=@R; cd $R; echo a | cat | cat\ncd @O && git reset --hard")
-        self.unchanged("R=@R\ncd $R\nls | sort | head\n>/dev/null cd @O 2>&1\ngit reset --hard")
         self.resolves("R=@R; git -C $R \\\n  reset --hard")
+
+    def test_a_line_the_parser_joins_is_read_as_its_own(self):
+        self.resolves("R=@R; cd @O; echo a | cat | cat\ncd $R && git reset --hard")
+        self.resolves("R=@R\ncd @O\nls | sort | head\n>/dev/null cd $R 2>&1\ngit reset --hard")
 
     def test_the_names_the_shell_sets_itself_and_bash_names(self):
         for name in (

@@ -5,6 +5,7 @@ Everything is synthetic: neutral module names, scratch settings files under the 
 
 from __future__ import annotations
 
+import shlex
 import subprocess
 import sys
 import unittest
@@ -522,6 +523,206 @@ class ReviewGaps(Fixture):
                 ("npx", ASK),
                 ("uvx", ASK),
                 (f"command -v $(printf {PERMIT})", ASK),
+            ]
+        )
+
+
+
+class ReadsOnly(Fixture):
+    """Calls that change nothing, each beside a neighbour that does."""
+
+    def test_execute_sql_with_one_query_that_only_reads(self):
+        run = "gcloud sql instances execute-sql i --project=p --database=d --sql="
+        self.check(
+            [
+                (run + "\"SELECT count(*) FROM t WHERE a LIKE '%;%' ORDER BY 1;\"", PASS),
+                (run + '"WITH a AS (SELECT 1) SELECT * FROM a"', PASS),
+                ('gcloud beta sql instances execute-sql "$I" --project=$1 --sql="SELECT 1"', PASS),
+                ('run() { "$@"; }; run gcloud sql instances execute-sql "$I" --project="$P" --sql="SELECT 1"', PASS),
+                ('run() { "$@"; }; run gcloud sql instances execute-sql i --sql="$Q"', ASK),
+                (run + '"$Q"', ASK),
+                (run + "@f.sql", ASK),
+                (run + '"SELECT 1" --flags-file=f', ASK),
+                ('gcloud sql instances execute-sql --flags-file="$F" i --sql="SELECT 1"', ASK),
+                (run + '"SELECT 1" --sql="DELETE FROM t"', ASK),
+                ("gcloud sql instances delete i", ASK),
+            ]
+        )
+
+    def test_a_select_that_may_change_data_asks(self):
+        run = "gcloud sql instances execute-sql i --sql="
+        for sql in (
+            "SELECT nextval('s')",
+            "SELECT nextval/* x */('s')",
+            "SELECT NEXT VALUE FOR s",
+            "SELECT public.f(1)",
+            "SELECT public . count(1)",
+            'SELECT "f"(1)',
+            "SELECT * INTO t2 FROM t",
+            "SELECT id FROM t FOR UPDATE",
+            "SELECT id FROM t LOCK IN SHARE MODE",
+            "WITH d AS (DELETE FROM t RETURNING 1) SELECT * FROM d",
+            "SELECT 1; DELETE FROM t",
+            "SELECT 1; VACUUM t",
+            "VACUUM t",
+            "SELECT 1 DROP TABLE t",
+            "SELECT 1 --1 ; DELETE FROM t",
+            "SELECT 1 -- x\r; DELETE FROM t",
+            "SELECT 1 /*! ; DELETE FROM t */",
+            "SELECT 1 /* a /* b */ '*/; DELETE FROM t; --'",
+            "SELECT E'a\\\\'b'; DELETE FROM t; --'",
+            "SELECT $$'$$; DELETE FROM t; --'",
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(self.decision(run + shlex.quote(sql)), ASK)
+
+    def test_sql_handed_to_a_helper_is_judged_per_call(self):
+        helper = 'G=gcloud; q() { "$G" sql instances execute-sql i --sql="$1"; }; '
+        two = 'q() { gcloud sql instances execute-sql i --database="$1" --sql="$2"; }; '
+        self.check(
+            [
+                (helper + 'q "SELECT 1"; q "SELECT 2"', PASS),
+                (helper + 'q "SELECT 1"; q "DROP TABLE t"', ASK),
+                ('q() { gcloud sql instances execute-sql i --sql="$1"; }; q "$X"', ASK),
+                (helper + 'for i in 1; do q "SELECT 1"; done; for i in 1; do q "DROP TABLE t"; done', ASK),
+                ('q() { for i in 1; do gcloud sql instances execute-sql i --sql="$1"; done; }; '
+                 'q "SELECT 1"; q "DROP TABLE t"', ASK),
+                ('q() { [ "$1" = -v ] && shift; gcloud sql instances execute-sql i --sql="$1"; }; '
+                 'q "DROP TABLE t" "SELECT 1"', ASK),
+                (helper + 'q "SELECT 1"; [ -n "$DRY" ] && q() { echo "$1"; }; q "DROP TABLE t"', ASK),
+                # What stands in front of the SQL may be no word or several.
+                (two + "q $D 'select 1'; q \"$D\" 'select 1' 'drop table t'", PASS),
+                (two + "q $D 'select 1' 'drop table t'", ASK),
+                (two + "q \"${D[@]}\" 'select 1' 'drop table t'", ASK),
+                (two + "q {a,'drop table t'} 'select 1'", ASK),
+                (two + "q * 'select 1'", ASK),
+                # Not followed for SQL: a function that changes its arguments or calls itself.
+                ('q() { while [ $# -gt 0 ]; do gcloud sql instances execute-sql i --sql="$1"; shift; done; }; '
+                 'q "SELECT 1" "DROP TABLE t"', ASK),
+                ('q() { set -e "DROP TABLE t"; gcloud sql instances execute-sql i --sql="$1"; }; q "SELECT 1"', ASK),
+                ('q() { gcloud sql instances execute-sql i --sql="$1"; [ "$2" ] || q "DROP TABLE t" x; }; q "SELECT 1"', ASK),
+                ('set -- "SELECT 1"; set "DROP TABLE t"; gcloud sql instances execute-sql i --sql="$1"', ASK),
+                # A shell of its own has its own arguments.
+                ("q() { bash -c 'gcloud sql instances execute-sql i --sql=\"$1\"' _ \"$2\"; }; "
+                 'q "SELECT 1" "DROP TABLE t"', ASK),
+                # Nothing here shows what a shell that gets the function calls it with.
+                (helper, ASK),
+                (helper + "q 'SELECT 1'; export -f q; bash -c 'q \"DROP TABLE t\"'", ASK),
+                (helper + "q 'SELECT 1'; bash -c \"$(declare -f q); q 'DROP TABLE t'\"", ASK),
+                ("set -a; " + helper + "q 'SELECT 1'; bash -c 'q \"DROP TABLE t\"'", ASK),
+                (helper + 'q "SELECT 1"; coproc q "DROP TABLE t"', ASK),
+                (helper + """q "SELECT 1"; alias z='q "DROP TABLE t"'; z""", ASK),
+                ("a() { " + helper + 'q "SELECT 1"; }; a prod', PASS),
+            ]
+        )
+
+    def test_listing_or_printing_a_credential_path(self):
+        self.check(
+            [
+                ("ls -la ~/.aws 2>&1 | head -n 3", PASS),
+                ("stat ~/.aws/credentials; [ -f ~/.aws/credentials ]", PASS),
+                ("printf '%s\\n' ~/.aws/credentials", PASS),
+                ('printf -v P %s ~/.aws/credentials; cat "$P"', ASK),
+                ('printf "$OPT" P %s ~/.aws/credentials; cat "$P"', ASK),
+                ("/bin/ls ~/.aws/credentials > /dev/null 2>&1 && echo there", PASS),
+                ("/tmp/x/ls ~/.aws/credentials", ASK),
+                ("PATH=/tmp/x ls ~/.aws/credentials", ASK),
+                ("ls ~/.ssh/id_* > keys; xargs cat < keys", ASK),
+                ("> keys ls ~/.ssh/id_rsa; xargs cat < keys", ASK),
+                ("{ ls ~/.ssh/id_*; } | sort > keys; xargs cat < keys", ASK),
+                ("ls ~/.ssh/id_* > >(xargs cat)", ASK),
+                ("ls ~/.ssh/id_* | sort -u | cut -f1", PASS),
+                ("printf '%s\\0' ~/.ssh/id_rsa | sort --files0-from=-", ASK),
+                ("echo ~/.ssh/id_rsa | file -f -", ASK),
+                ("echo ~/.ssh/id_rsa | file -bf-", ASK),
+                ("sort() { xargs cat; }; ls ~/.ssh/id_* | sort", ASK),
+                ("echo ~/.ssh/id_rsa <<E | xargs cat\nE", ASK),
+                ("exec > keys; ls ~/.ssh/id_*", ASK),
+                ("test -f ~/.aws/credentials && echo '~/.aws/credentials exists'", PASS),
+                ("ls ~/.ssh/id_* | xargs cat", ASK),
+                ("(ls ~/.ssh/id_*) | xargs cat", ASK),
+                ("cat $(ls ~/.ssh/id_* | head -1)", ASK),
+                ("ls ~/.ssh/id_* | while read f; do cat $f; done", ASK),
+                ("f() { ls ~/.ssh/id_*; }; f; f | xargs cat", ASK),
+                ("f() { for i in 1; do ls ~/.ssh/id_*; done; }; f; f | xargs cat", ASK),
+                ("head -n 1 ~/.aws/credentials", ASK),
+            ]
+        )
+
+    def test_cf_calls_that_only_show_something(self):
+        delete = "cf dns records delete a -z z"
+        replace = "cf rulesets entrypoint replace p -z z --body x"
+        self.check(
+            [
+                ("cf schema dns records create", PASS),
+                ("cf -z schema dns records delete a", ASK),
+                (f"{delete} --dry-run", PASS),
+                (f'{delete} --dry-run --x="$(cat f)"', PASS),
+                (f"{delete} --dry-run false", ASK),
+                (f"{delete} --dry-run=false", ASK),
+                (f"{delete} --dry-run --dry-run=false", ASK),
+                (f"{delete} -- --dry-run", ASK),
+                (f"{delete} --dry-run true --dry-run=false", ASK),
+                (f'{delete} --dry-run --dry-run="$D"', ASK),
+                (f'{delete} --dry-run "--no-dry-run=$D"', ASK),
+                (f"{delete} --dry-run ''; sudo id", ASK),
+                (f'{delete} --dry-run --x="$V"', PASS),
+                (f"{delete} --dry-run --x=$V", ASK),
+                (f"{delete} --dry-run $X", ASK),
+                (f"{delete} --dry-run --no-dry-run", ASK),
+                ("cf pages projects delete a --dry-run", ASK),
+                (f"{replace} --validate-only", PASS),
+                (f"{replace} --validate-only false", ASK),
+                ("cf rulesets create --validate-only", ASK),
+            ]
+        )
+
+    def test_aws_calls_that_send_nothing_or_count(self):
+        self.check(
+            [
+                ('aws iam "$OP" --generate-cli-skeleton', PASS),
+                ("aws bedrock-runtime count-tokens --model-id m", PASS),
+                ("aws iam delete-role --role-name r", ASK),
+            ]
+        )
+
+    def test_a_cloud_host_in_a_body_is_no_request_to_it(self):
+        body = "-d '<a xmlns=\"http://s3.amazonaws.com/doc/\"/>'"
+        self.check(
+            [
+                (f"curl -X PUT {body} http://127.0.0.1:9000/b", PASS),
+                ("curl http://127.0.0.1/ --data=https://storage.googleapis.com/b", PASS),
+                ("curl -X PUT -H 'Origin: https://x.googleapis.com' http://127.0.0.1/", PASS),
+                (f'curl -X PUT {body} "$URL"', ASK),
+                ('curl "$URL" --data=https://storage.googleapis.com/b', ASK),
+                (f"curl -X PUT {body} https://b.s3.amazonaws.com/k", ASK),
+                ("curl --data --user-agent https://storage.googleapis.com/b", ASK),
+                ("curl -X DELETE -- --data https://storage.googleapis.com/b", ASK),
+            ]
+        )
+
+    def test_a_detached_checkout_discards_nothing(self):
+        self.check(
+            [
+                ('git -C "$X" checkout --detach origin/dev', PASS),
+                ('git -C "$X" checkout -d origin/dev', PASS),
+                ('git -C "$X" checkout -f --detach origin/dev', ASK),
+            ]
+        )
+
+    def test_a_git_setting_whose_key_is_spelled_out(self):
+        self.check(
+            [
+                ('git -c "user.email=$E" commit -m x', PASS),
+                ('git -c user.email="$E" commit -m x', PASS),
+                ("git -c user.email=$E commit -m x", ASK),
+                ('git -c "user.email=${E[@]}" commit -m x', ASK),
+                ('git -c "core.hooksPath=$H" commit -m x', ASK),
+                ('git -c "include.path=$F" commit -m x', ASK),
+                ('GIT="git -c user.name=$N -c user.email=$E"; $GIT commit -m x', PASS),
+                ('g=(git -c "user.email=$E"); "${g[@]}" commit -m x', PASS),
+                ('run() { "$@"; }; run git -c "user.email=$E" commit -m x', PASS),
+                ('run() { "$@"; }; run git -c "core.hooksPath=$H" commit -m x', ASK),
             ]
         )
 

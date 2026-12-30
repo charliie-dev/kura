@@ -11,6 +11,8 @@ Generated (committed, never edited by hand):
                                            Python packages its `pydeps = true` hooks import
 - plugins/<p>/hooks/_kura_explain.py       byte copy of lib/ask_explainer.py, with its license next
                                            to it, when a hook sets `explain = true`
+- plugins/<p>/hooks/_kura_shell.py         byte copy of lib/shell_text.py, when a hook sets
+                                           `shell_text = true`
 - plugins/<p>/codex/agents/<a>.toml        Codex custom agent per agents/<a>.md (Codex plugins
                                            cannot ship agents: `mise run install:codex-agents`)
 - plugins/<p>/pi/agents/<a>.md             agent for pi's subagent extension (pi has no native
@@ -35,6 +37,7 @@ PLUGINS = ROOT / "plugins"
 RUNNER = ROOT / "lib" / "run.py"
 PYDEPS = ROOT / "lib" / "pydeps"
 EXPLAINER = ROOT / "lib" / "ask_explainer.py"
+SHELL_TEXT = ROOT / "lib" / "shell_text.py"
 EXPLAINER_LICENSE = ROOT / "lib" / "LICENSE-gggodlin-cc-harness"
 OWNER = "charliie-dev"
 REPO_URL = "https://github.com/charliie-dev/kura"
@@ -55,10 +58,10 @@ EVENTS = TOOL_EVENTS | {
     "Notification",
 }
 PLUGIN_KEYS = {"name", "version", "description", "keywords", "category", "license", "targets", "pydeps", "hook"}
-HOOK_KEYS = {"event", "matcher", "script", "args", "gate", "timeout", "agents", "pydeps", "explain"}
+HOOK_KEYS = {"event", "matcher", "script", "args", "gate", "timeout", "agents", "pydeps", "explain", "shell_text"}
 # Files the build writes into every plugin's hooks/; a hook script by these names would be
 # overwritten.
-RESERVED_SCRIPTS = {"_kura_run.py", "_kura_explain.py"}
+RESERVED_SCRIPTS = {"_kura_run.py", "_kura_explain.py", "_kura_shell.py"}
 # The explainer's model call may take TIMEOUT_S (12 s) on top of the core hook.
 EXPLAIN_MIN_TIMEOUT = 20
 NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
@@ -178,6 +181,8 @@ def load_plugin(d: Path) -> dict:
             raise BuildError(f"{where}: pydeps must be true or false")
         if h["pydeps"] and pydeps is None:
             raise BuildError(f"{where}: pydeps = true needs the plugin-level `pydeps` lock name")
+        if not isinstance(h.setdefault("shell_text", False), bool):
+            raise BuildError(f"{where}: shell_text must be true or false")
         if not isinstance(h.setdefault("explain", False), bool):
             raise BuildError(f"{where}: explain must be true or false")
         if h["explain"] and h["event"] != "PreToolUse":
@@ -373,6 +378,8 @@ def render() -> dict[Path, bytes]:
         if any(h["explain"] for h in s["hook"]):
             out[d / "hooks" / "_kura_explain.py"] = EXPLAINER.read_bytes()
             out[d / "hooks" / EXPLAINER_LICENSE.name] = EXPLAINER_LICENSE.read_bytes()
+        if any(h["shell_text"] for h in s["hook"]):
+            out[d / "hooks" / "_kura_shell.py"] = SHELL_TEXT.read_bytes()
         for a in s["_agents"]:
             if "codex" in s["targets"]:
                 out[d / "codex" / "agents" / f"{a['name']}.toml"] = codex_agent(a).encode()
@@ -400,6 +407,7 @@ def stale_outputs(rendered: dict[Path, bytes]) -> list[Path]:
                 "hooks/_kura_run.py",
                 "hooks/pydeps.txt",
                 "hooks/_kura_explain.py",
+                "hooks/_kura_shell.py",
                 f"hooks/{EXPLAINER_LICENSE.name}",
             )
         ]

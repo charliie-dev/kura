@@ -59,15 +59,20 @@ settings.json merger is replaced by the plugin's hooks.json.
   own Bashka options or config.
 
 Nonmatches produce no output. Malformed JSON, conflicting aliases, truncated input, syntax errors,
-and controlled resource failures produce a valid deny. A syntax-error deny also names the valid
-Bash that tree-sitter-bash 0.25.1 rejects and its rewrite: a redirect after a heredoc on a
-pipeline line (tree-sitter/tree-sitter-bash#350), a bare `==` word, two heredocs on one line, and
+and controlled resource failures produce a valid deny. Two shapes of valid Bash that
+tree-sitter-bash 0.25.1 gets wrong are judged in an equivalent spelling (`lib/shell_text.py`), and the
+call runs as written unless a rule below rewrites it: a redirect after a heredoc on a line that goes
+on (`cmd <<'EOF' 2>&1 | tail`, tree-sitter/tree-sitter-bash#350) in front of the heredoc (such a call
+is never rewritten), and a line that the parser reads as more words of the one before it with a `;`
+in between. agent-guard and outbound-post-gate read the call
+the same way; update the three plugins together, since an older one does not see such a line. A
+syntax-error deny also names other valid Bash that the parser rejects and its rewrite: a bare `==` word, two heredocs on one line, and
 parentheses inside `${var:+...}`. The parser takes the words of a group, loop, branch or function
 behind `time` and `!` for plain ones, and puts what follows a heredoc on its line
 (`cmd <<EOF | tail`) under the heredoc; such a text is judged a second time with blanks in place of
 the `time`, `!` or heredoc, which the parser reads right. A simple command, declaration, `unset` or
-file redirect with a bare newline between two of its words is denied too ("the parser read two lines
-as one command"): tree-sitter-bash 0.25.1 can drop the newline after a pipeline of three or more
+file redirect that still holds a bare newline between two of its words is denied ("the parser read two
+lines as one command"): tree-sitter-bash 0.25.1 can drop the newline after a pipeline of three or more
 stages, and drops
 it after a command when the next line starts with a backslash (`\git …`). It then reads the next
 line as more words of the command (or of a redirect ending it), which hides that line's command

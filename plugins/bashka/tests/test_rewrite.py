@@ -57,8 +57,12 @@ class Rewrite(Fixture):
         path.write_text(text)
 
     def test_a_grep_on_a_line_of_its_own_is_rewritten(self):
-        # The same two lines without the `;` are denied as joined (test_joined_lines.py).
         self.rewritten("a | b | c;\ngrep -rn s /a 2>/dev/null | head", "a | b | c;\ncommand grep -rn s /a 2>/dev/null | head")
+        # A text the parser reads wrong as it is (lib/shell_text.py).
+        self.rewritten("a | b | c\ngrep -rn s /a 2>/dev/null | head", "a | b | c;\ncommand grep -rn s /a 2>/dev/null | head")
+        # With its redirect in front this one may do something else, so it is not sent back.
+        self.passes("cat <<'EOF' 2>&1 | head\nx\nEOF\ngrep -rn s /a | head")
+        self.denied("cat <<'EOF' 2>&1 | head\nx\nEOF\npytest | tail", "pytest")
 
     def test_pipefail_prefix(self):
         self.rewritten("pytest -x 2>&1 | tail -n 20", "set -o pipefail; pytest -x 2>&1 | tail -n 20")
