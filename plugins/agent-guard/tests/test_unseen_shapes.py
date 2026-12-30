@@ -284,6 +284,7 @@ class Unseen(Base):
         self.saved("git diff --name-only | xargs git checkout --", "A")
         self.saved("ls | xargs -n 1 echo", "")
         self.saved("git ls-files -m | xargs git checkout", "A")
+        self.saved("git checkout -- --detach", "A")
         self.saved('xargs "$OPTS" -n 1 git checkout -- < list', "A")
         self.saved('echo "$(cd @B && git log -1)"; git reset --hard', "A")
         self.saved('cd "$(git reset --hard; pwd)"', "A")

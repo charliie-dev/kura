@@ -567,6 +567,7 @@ class ReadsOnly(Fixture):
             "VACUUM t",
             "SELECT 1 DROP TABLE t",
             "SELECT 1 --1 ; DELETE FROM t",
+            "SELECT 1 -- x\r; DELETE FROM t",
             "SELECT 1 /*! ; DELETE FROM t */",
             "SELECT E'a\\\\'b'; DELETE FROM t; --'",
             "SELECT $$'$$; DELETE FROM t; --'",
@@ -620,6 +621,17 @@ class ReadsOnly(Fixture):
                 ("stat ~/.aws/credentials; [ -f ~/.aws/credentials ]", PASS),
                 ("printf '%s\\n' ~/.aws/credentials", PASS),
                 ('printf -v P %s ~/.aws/credentials; cat "$P"', ASK),
+                ('printf "$OPT" P %s ~/.aws/credentials; cat "$P"', ASK),
+                ("/bin/ls ~/.aws/credentials > /dev/null 2>&1 && echo there", PASS),
+                ("/tmp/x/ls ~/.aws/credentials", ASK),
+                ("PATH=/tmp/x ls ~/.aws/credentials", ASK),
+                ("ls ~/.ssh/id_* > keys; xargs cat < keys", ASK),
+                ("> keys ls ~/.ssh/id_rsa; xargs cat < keys", ASK),
+                ("{ ls ~/.ssh/id_*; } | sort > keys; xargs cat < keys", ASK),
+                ("ls ~/.ssh/id_* > >(xargs cat)", ASK),
+                ("ls ~/.ssh/id_* | sort -u | cut -f1", PASS),
+                ("printf '%s\\0' ~/.ssh/id_rsa | sort --files0-from=-", ASK),
+                ("echo ~/.ssh/id_rsa | file -f -", ASK),
                 ("test -f ~/.aws/credentials && echo '~/.aws/credentials exists'", PASS),
                 ("ls ~/.ssh/id_* | xargs cat", ASK),
                 ("(ls ~/.ssh/id_*) | xargs cat", ASK),
@@ -644,6 +656,9 @@ class ReadsOnly(Fixture):
                 (f"{delete} --dry-run=false", ASK),
                 (f"{delete} --dry-run --dry-run=false", ASK),
                 (f"{delete} -- --dry-run", ASK),
+                (f"{delete} --dry-run true --dry-run=false", ASK),
+                (f'{delete} --dry-run --x="$V"', PASS),
+                (f"{delete} --dry-run --x=$V", ASK),
                 (f"{delete} --dry-run $X", ASK),
                 (f"{delete} --dry-run --no-dry-run", ASK),
                 ("cf pages projects delete a --dry-run", ASK),
@@ -672,6 +687,7 @@ class ReadsOnly(Fixture):
                 (f'curl -X PUT {body} "$URL"', ASK),
                 ('curl "$URL" --data=https://storage.googleapis.com/b', ASK),
                 (f"curl -X PUT {body} https://b.s3.amazonaws.com/k", ASK),
+                ("curl --data --user-agent https://storage.googleapis.com/b", ASK),
             ]
         )
 
@@ -688,6 +704,9 @@ class ReadsOnly(Fixture):
         self.check(
             [
                 ('git -c "user.email=$E" commit -m x', PASS),
+                ('git -c user.email="$E" commit -m x', PASS),
+                ("git -c user.email=$E commit -m x", ASK),
+                ('git -c "user.email=${E[@]}" commit -m x', ASK),
                 ('git -c "core.hooksPath=$H" commit -m x', ASK),
                 ('git -c "include.path=$F" commit -m x', ASK),
                 ('GIT="git -c user.name=$N -c user.email=$E"; $GIT commit -m x', PASS),

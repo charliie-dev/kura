@@ -50,8 +50,8 @@ a variable or the first 32 ways the arguments may be, a function handed its argu
 program (xargs).
 
 Listing or printing a credential path (NAMES_ONLY: ls, stat, test, [, echo, printf) passes, unless
-the output is fed to something other than a read or filter tool, or becomes words of another command
-(`ls ~/.ssh/id_* | xargs cat`, `cat $(ls …)`).
+the output is fed to something other than a read or filter tool, is kept in a file, or becomes words
+of another command (`ls ~/.ssh/id_* | xargs cat`, `ls … > keys`, `cat $(ls …)`).
 
 Human-controlled switches (Claude settings.json/settings.local.json in the config dir or
 any .claude dir, <config>/hooks/, the global state file .claude.json, ~/.local/state/
@@ -1706,7 +1706,10 @@ class Shell:
             if value is None:
                 words = ()
             elif value.type == "array":
-                words = tuple((self.literal(c, data), self.text(c, data)) for c in value.named_children)
+                words = tuple(
+                    (self.literal(c, data), (str if one_word(c) else Loose)(self.text(c, data)))
+                    for c in value.named_children
+                )
             else:
                 spelled = self.literal(value, data)
                 if spelled is None and value.type == "string":
@@ -1857,6 +1860,8 @@ class Shell:
                     value = self.literal(child, data)
                     words.append(value)
                     spelled = self.text(child, data) if value is None else None
+                    if value is None and not one_word(child):
+                        spelled = Loose(spelled)
                     words.tails.append(static_tail(spelled) if value is None else None)
                     words.texts.append(spelled)
                 elif child.type.endswith("redirect"):
@@ -2070,7 +2075,9 @@ class Shell:
         extra = tuple(c for c in node.named_children if c != body)
         before = failed = self.at
         if body is not None:
+            fed, self.fed = self.fed, self.fed or self.keeps_output(extra, data)
             failed = yield from self.commands(body, data, redirects + extra, node)
+            self.fed = fed
         # tree-sitter-bash hangs the redirect of `cd x && echo > f` or `a | b > f` on the whole
         # statement; Bash applies it to the last command.
         last = body
@@ -2455,6 +2462,9 @@ class Shell:
         if any(a is not None and len(expand_braces(a)) > 1 for a in args):
             # `| sort {-o,copy.py}`: an option hidden in a brace group.
             return False
+        if any((a or "").startswith("--file") or base == "file" and a == "-f" for a in args):
+            # `sort --files0-from=-` opens the files that its input names.
+            return False
         if base in FILTER_TOOLS:
             return not filter_writes(base, args)
         return base in READ_TOOLS and not (
@@ -2661,7 +2671,7 @@ class Shell:
             self.installers(base, args, words_seen, redirects, data)
         # The redirects are opened before a function or `eval` moves the shell.
         after, self.at = self.at, before
-        self.credentials(base, args)
+        self.credentials(base, args, self.only_shows(name, args, assignments, redirects, data))
         self.redirect_reads(base, redirects, data)
         self.prod_arguments(base, args, words)
         # unwrap returns a suffix of words, so the arguments' tails are the same suffix.
@@ -3016,6 +3026,7 @@ class Shell:
                 key = SPELLED_KEY.match(texts[index + 1] or "")
                 # An included file may hold any setting.
                 known = key and not key[1].lower().startswith("include")
+                known = known and not isinstance(texts[index + 1], Loose)
                 options.append(key[1] if known else args[index + 1])
             elif value is not None and value.startswith("--config-env="):
                 options.append(value.removeprefix("--config-env="))
@@ -3308,13 +3319,13 @@ class Shell:
     def curl(self, args):
         # A cloud host in a body or header (an S3 xmlns) is not where the request goes, unless the
         # URL is only known at run time.
-        urls = [a for before, a in zip([None, *args], args) if before not in CURL_TEXT]
-        if not any(
-            a is not None
-            and CLOUD_API.search(a)
-            and (None in urls or a.split("=", 1)[0] not in CURL_TEXT)
-            for a in (args if None in urls else urls)
-        ):
+        urls, text = [], False
+        for arg in args:
+            if not text and (arg or "").split("=", 1)[0] not in CURL_TEXT:
+                urls.append(arg)
+            text = not text and arg in CURL_TEXT
+        known = args if None in urls else urls
+        if not any(a is not None and CLOUD_API.search(a) for a in known):
             return
         method = None
         for index, arg in enumerate(args):
@@ -3599,9 +3610,19 @@ class Shell:
                 self.decisions.ask(f"{base} touches credential path {arg}")
                 return
 
-    def credentials(self, base, args):
-        kept = base == "printf" and (args[:1] or [""])[0] or ""
-        if base not in NAMES_ONLY or self.fed or kept.startswith("-v"):
+    def only_shows(self, name, args, assignments, redirects, data):
+        """Whether the command shows the paths it is given to the reader, and to nothing that may
+        open them."""
+        stores = name == "printf" and args and (args[0] is None or args[0].startswith("-v"))
+        return (
+            posixpath.basename(name) in NAMES_ONLY
+            and posixpath.dirname(name) in {"", "/bin", "/usr/bin"}
+            and not any(variable == "PATH" for variable, _ in assignments)
+            and not (stores or self.fed or self.keeps_output(redirects, data))
+        )
+
+    def credentials(self, base, args, shown=False):
+        if not shown:
             self.credential_path(base, args)
         operands = [a for a in args if a is not None and not a.startswith("-")]
         token = (
@@ -4429,7 +4450,7 @@ class Words(list):
         copy.extend([*self[:index], *(word for word, _ in values), *self[index + 1 :]])
         tails = [text and static_tail(text) for text in texts]
         copy.tails = [*self.tails[:index], *tails, *self.tails[index + 1 :]]
-        starts = [text and re.split(r"[$`]", text)[0] for text in texts]
+        starts = [text and type(text)(re.split(r"[$`]", text)[0]) for text in texts]
         copy.texts = [*self.texts[:index], *starts, *self.texts[index + 1 :]]
         copy.node = self.node
         return copy
@@ -4468,7 +4489,6 @@ class Words(list):
 # A word that is one variable (`$TF`, `"${TF}"`, `"${cmd[@]}"`) or takes the arguments of a function
 # or script (`"$@"`, `"${@:2}"`, `$1`, `--sql="$1"`).
 VARIABLE_WORD = re.compile(r"(\"?)\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)(\[[@*]\])?\})\1")
-ONE_WORD = re.compile(r"\"[^\"@]*\"")
 SPELLED_KEY = re.compile(r"\"?([A-Za-z][\w.-]*=)")
 ARGUMENT_USE = re.compile(rb"\$\{?[@*1-9]")
 ARGUMENT_WORD = re.compile(
@@ -4481,6 +4501,21 @@ HANDS_OUT_FUNCTIONS = re.compile(
     r"\b(?:export|declare|typeset)\s+(?:-\w+\s+)*-\w*f|\ballexport\b|\bset\s+(?:-\w+\s+)*-\w*a"
     r"|\b(?:coproc|alias)\s"
 )
+
+
+class Loose(str):
+    """The text of a run-time word that may be no argument or several (`$X`, `"${a[@]}"`)."""
+
+    __slots__ = ()
+
+
+def one_word(node):
+    """Whether the shell makes exactly one argument of a word, whatever its expansions hold."""
+    if node.type == "string":
+        return not any("expansion" in c.type and b"@" in c.text for c in node.children)
+    if node.type == "concatenation":
+        return all(map(one_word, node.named_children))
+    return node.type in {"word", "raw_string", "ansi_c_string", "number", "arithmetic_expansion"}
 
 
 def word_texts(words, args):
@@ -5147,7 +5182,7 @@ def git_discard(sub, rest, flags):
         if "--force" in flags or "f" in letters:
             # -f throws local changes away, also when it creates (-b) or resets (-B) a branch.
             return "checkout -f -B" if "B" in letters else "checkout"
-        if "--detach" in flags or "d" in letters:
+        if "--detach" in rest[: rest.index("--") if "--" in rest else None] or "d" in letters:
             # Takes a commit, never a path, and refuses to overwrite a local change.
             return None
         creates = "--orphan" in flags or not letters.isdisjoint("bB")
@@ -5247,6 +5282,11 @@ def short_has(word, letters):
     )
 
 
+def loose(text):
+    """Whether a run-time word may be no argument or several, by its text."""
+    return text is None or isinstance(text, Loose)
+
+
 def cf_only_shows(args, texts):
     """A cf call that changes nothing: `cf schema …` prints an API schema, --dry-run the request it
     would send. cf reads `--dry-run false` as off. texts holds what a run-time word looks like."""
@@ -5261,11 +5301,15 @@ def cf_only_shows(args, texts):
         # The last one counts, and `--no-dry-run` turns it off.
         if args.count(flag) != 1 or f"--no-{flag[2:]}" in args:
             return False
+        if any(a.startswith(f"{flag}=") if a is not None else loose(t) for a, t in zip(args, texts)):
+            return False
         after = args.index(flag) + 1
-        if after < len(args) and not (args[after] or texts[after] or "").startswith("--"):
-            # An operand of the command, or `false`.
-            return args[after] not in {None, "false"}
-        return not any(a is not None and a.startswith(f"{flag}=") for a in args)
+        # What follows is another option, an operand of the command, or `false`.
+        return (
+            after == len(args)
+            or (args[after] or texts[after]).startswith("--")
+            or args[after] not in {None, "false"}
+        )
 
     return (operands[:1] or [None])[0] in CF_DRY_RUN and on("--dry-run") or (
         # The server checks the rules and keeps nothing.
@@ -5276,7 +5320,7 @@ def cf_only_shows(args, texts):
 # Strings, quoted names and comments of SQL, in the order a database reads them. A `--` without a
 # blank behind it is a comment in PostgreSQL and two minus signs in MySQL.
 SQL_QUOTED = re.compile(
-    r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|`[^`]*`|--(?=\s|$)[^\n]*|/\*(?![!+]).*?\*/", re.DOTALL
+    r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|`[^`]*`|--(?=\s|$)[^\r\n]*|/\*(?![!+]).*?\*/", re.DOTALL
 )
 # What the databases may end a quoted text by differently (backslashes, `$$`, `#`, nested comments).
 SQL_UNSURE = re.compile(r"[\\$#@'\"`]|--|/\*|\*/")
@@ -5356,7 +5400,7 @@ def known_sql(known, position):
         return False
     if any(word is not None and "{" in word for word, _ in before):
         return False
-    return all(word is not None or ONE_WORD.fullmatch(text or "") for word, text in before) or all(
+    return all(word is not None or not loose(text) for word, text in before) or all(
         word is not None and only_reads(word) for word, _ in after
     )
 
@@ -5370,7 +5414,8 @@ def reads_sql(args, texts):
         arg = args[index]
         index += 1
         if arg is None:
-            # Where the query runs may be known only at run time, not what it is.
+            # Where the query runs may be known only at run time, not what it is. An unquoted
+            # `--project=$P` counts as one word: a name that holds SQL is no slip.
             known = (texts[index - 1] or "").partition("=")[0].lstrip("\"'")
             if known in SQL_FLAGS - {"--sql"}:
                 continue
