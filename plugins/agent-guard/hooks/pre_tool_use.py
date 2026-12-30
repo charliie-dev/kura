@@ -31,7 +31,12 @@ whose own code holds such a cd or is misread (`bash -c "[ -d x ] && cd $R; …"`
 `<<` unless a line scan confirms every heredoc: it ends on the parser's line, its own line does not
 go on below it (`<<EOF &&`), and any other `<<` is plain data. Everything else is analysed as before
 and asks as before; nothing is tracked through branches, loops or functions. Not covered: a name
-written by a word that only exists at run time (`read "$k"`).
+written by a word that only exists at run time (`read "$k"`). The same literal assigned again counts
+as one assignment.
+
+Listing or printing a credential path (NAMES_ONLY: ls, stat, test, [, echo, printf) passes, unless
+the output is fed to something other than a read or filter tool, or becomes words of another command
+(`ls ~/.ssh/id_* | xargs cat`, `cat $(ls …)`).
 
 Human-controlled switches (Claude settings.json/settings.local.json in the config dir or
 any .claude dir, <config>/hooks/, the global state file .claude.json, ~/.local/state/
@@ -86,7 +91,8 @@ files, and .claude/settings[.local].json of $CLAUDE_PROJECT_DIR, the payload cwd
 ancestors up to the first .git (none without one) and a worktree's main checkout); a file that
 says true, or exists
 and cannot be read or parsed, keeps it on. --settings, MDM and server-managed settings cannot be
-seen. A runner called only for --version/--help passes; `go run mod@<exact version>` counts as a
+seen. With the sandbox off nothing contains what a runner fetches; it passes all the same, by the
+owner's choice. A runner called only for --version/--help passes; `go run mod@<exact version>` counts as a
 one-shot runner. Installs that persist (npm -g, pnpm/yarn/bun add, brew, pip, uv add, pipx, cargo, go install, gem, nix profile, nix-env -i, mise use/install
 with a backend) always ask. The sandbox is the containment: writes stay in its allowlist,
 credentials stay hidden, network goes through its proxy. A malicious package can still
@@ -477,6 +483,7 @@ MUTATE_VERB = re.compile(
 )
 AWS_READ_PREFIXES = (
     "describe-",
+    "count-",
     "get-",
     "list-",
     "head-",
@@ -513,6 +520,10 @@ AWS_GLOBAL_VALUES = {
 AWS_SECRET_OPERATIONS = {"get-secret-value", "get-login-password", "get-session-token"}
 TF_WRITE = {"apply", "destroy", "import", "taint", "untaint", "force-unlock", "refresh"}
 TF_STATE_WRITE = {"mv", "rm", "push", "replace-provider"}
+# cf command families whose every changing command takes --dry-run (cf 1.4.0).
+CF_DRY_RUN = {"accounts", "addressing", "dns", "iam", "rulesets", "ssl", "zones"}
+# Tools that show the name, size or date of a path they are given, never what is in it.
+NAMES_ONLY = {"ls", "stat", "test", "[", "echo", "printf"}
 CLOUD_VERB_FIRST = {"gcloud", "gsutil", "bq", "az", "cf", "gws"}
 CLOUD_API = re.compile(
     r"(^|[/@.])(api\.cloudflare\.com|[a-z0-9-]+\.googleapis\.com|"
@@ -532,6 +543,23 @@ CURL_DATA = (
     "-T",
     "--upload-file",
 )
+
+# curl options whose value is sent or printed, never a URL.
+CURL_TEXT = {
+    *CURL_DATA,
+    "-H",
+    "--header",
+    "-A",
+    "--user-agent",
+    "-e",
+    "--referer",
+    "-b",
+    "--cookie",
+    "-u",
+    "--user",
+    "-w",
+    "--write-out",
+}
 
 RUNNERS = {"just", "make", "task"}
 DEPLOY_ACTIONS = {
@@ -1563,6 +1591,9 @@ class Shell:
         self.known = {}
         # Code of `trap` with what it knows, and the places the shell was in since.
         self.traps, self.visited = [], frozenset()
+        # Whether what the command prints becomes words or input of a command that may open it
+        # (`ls ~/.ssh/id_* | xargs cat`, `cat $(ls …)`).
+        self.fed = False
         # The left side of the list being read, once it was read itself, and where the shell was
         # then.
         self.walked, self.halfway = None, frozenset()
@@ -1725,15 +1756,16 @@ class Shell:
                 elif field in {"name", "argument"}:
                     value = self.literal(child, data)
                     words.append(value)
-                    words.tails.append(
-                        static_tail(self.text(child, data)) if value is None else None
-                    )
+                    spelled = self.text(child, data) if value is None else None
+                    words.tails.append(static_tail(spelled) if value is None else None)
+                    words.texts.append(spelled)
                 elif child.type.endswith("redirect"):
                     inner.append(child)
             for redirect in redirects:
                 for late in self.late_words(redirect, data):
                     words.append(self.literal(late, data))
                     words.tails.append(None)
+                    words.texts.append(None)
             before, self.failed = self.at, None
             yield words, assignments, tuple(redirects) + tuple(inner)
             if self.traps:
@@ -1760,10 +1792,14 @@ class Shell:
         if kind == "pipeline":
             # Each stage runs in a child shell of its own; zsh runs the last one in this shell.
             start = failed = self.at
+            stages, fed = [c for c in node.children if c.is_named], self.fed
             for child in node.children:
                 self.at = start
                 last = (redirects, outer) if child == node.children[-1] else ()
+                later = stages[stages.index(child) + 1 :] if child in stages else []
+                self.fed = fed or not all(self.filter_stage(s, data) for s in later)
                 failed = yield from self.commands(child, data, *last)
+            self.fed = fed
             self.at |= start | failed
             return self.at
         if kind == "negated_command":
@@ -1773,8 +1809,10 @@ class Shell:
         if kind == "list":
             return (yield from self.commands(node.children[-1], data, redirects, outer))
         if kind in {"subshell", "command_substitution", "process_substitution"}:
+            fed, self.fed = self.fed, self.fed or kind != "subshell"
             with self.child():
                 yield from self.sequence(node.children, data)
+            self.fed = fed
             return self.at
         if kind in {"program", "compound_statement", "do_group"}:
             failed = yield from self.sequence(node.children, data)
@@ -1850,6 +1888,7 @@ class Shell:
         """A loop, read once from the same places. Where a `break 2` or `return` in it leaves
         counts for what is around it each time."""
         key = node.id, self.at, bool(self.defining), bool(self.traps), len(self.created)
+        key += (self.fed,)
         if key not in self.known:
             leaves, returns = self.leaves, self.returns
             self.leaves, self.returns = [frozenset()], [frozenset() for _ in returns[-1:]]
@@ -2457,7 +2496,7 @@ class Shell:
             replaced = any(n in GIT_CONFIG_ENV for n, _ in assignments) or any(
                 w is not None and w.split("=", 1)[0] in GIT_CONFIG_ENV for w in words
             )
-            self.git(args, elsewhere, replaced)
+            self.git(args, elsewhere, replaced, word_texts(words, args))
         elif base == "ssh":
             self.ssh(args, redirects, data, words_seen)
         elif base in {"scp", "rsync"}:
@@ -2495,6 +2534,7 @@ class Shell:
         """Read a function's body from where it is called."""
         body, data = self.functions[name]
         key = body.id, self.at, bool(self.defining), bool(self.traps), len(self.created)
+        key += (self.fed,)
         if key not in self.known:
             # A call of itself from the same places adds nothing.
             self.known[key] = self.at, self.at, frozenset(), body
@@ -2735,12 +2775,12 @@ class Shell:
 
     # -- H4: git ---------------------------------------------------------------------
 
-    def git(self, args, elsewhere=False, replaced=False):
+    def git(self, args, elsewhere=False, replaced=False, texts=()):
         sub, rest = git_parts(args, None)[1:]
         if sub is None:
             # A subcommand that cannot be told may be one that runs the hooks: a hook option
             # spelled out before it asks, unless it is core.hooksPath=/dev/null.
-            self.git_hooks(args, None, [], set())
+            self.git_hooks(args, None, [], set(), texts)
             # `git --git-dir="$X" reset --hard`: what looks like a discard behind a word known
             # only at run time.
             for index, word in enumerate(args if None in args else []):
@@ -2761,7 +2801,7 @@ class Shell:
             self.decisions.ask(
                 f"git {sub} with GIT_CONFIG_* set may drop the configured git hooks"
             )
-        self.git_hooks(args, sub, rest, flags)
+        self.git_hooks(args, sub, rest, flags, texts)
         if (
             sub == "worktree"
             and rest[:1] == ["remove"]
@@ -2798,7 +2838,7 @@ class Shell:
             found.add((repo, fresh))
         self.decisions.discards.append((found, operation, moves, self.defining[:1]))
 
-    def git_hooks(self, args, sub, rest, flags):
+    def git_hooks(self, args, sub, rest, flags, texts):
         """Skipping or rerouting git hooks (main-pre-push among them) asks."""
         if sub in HOOKED and "--no-verify" in flags:
             self.decisions.ask(f"git {sub} --no-verify skips the git hooks")
@@ -2811,7 +2851,11 @@ class Shell:
             if value == sub and (index == 0 or args[index - 1] not in GIT_VALUE_OPTIONS):
                 break
             if value == "-c" and index + 1 < len(args):
-                options.append(args[index + 1])
+                # `-c "user.email=$E"`: which setting it is can be read.
+                key = SPELLED_KEY.match(texts[index + 1] or "")
+                # An included file may hold any setting.
+                known = key and not key[1].lower().startswith("include")
+                options.append(key[1] if known else args[index + 1])
             elif value is not None and value.startswith("--config-env="):
                 options.append(value.removeprefix("--config-env="))
             elif value == "--config-env" and index + 1 < len(args):
@@ -3019,7 +3063,10 @@ class Shell:
             self.decisions.ask("bq query may change data (not a plain SELECT/WITH)")
             return
         verb = first_verb(args)
-        if verb is None:
+        texts = word_texts(words, args)
+        if verb is None or base == "cf" and cf_only_shows(args, texts):
+            return
+        if base == "gcloud" and reads_sql(args, texts):
             return
         reason = f"{base} {verb} changes cloud or account state"
         if base != "gcloud":
@@ -3037,6 +3084,9 @@ class Shell:
         )
 
     def aws(self, args):
+        if any(a is not None and a.split("=", 1)[0] == "--generate-cli-skeleton" for a in args):
+            # Prints the parameters of the operation; no request is sent.
+            return
         # Read operations are a small, regular set; everything else changes state.
         operands = positional(args, set(), AWS_GLOBAL_VALUES)
         if len(operands) < 2:
@@ -3077,7 +3127,15 @@ class Shell:
             )
 
     def curl(self, args):
-        if not any(a is not None and CLOUD_API.search(a) for a in args):
+        # A cloud host in a body or header (an S3 xmlns) is not where the request goes, unless the
+        # URL is only known at run time.
+        urls = [a for before, a in zip([None, *args], args) if before not in CURL_TEXT]
+        if not any(
+            a is not None
+            and CLOUD_API.search(a)
+            and (None in urls or a.split("=", 1)[0] not in CURL_TEXT)
+            for a in (args if None in urls else urls)
+        ):
             return
         method = None
         for index, arg in enumerate(args):
@@ -3363,7 +3421,9 @@ class Shell:
                 return
 
     def credentials(self, base, args):
-        self.credential_path(base, args)
+        kept = base == "printf" and (args[:1] or [""])[0] or ""
+        if base not in NAMES_ONLY or self.fed or kept.startswith("-v"):
+            self.credential_path(base, args)
         operands = [a for a in args if a is not None and not a.startswith("-")]
         token = (
             (base == "gh" and operands[:2] == ["auth", "token"])
@@ -4173,6 +4233,19 @@ class Words(list):
     def __init__(self):
         super().__init__()
         self.tails = []
+        # The text of each run-time word, None for a static one.
+        self.texts = []
+
+
+# The key of a git setting (`user.email=$E`), read from a run-time word.
+SPELLED_KEY = re.compile(r"\"?([A-Za-z][\w.-]*=)")
+
+
+def word_texts(words, args):
+    """How each run-time word among the arguments is written, None where not known. unwrap returns a
+    suffix of the words, so the texts are the same suffix."""
+    texts = getattr(words, "texts", [])
+    return texts[len(words) - len(args) :] if len(texts) == len(words) else [None] * len(args)
 
 
 # A run-time word ending in /NAME with NAME spelled out, optionally closing a "…" string.
@@ -4832,6 +4905,9 @@ def git_discard(sub, rest, flags):
         if "--force" in flags or "f" in letters:
             # -f throws local changes away, also when it creates (-b) or resets (-B) a branch.
             return "checkout -f -B" if "B" in letters else "checkout"
+        if "--detach" in flags or "d" in letters:
+            # Takes a commit, never a path, and refuses to overwrite a local change.
+            return None
         creates = "--orphan" in flags or not letters.isdisjoint("bB")
         operand = "--" in flags or any(a is None or not a.startswith("-") for a in rest)
         return "checkout" if operand and not creates else None
@@ -4926,6 +5002,163 @@ def short_has(word, letters):
         and not word.startswith("--")
         and len(word) > 1
         and any(letter in word[1:] for letter in letters)
+    )
+
+
+def cf_only_shows(args, texts):
+    """A cf call that changes nothing: `cf schema …` prints an API schema, --dry-run the request it
+    would send. cf reads `--dry-run false` as off. texts holds what a run-time word looks like."""
+    if "--" in args:
+        # What follows is no option to cf.
+        args = args[: args.index("--")]
+    operands = positional(args, set("zm"), {"--zone", "--profile", "--mode", "--persist-to"})
+    if operands[:1] == ["schema"]:
+        return True
+
+    def on(flag):
+        # The last one counts, and `--no-dry-run` turns it off.
+        if args.count(flag) != 1 or f"--no-{flag[2:]}" in args:
+            return False
+        after = args.index(flag) + 1
+        if after < len(args) and not (args[after] or texts[after] or "").startswith("--"):
+            # An operand of the command, or `false`.
+            return args[after] not in {None, "false"}
+        return not any(a is not None and a.startswith(f"{flag}=") for a in args)
+
+    return (operands[:1] or [None])[0] in CF_DRY_RUN and on("--dry-run") or (
+        # The server checks the rules and keeps nothing.
+        operands[:3] == ["rulesets", "entrypoint", "replace"] and on("--validate-only")
+    )
+
+
+# Strings, quoted names and comments of SQL, in the order a database reads them. A `--` without a
+# blank behind it is a comment in PostgreSQL and two minus signs in MySQL.
+SQL_QUOTED = re.compile(
+    r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|`[^`]*`|--(?=\s|$)[^\n]*|/\*(?![!+]).*?\*/", re.DOTALL
+)
+# What the databases may end a quoted text by differently (backslashes, `$$`, `#`, nested comments).
+SQL_UNSURE = re.compile(r"[\\$#@'\"`]|--|/\*|\*/")
+# What a statement that starts with SELECT or WITH may still change something with, or start another
+# statement with: T-SQL needs no semicolon in between.
+SQL_CHANGES = re.compile(
+    r"\b(?:insert|update|delete|merge|into|share|truncate|create|alter|drop|grant|revoke|deny|exec"
+    r"|execute|set|begin|commit|rollback|save|backup|restore|kill|shutdown|reconfigure|dbcc|bulk"
+    r"|waitfor|use|declare|receive|enable|disable|openrowset|openquery|opendatasource"
+    r"|next\s+value|writetext|updatetext|add|checkpoint)\b",
+    re.IGNORECASE,
+)
+SQL_CALL = re.compile(r"([\w.?]+)\s*\(")
+# Words of SQL that a parenthesis may follow, types with a length, and functions that only compute
+# or look something up. Any other name (nextval, setval, dblink, a function of the database) may
+# change something.
+SQL_READS = frozenset(
+    """select distinct all from where and or not on using join lateral as with materialized by in
+    any some exists over filter within group rollup cube sets partition order having limit offset
+    fetch union intersect except case when then else between like ilike similar is values array row
+    interval
+    varchar char character varying nvarchar nchar numeric decimal float time timestamp timestamptz
+    bit binary varbinary datetime
+    count sum avg min max string_agg array_agg json_agg jsonb_agg json_object_agg jsonb_object_agg
+    bool_and bool_or every group_concat stddev variance percentile_cont percentile_disc mode
+    row_number rank dense_rank ntile lag lead first_value last_value
+    cast convert coalesce nullif greatest least isnull ifnull if
+    abs ceil ceiling floor round trunc mod power sqrt sign log exp
+    length char_length octet_length len lower upper initcap left right substr substring trim ltrim
+    rtrim btrim lpad rpad concat concat_ws format position strpos split_part regexp_match
+    regexp_matches regexp_replace regexp_split_to_array regexp_split_to_table string_to_array
+    array_to_string repeat replace reverse translate starts_with md5 sha256 encode decode quote_ident
+    quote_literal ascii chr to_hex
+    now current_date current_time current_timestamp date_trunc date_part extract age to_char to_date
+    to_timestamp to_number make_interval make_date date datediff date_format unix_timestamp
+    from_unixtime
+    array_length array_position cardinality unnest generate_series
+    to_json to_jsonb row_to_json json_build_object jsonb_build_object json_build_array
+    jsonb_build_array json_array_elements jsonb_array_elements json_array_elements_text
+    jsonb_array_elements_text json_each jsonb_each json_each_text jsonb_each_text json_object_keys
+    jsonb_object_keys json_array_length jsonb_array_length json_typeof jsonb_typeof
+    json_extract_path_text jsonb_extract_path_text jsonb_pretty json_extract json_unquote
+    version current_database current_schema current_schemas current_setting current_user session_user
+    pg_typeof pg_backend_pid pg_is_in_recovery pg_postmaster_start_time
+    has_table_privilege has_column_privilege has_any_column_privilege has_sequence_privilege
+    has_function_privilege has_schema_privilege has_database_privilege pg_has_role
+    pg_get_userbyid pg_get_indexdef pg_get_functiondef pg_get_function_arguments
+    pg_get_function_identity_arguments pg_get_function_result pg_get_constraintdef pg_get_viewdef
+    pg_get_triggerdef pg_get_expr pg_get_serial_sequence pg_get_partkeydef format_type
+    obj_description col_description shobj_description to_regclass to_regproc to_regprocedure
+    to_regnamespace to_regrole to_regtype pg_size_pretty pg_database_size pg_relation_size
+    pg_table_size pg_indexes_size pg_total_relation_size pg_table_is_visible pg_encoding_to_char
+    pg_partition_tree pg_blocking_pids""".split()
+)
+SQL_FLAGS = {
+    "--sql",
+    "--database",
+    "-d",
+    "--user",
+    "--password-secret-version",
+    "--row-limit",
+    "--partial-result-mode",
+    "--project",
+    "--account",
+    "--format",
+    "--flatten",
+    "--verbosity",
+}
+
+
+def reads_sql(args, texts):
+    """`gcloud sql instances execute-sql` whose SQL is spelled out and is one query that only reads:
+    a SELECT can change data (`nextval()`, `INTO`, `WITH d AS (DELETE …)`, a function of the
+    database), so every word it may do that with has to be a known one."""
+    operands, sql, index = [], [], 0
+    while index < len(args):
+        arg = args[index]
+        index += 1
+        if arg is None:
+            # Where the query runs may be known only at run time, not what it is.
+            known = (texts[index - 1] or "").partition("=")[0].lstrip("\"'")
+            if known in SQL_FLAGS - {"--sql"}:
+                continue
+            if operands[-1:] == ["execute-sql"] and not known.startswith("-"):
+                operands.append(None)
+                continue
+            return False
+        if not arg.startswith("-"):
+            operands.append(arg)
+            continue
+        flag, joined, value = arg.partition("=")
+        if flag in {"--quiet", "-q"}:
+            continue
+        if flag not in SQL_FLAGS:
+            return False
+        if not joined:
+            if index >= len(args):
+                return False
+            value = args[index]
+            index += 1
+        if flag == "--sql":
+            sql.append(value)
+    if operands[:1] in (["alpha"], ["beta"]):
+        operands = operands[1:]
+    return (
+        operands[:3] == ["sql", "instances", "execute-sql"]
+        and len(sql) == 1
+        and sql[0] is not None
+        and only_reads(sql[0])
+    )
+
+
+def only_reads(sql):
+    if "\\" in sql or sql.startswith("@"):
+        return False
+    # A quoted name becomes `?`: in front of a parenthesis it is a function no list knows.
+    bare = SQL_QUOTED.sub(lambda m: {"'": " 0 ", '"': "?", "`": "?"}.get(m[0][0], " "), sql)
+    bare = re.sub(r"\s*\.\s*", ".", re.sub(r";\s*$", "", bare))
+    return (
+        re.match(r"\s*(?:select|with)\b", bare, re.IGNORECASE) is not None
+        and ";" not in bare
+        and not SQL_UNSURE.search(bare)
+        and not SQL_CHANGES.search(bare)
+        and all(call.lower() in SQL_READS for call in SQL_CALL.findall(bare))
     )
 
 
@@ -6012,16 +6245,21 @@ def _substitute_literals(source, parser):
     stepped = {before or after for before, after in STEPPED.findall(source)}
     reliable = _reliable_end(nodes, data)
     edits = []
+    assigned = collections.defaultdict(list)
     for node in nodes:
-        if node.type != "variable_assignment":
-            continue
+        if node.type == "variable_assignment":
+            assigned[data[node.start_byte : node.end_byte]].append(node)
+    # Written again, the same literal changes nothing: one entry for all of them.
+    for node, *again in assigned.values():
         name = data[node.start_byte : node.end_byte].split(b"=")[0].decode()
         value = node.child_by_field_name("value")
         if name not in uses or value is None or name in SHELL_SET_NAMES or name in stepped:
             continue
         if name.startswith("BASH_"):
             continue
-        if not _certain(node, {"program"}) or mentions[name] != 1 + len(uses[name]):
+        if mentions[name] != 1 + len(again) + len(uses[name]):
+            continue
+        if not all(_certain(n, {"program"}) for n in (node, *again)):
             continue
         text = _render(data, edits, value.start_byte, value.end_byte)
         if text.startswith("~/") and HOME and not re.search(r"\bHOME=", source):

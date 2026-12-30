@@ -5,6 +5,7 @@ Everything is synthetic: neutral module names, scratch settings files under the 
 
 from __future__ import annotations
 
+import shlex
 import subprocess
 import sys
 import unittest
@@ -522,6 +523,132 @@ class ReviewGaps(Fixture):
                 ("npx", ASK),
                 ("uvx", ASK),
                 (f"command -v $(printf {PERMIT})", ASK),
+            ]
+        )
+
+
+
+class ReadsOnly(Fixture):
+    """Calls that change nothing, each beside a neighbour that does."""
+
+    def test_execute_sql_with_one_query_that_only_reads(self):
+        run = "gcloud sql instances execute-sql i --project=p --database=d --sql="
+        self.check(
+            [
+                (run + "\"SELECT count(*) FROM t WHERE a LIKE '%;%' ORDER BY 1;\"", PASS),
+                (run + '"WITH a AS (SELECT 1) SELECT * FROM a"', PASS),
+                ('gcloud beta sql instances execute-sql "$I" --project=$1 --sql="SELECT 1"', PASS),
+                (run + '"$Q"', ASK),
+                (run + "@f.sql", ASK),
+                (run + '"SELECT 1" --flags-file=f', ASK),
+                ('gcloud sql instances execute-sql --flags-file="$F" i --sql="SELECT 1"', ASK),
+                (run + '"SELECT 1" --sql="DELETE FROM t"', ASK),
+                ("gcloud sql instances delete i", ASK),
+            ]
+        )
+
+    def test_a_select_that_may_change_data_asks(self):
+        run = "gcloud sql instances execute-sql i --sql="
+        for sql in (
+            "SELECT nextval('s')",
+            "SELECT nextval/* x */('s')",
+            "SELECT NEXT VALUE FOR s",
+            "SELECT public.f(1)",
+            "SELECT public . count(1)",
+            'SELECT "f"(1)',
+            "SELECT * INTO t2 FROM t",
+            "SELECT id FROM t FOR UPDATE",
+            "SELECT id FROM t LOCK IN SHARE MODE",
+            "WITH d AS (DELETE FROM t RETURNING 1) SELECT * FROM d",
+            "SELECT 1; DELETE FROM t",
+            "SELECT 1; VACUUM t",
+            "VACUUM t",
+            "SELECT 1 DROP TABLE t",
+            "SELECT 1 --1 ; DELETE FROM t",
+            "SELECT 1 /*! ; DELETE FROM t */",
+            "SELECT E'a\\\\'b'; DELETE FROM t; --'",
+            "SELECT $$'$$; DELETE FROM t; --'",
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(self.decision(run + shlex.quote(sql)), ASK)
+
+    def test_listing_or_printing_a_credential_path(self):
+        self.check(
+            [
+                ("ls -la ~/.aws 2>&1 | head -n 3", PASS),
+                ("stat ~/.aws/credentials; [ -f ~/.aws/credentials ]", PASS),
+                ("printf '%s\\n' ~/.aws/credentials", PASS),
+                ('printf -v P %s ~/.aws/credentials; cat "$P"', ASK),
+                ("test -f ~/.aws/credentials && echo '~/.aws/credentials exists'", PASS),
+                ("ls ~/.ssh/id_* | xargs cat", ASK),
+                ("(ls ~/.ssh/id_*) | xargs cat", ASK),
+                ("cat $(ls ~/.ssh/id_* | head -1)", ASK),
+                ("ls ~/.ssh/id_* | while read f; do cat $f; done", ASK),
+                ("f() { ls ~/.ssh/id_*; }; f; f | xargs cat", ASK),
+                ("f() { for i in 1; do ls ~/.ssh/id_*; done; }; f; f | xargs cat", ASK),
+                ("head -n 1 ~/.aws/credentials", ASK),
+            ]
+        )
+
+    def test_cf_calls_that_only_show_something(self):
+        delete = "cf dns records delete a -z z"
+        replace = "cf rulesets entrypoint replace p -z z --body x"
+        self.check(
+            [
+                ("cf schema dns records create", PASS),
+                ("cf -z schema dns records delete a", ASK),
+                (f"{delete} --dry-run", PASS),
+                (f'{delete} --dry-run --x="$(cat f)"', PASS),
+                (f"{delete} --dry-run false", ASK),
+                (f"{delete} --dry-run=false", ASK),
+                (f"{delete} --dry-run --dry-run=false", ASK),
+                (f"{delete} -- --dry-run", ASK),
+                (f"{delete} --dry-run $X", ASK),
+                (f"{delete} --dry-run --no-dry-run", ASK),
+                ("cf pages projects delete a --dry-run", ASK),
+                (f"{replace} --validate-only", PASS),
+                (f"{replace} --validate-only false", ASK),
+                ("cf rulesets create --validate-only", ASK),
+            ]
+        )
+
+    def test_aws_calls_that_send_nothing_or_count(self):
+        self.check(
+            [
+                ('aws iam "$OP" --generate-cli-skeleton', PASS),
+                ("aws bedrock-runtime count-tokens --model-id m", PASS),
+                ("aws iam delete-role --role-name r", ASK),
+            ]
+        )
+
+    def test_a_cloud_host_in_a_body_is_no_request_to_it(self):
+        body = "-d '<a xmlns=\"http://s3.amazonaws.com/doc/\"/>'"
+        self.check(
+            [
+                (f"curl -X PUT {body} http://127.0.0.1:9000/b", PASS),
+                ("curl http://127.0.0.1/ --data=https://storage.googleapis.com/b", PASS),
+                ("curl -X PUT -H 'Origin: https://x.googleapis.com' http://127.0.0.1/", PASS),
+                (f'curl -X PUT {body} "$URL"', ASK),
+                ('curl "$URL" --data=https://storage.googleapis.com/b', ASK),
+                (f"curl -X PUT {body} https://b.s3.amazonaws.com/k", ASK),
+            ]
+        )
+
+    def test_a_detached_checkout_discards_nothing(self):
+        self.check(
+            [
+                ('git -C "$X" checkout --detach origin/dev', PASS),
+                ('git -C "$X" checkout -d origin/dev', PASS),
+                ('git -C "$X" checkout -f --detach origin/dev', ASK),
+            ]
+        )
+
+    def test_a_git_setting_whose_key_is_spelled_out(self):
+        self.check(
+            [
+                ('git -c "user.email=$E" commit -m x', PASS),
+                ('git -c "core.hooksPath=$H" commit -m x', ASK),
+                ('git -c "include.path=$F" commit -m x', ASK),
             ]
         )
 
