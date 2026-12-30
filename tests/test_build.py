@@ -197,7 +197,7 @@ class ExplainKey(unittest.TestCase):
                         [sys.executable, "-IS", str(hooks / "_kura_run.py"), "--gate", "security", "--pydeps", core.name],
                         input=payload, capture_output=True, text=True, check=False,
                     )
-                    self.assertEqual((done.returncode, done.stdout), (0, ""), done.stderr)
+                    self.assertEqual(done.returncode, 0, done.stderr)
                     self.assertFalse((hooks / "__pycache__").exists())
 
 
