@@ -119,10 +119,6 @@ class Literal(Fixture):
                 self.assertEqual(self.decision(command), "ask")
                 self.assertIn(fragment, self.reason(command))
 
-    def test_a_command_name_is_not_replaced(self):
-        # Typing the value out could only add questions; the call is judged as without it.
-        self.assertEqual(self.decision("C=sudo; $C id"), self.decision("C=$X; $C id"))
-
     def test_the_same_literal_assigned_again_is_one_assignment(self):
         self.unchanged("R=@R; true && R=@R; cd $R; git reset --hard")
         self.resolves("R=@R; echo $R & R=@R; cd $R; git reset --hard")
