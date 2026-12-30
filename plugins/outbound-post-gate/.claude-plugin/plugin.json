@@ -1,6 +1,6 @@
 {
   "name": "outbound-post-gate",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Asks before a gh command posts text that names your private terms to a repository outside your own owners; the terms and owners come from your own config file",
   "author": {
     "name": "charliie-dev"

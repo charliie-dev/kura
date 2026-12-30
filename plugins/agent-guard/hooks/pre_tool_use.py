@@ -244,6 +244,14 @@ import tempfile
 import tomllib
 from datetime import datetime
 
+# The runner starts Python with -I, which leaves the script's directory out of sys.path.
+sys.path.append(os.path.dirname(os.path.realpath(__file__)))
+# No __pycache__ in the plugin's directory.
+sys.dont_write_bytecode, _kept = True, sys.dont_write_bytecode
+from _kura_shell import readable
+
+sys.dont_write_bytecode = _kept
+
 TOTAL_SECONDS = 8.0
 MAX_BYTES = 1024 * 1024
 MAX_NESTING = 4
@@ -1604,7 +1612,7 @@ class Shell:
 
     def parse(self, source):
         """(root node, text it was read from), None when the parser cannot read it."""
-        data, read = Source(source.encode("utf-8")), None
+        data, read = Source(self.readable(source).encode("utf-8")), None
         while data is not None:
             tree = self.parser.parse(data)
             if tree is None or tree.root_node.has_error:
@@ -1615,6 +1623,14 @@ class Shell:
             read = tree.root_node, data
             data = without_prefixes(*read)
         return read
+
+    def readable(self, source):
+        """The text for the parser: see lib/shell_text.py. Bashka passes such a call too."""
+
+        def parse(data):
+            return getattr(self.parser.parse(data), "root_node", None)
+
+        return readable(source.encode("utf-8"), parse).decode("utf-8")
 
     def text(self, node, data):
         return data[node.start_byte : node.end_byte].decode("utf-8")
@@ -6086,7 +6102,9 @@ def analyse(payload, decisions):
         cwd,
         sandboxed_claude(tool_input, cwd),
     )
-    command = substitute_literals(command, shell.parser)
+    # A text the parser reads wrong is judged in another spelling, but gets no cloud permit.
+    whole = shell.readable(command) == command
+    command = substitute_literals(shell.readable(command), shell.parser)
     shell.analyse(command)
     if decisions.denies:
         return
@@ -6115,9 +6133,8 @@ def analyse(payload, decisions):
         for _, reason in problems if runs else []:
             decisions.ask(reason)
     if decisions.clouds:
-        settle_cloud(
-            decisions, command, targets.get("values", []), read_reliably(shell.parser, command)
-        )
+        reliable = whole and read_reliably(shell.parser, command)
+        settle_cloud(decisions, command, targets.get("values", []), reliable)
 
 
 def main():

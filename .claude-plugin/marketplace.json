@@ -10,7 +10,7 @@
     {
       "name": "agent-guard",
       "source": "./plugins/agent-guard",
-      "version": "0.1.9",
+      "version": "0.1.10",
       "description": "Asks before risky shell and MCP calls that touch production, cloud state, credentials or installed software; snapshots git work before it is discarded; moves recursive rm to the Trash",
       "author": {
         "name": "charliie-dev"
@@ -83,7 +83,7 @@
     {
       "name": "bashka",
       "source": "./plugins/bashka",
-      "version": "0.2.1",
+      "version": "0.2.2",
       "description": "Bashka guard for Bash calls: denies visible network-to-shell installer forms (to be retried through the fixed bashka runner), sandbox-incompatible /tmp, fd and git forms, unchecked test exit statuses and disabled commit signing; steers failed signing to the user",
       "author": {
         "name": "charliie-dev"
@@ -368,7 +368,7 @@
     {
       "name": "outbound-post-gate",
       "source": "./plugins/outbound-post-gate",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "description": "Asks before a gh command posts text that names your private terms to a repository outside your own owners; the terms and owners come from your own config file",
       "author": {
         "name": "charliie-dev"

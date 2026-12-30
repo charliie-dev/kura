@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -157,7 +158,7 @@ class ExplainKey(unittest.TestCase):
                     build.load_plugin(d)
 
     def test_generated_file_names_cannot_be_hook_scripts(self):
-        for name in ("_kura_run.py", "_kura_explain.py"):
+        for name in ("_kura_run.py", "_kura_explain.py", "_kura_shell.py"):
             with self.subTest(name=name):
                 d = self.plugin('event = "PreToolUse"\n')
                 (d / "hooks" / name).write_text("")
@@ -174,6 +175,30 @@ class ExplainKey(unittest.TestCase):
             self.assertEqual(rendered[hooks / "_kura_explain.py"], build.EXPLAINER.read_bytes())
             self.assertIn(hooks / build.EXPLAINER_LICENSE.name, rendered)
         self.assertNotIn(build.PLUGINS / "bashka" / "hooks" / "_kura_explain.py", rendered)
+
+    def test_every_hook_that_parses_shell_reads_the_same_text(self):
+        build.ROOT = ROOT
+        rendered = build.render()
+        for core in build.PLUGINS.glob("*/hooks/[!_]*.py"):
+            if "tree_sitter" in core.read_text():
+                with self.subTest(core=str(core.relative_to(ROOT))):
+                    self.assertEqual(rendered[core.parent / "_kura_shell.py"], build.SHELL_TEXT.read_bytes())
+                    self.assertIn("from _kura_shell import", core.read_text())
+
+    def test_the_shared_module_leaves_no_bytecode_in_the_plugin(self):
+        payload = '{"tool_name": "Bash", "tool_input": {"command": "ls"}, "cwd": "/"}'
+        for shared in build.PLUGINS.glob("*/hooks/_kura_shell.py"):
+            for core in shared.parent.glob("[!_]*.py"):
+                if "_kura_shell" not in core.read_text():
+                    continue
+                with self.subTest(core=core.name), tempfile.TemporaryDirectory() as tmp:
+                    hooks = Path(shutil.copytree(shared.parent, Path(tmp) / "hooks", ignore=shutil.ignore_patterns("__pycache__")))
+                    done = subprocess.run(
+                        [sys.executable, "-IS", str(hooks / "_kura_run.py"), "--gate", "security", "--pydeps", core.name],
+                        input=payload, capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual((done.returncode, done.stdout), (0, ""), done.stderr)
+                    self.assertFalse((hooks / "__pycache__").exists())
 
 
 class Installer(unittest.TestCase):

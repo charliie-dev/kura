@@ -171,6 +171,8 @@ class Gate(unittest.TestCase):
             "gh api https://api.github.com/repos/upstream/proj/issues -f title=acme-internal",
             "gh release create v1 -R upstream/proj --notes 'built for acme-internal'",
             "cd /tmp && GH_PAGER= command gh issue create -R upstream/proj -b 'acme-internal'",
+            # The parser reads this second line as arguments of the first one.
+            "ls\n\\gh issue create -R upstream/proj -b 'acme-internal'",
         ):
             reason = self.assertAsks(command, "upstream/proj" + OUTSIDE)
             self.assertTrue("acme-internal" in reason or "secretproj-" in reason, reason)

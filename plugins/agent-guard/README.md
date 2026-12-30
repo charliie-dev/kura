@@ -49,7 +49,8 @@ verbs, and prod is recognised only by the names in `prod-targets.toml` and the c
 table. Not read as commands: backticks in the data of an unquoted heredoc (`$(…)` there is), a
 heredoc piped into a shell (`cat <<EOF | sh`), a here-string for one, what `xargs` puts into a
 command from its input, `eval` and `trap` of text known only at run time, git behind `find -exec`,
-and a line the parser joins to the one before (Bashka denies those). A function defined in one
+and a line the parser joins to the one before where a `;` at its end does not help (Bashka denies
+those). A function defined in one
 branch counts as defined in the others too. `go run pkg@$V` and `git clone -c core.hooksPath=…`
 pass, `cd "~/x"` is taken for `cd ~/x`, and commits that `git branch -f` or `git checkout -f` on a
 detached HEAD leave behind stay only in the reflog.

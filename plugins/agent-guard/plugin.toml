@@ -1,5 +1,5 @@
 name = "agent-guard"
-version = "0.1.9"
+version = "0.1.10"
 description = "Asks before risky shell and MCP calls that touch production, cloud state, credentials or installed software; snapshots git work before it is discarded; moves recursive rm to the Trash"
 category = "security"
 keywords = ["guard", "bash", "ssh", "git", "rm", "production", "hook"]
@@ -19,6 +19,7 @@ script = "pre_tool_use.py"
 gate = "security"
 pydeps = true
 explain = true
+shell_text = true
 timeout = 30
 
 # Puts bin/ (the agent-only rm) first on PATH through $CLAUDE_ENV_FILE and reports git leftovers.

@@ -52,6 +52,8 @@ gist、`gh api` 寫入），而那段文字含使用者設定檔列出的私有�
   - 語法樹讀不了 heredoc 那一行（`<<'EOF' 2>&1 | tail`、`<<'EOF'; next`），或 heredoc 結尾和 shell
     認定的不同（內文有縮排的結束符之類）→ 先改寫成語意相同、讀得懂的形狀再解析；仍不行才算解析失敗，
     整段比對。這時所有目標線索都是自己的 owner 才放行；沒有線索又有 `cd` 時算判不出來。
+  - 語法樹把下一行併進前一行的指令（三段以上的 pipeline 之後、反斜線開頭的行）→ 先在行尾補 `;` 再解析
+    （lib/shell_text.py，與 bashka、agent-guard 同一份）。
   - 一個指令有多則貼文時整體判決：任何一則是外部且讀不到 → deny（先改成讀得到，字樣之後才問）；
     否則把每一則命中的目標與字樣列在同一個 ask。
 - Codex 沒有 ask：runner 在提示型 gate 下會讓 ask 通過，所以字樣命中在 Codex 不會攔；deny 照常生效。
@@ -97,6 +99,14 @@ import sys
 import time
 import tomllib
 from pathlib import Path
+
+# runner 以 -I 啟動 Python，sys.path 沒有這個檔案所在的目錄。
+sys.path.append(os.path.dirname(os.path.realpath(__file__)))
+# 不在 plugin 目錄裡留下 __pycache__。
+sys.dont_write_bytecode, _kept = True, sys.dont_write_bytecode
+from _kura_shell import readable as as_the_shell_reads  # noqa: E402
+
+sys.dont_write_bytecode = _kept
 
 MAX_FILE = 512 * 1024
 MAX_COMMAND = 2 * 1024 * 1024
@@ -1168,9 +1178,12 @@ def fallback_posts(command: str, heads: str, cwd: str | None) -> list[Post]:
 def scan_posts(parser, command: str, cwd: str | None) -> list[Post] | None:
     """The posts of a command, or None when the grammar cannot read it as the shell does."""
     source = command.encode("utf-8", "replace")
+    if parser.parse(source).root_node.has_error:
+        return None  # plain_heredocs is stricter than the shared rewrite of such a line.
+    source = as_the_shell_reads(source, lambda data: parser.parse(data).root_node)
     tree = parser.parse(source)
     scan = Scan(source, cwd)
-    if tree.root_node.has_error or not scan.heredocs_match_the_shell(tree.root_node):
+    if not scan.heredocs_match_the_shell(tree.root_node):
         return None
     scan.walk(tree.root_node)
     return scan.posts

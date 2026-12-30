@@ -299,6 +299,18 @@ class Unseen(Base):
             self.saved(code.format("trap 'git reset --hard' EXIT;"), "AB")
         self.saved("(undo() { git reset --hard; }; trap undo EXIT; cd @B)", "AB")
 
+    def test_lines_and_heredocs_the_parser_reads_wrong(self):
+        self.check(
+            [
+                ("git log | sort | head\nterraform apply 2>&1 | tail", "ask"),
+                ("git log | sort | head\nterraform plan 2>&1 | tail", None),
+                ("ssh prod-web1 'bash -s' <<'EOF' 2>&1 | head\nsystemctl restart x\nEOF", "ask"),
+                ("cat <<'EOF' 2>&1 | head\nx\nEOF\nterraform apply", "ask"),
+                ("bash -c 'a | b | c\nterraform apply 2>&1 | tail'", "ask"),
+            ]
+        )
+        self.saved("cd @B\nls | sort | head\ngit reset --hard", "B")
+
     def test_a_repository_named_at_run_time_asks(self):
         self.saved("GIT_DIR=@B/.git GIT_WORK_TREE=@B sh -c 'git reset --hard'", "", "ask")
         self.saved('git --git-dir="$X" reset --hard', "", "ask")

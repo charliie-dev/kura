@@ -262,7 +262,7 @@ class Nested(Fixture):
         )
 
     def test_parser_false_rejections_name_their_rewrites(self):
-        for command in ["cat <<'EOF' 2>&1 | head\nx\nEOF", "echo ==; ls"]:
+        for command in ["cat <<'EOF' <<'E2' | head\nx\nEOF\ny\nE2", "echo ==; ls"]:
             with self.subTest(command=command):
                 result = self.hook(payload(command))
                 self.decision(result, True)
@@ -290,7 +290,7 @@ class Nested(Fixture):
                 self.assertIn("EXECUTES allowed scripts", text)
         # A parse failure, malformed input and a duplicate field have nothing to do with downloads.
         for label, value in (
-            ("parse failure", payload("cat <<'EOF' 2>&1 | head\nx\nEOF")),
+            ("parse failure", payload("echo ==; ls")),
             ("not JSON", b"{"),
             ("duplicate fields", b'{"tool_name":"Bash","tool_name":"Read"}'),
         ):
