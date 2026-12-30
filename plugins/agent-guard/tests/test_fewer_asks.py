@@ -569,6 +569,7 @@ class ReadsOnly(Fixture):
             "SELECT 1 --1 ; DELETE FROM t",
             "SELECT 1 -- x\r; DELETE FROM t",
             "SELECT 1 /*! ; DELETE FROM t */",
+            "SELECT 1 /* a /* b */ '*/; DELETE FROM t; --'",
             "SELECT E'a\\\\'b'; DELETE FROM t; --'",
             "SELECT $$'$$; DELETE FROM t; --'",
         ):
@@ -594,6 +595,7 @@ class ReadsOnly(Fixture):
                 (two + "q $D 'select 1' 'drop table t'", ASK),
                 (two + "q \"${D[@]}\" 'select 1' 'drop table t'", ASK),
                 (two + "q {a,'drop table t'} 'select 1'", ASK),
+                (two + "q * 'select 1'", ASK),
                 # Not followed for SQL: a function that changes its arguments or calls itself.
                 ('q() { while [ $# -gt 0 ]; do gcloud sql instances execute-sql i --sql="$1"; shift; done; }; '
                  'q "SELECT 1" "DROP TABLE t"', ASK),
@@ -632,6 +634,10 @@ class ReadsOnly(Fixture):
                 ("ls ~/.ssh/id_* | sort -u | cut -f1", PASS),
                 ("printf '%s\\0' ~/.ssh/id_rsa | sort --files0-from=-", ASK),
                 ("echo ~/.ssh/id_rsa | file -f -", ASK),
+                ("echo ~/.ssh/id_rsa | file -bf-", ASK),
+                ("sort() { xargs cat; }; ls ~/.ssh/id_* | sort", ASK),
+                ("echo ~/.ssh/id_rsa <<E | xargs cat\nE", ASK),
+                ("exec > keys; ls ~/.ssh/id_*", ASK),
                 ("test -f ~/.aws/credentials && echo '~/.aws/credentials exists'", PASS),
                 ("ls ~/.ssh/id_* | xargs cat", ASK),
                 ("(ls ~/.ssh/id_*) | xargs cat", ASK),
@@ -657,6 +663,9 @@ class ReadsOnly(Fixture):
                 (f"{delete} --dry-run --dry-run=false", ASK),
                 (f"{delete} -- --dry-run", ASK),
                 (f"{delete} --dry-run true --dry-run=false", ASK),
+                (f'{delete} --dry-run --dry-run="$D"', ASK),
+                (f'{delete} --dry-run "--no-dry-run=$D"', ASK),
+                (f"{delete} --dry-run ''; sudo id", ASK),
                 (f'{delete} --dry-run --x="$V"', PASS),
                 (f"{delete} --dry-run --x=$V", ASK),
                 (f"{delete} --dry-run $X", ASK),
@@ -688,6 +697,7 @@ class ReadsOnly(Fixture):
                 ('curl "$URL" --data=https://storage.googleapis.com/b', ASK),
                 (f"curl -X PUT {body} https://b.s3.amazonaws.com/k", ASK),
                 ("curl --data --user-agent https://storage.googleapis.com/b", ASK),
+                ("curl -X DELETE -- --data https://storage.googleapis.com/b", ASK),
             ]
         )
 

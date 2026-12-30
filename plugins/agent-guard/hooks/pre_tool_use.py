@@ -44,7 +44,7 @@ both are judged. That only adds questions and snapshots: where the shell moves i
 the words as written. Not covered: a value that comes from a command (`TF=$(command -v terraform)`),
 from the arguments (`local cmd=("$@")`), from another variable or a default (`TF=${TF:-terraform}`),
 one set by element (`cmd[0]=terraform`) or by a builtin (`read`, `printf -v`), a loop variable, a
-word with more to it (`$BIN/terraform`, `${TF:-terraform}`), arguments changed by `set` without `--`
+word with more to it (`$BIN/terraform`, `${TF:-terraform}`) or put together (`TF=terra; TF+=form`), arguments changed by `set` without `--`
 in front (`set terraform apply`), a redirect target (`cat > "$1"`), more than the last 32 values of
 a variable or the first 32 ways the arguments may be, a function handed its arguments by another
 program (xargs).
@@ -1602,7 +1602,7 @@ class Shell:
         self.leaves, self.returns, self.broken = [], [], frozenset()
         # Bodies of the functions defined so far, read where they are called: of each name the
         # newest first, then those it replaced, any of which may be the one that runs (`[ -n "$DRY" ]
-        # && run() { echo "$@"; }`). redefined holds each such change, for the keys of known;
+        # && run() { echo "$@"; }`). redefined holds each change of them, for the keys of known;
         # defining, the definitions being read.
         self.functions, self.redefined, self.defining = {}, set(), []
         # Where the shell was after a loop or function body, per place it was read from. The node
@@ -1709,6 +1709,7 @@ class Shell:
                 words = tuple(
                     (self.literal(c, data), (str if one_word(c) else Loose)(self.text(c, data)))
                     for c in value.named_children
+                    if c.type != "comment"
                 )
             else:
                 spelled = self.literal(value, data)
@@ -1949,10 +1950,11 @@ class Shell:
                 self.body = around
                 name = self.text(name, data)
                 before = self.functions.get(name, ())
-                if before and before[0][0].id != body.id:
-                    self.redefined.add((name, before[0][0].id, body.id))
-                others = (known for known in before if known[0].id != body.id)
-                self.functions[name] = ((body, data), *others)
+                newest = before[0][0].text if before else None
+                if newest != body.text:
+                    self.redefined.add((name, newest, body.text))
+                    others = (known for known in before if known[0].text != body.text)
+                    self.functions[name] = ((body, data), *others)
             else:
                 for child in node.children:
                     yield from self.commands(child, data)
@@ -1964,8 +1966,10 @@ class Shell:
     def certain(self, node):
         """Whether a command is a statement of its own of the function or script it is in, so that it
         runs for sure."""
-        above = node.parent
-        return above is not None and (
+        above, after = node.parent, node.next_sibling
+        if above is None or after is not None and after.type == "&":
+            return False
+        return (
             above.type == "program"
             and not self.nesting
             or above.parent is not None
@@ -2075,9 +2079,15 @@ class Shell:
         extra = tuple(c for c in node.named_children if c != body)
         before = failed = self.at
         if body is not None:
-            fed, self.fed = self.fed, self.fed or self.keeps_output(extra, data)
+            # `a <<E | b`: the pipeline hangs under the here-document.
+            piped = body.type == "command" and any(
+                c.type == "pipeline" for redirect in extra for c in redirect.children
+            )
+            kept = self.keeps_output(extra, data)
+            fed, self.fed = self.fed, self.fed or piped or kept
             failed = yield from self.commands(body, data, redirects + extra, node)
-            self.fed = fed
+            # `exec > f`: from here on the output goes there.
+            self.fed = fed or kept and body.text == b"exec"
         # tree-sitter-bash hangs the redirect of `cd x && echo > f` or `a | b > f` on the whole
         # statement; Bash applies it to the last command.
         last = body
@@ -2462,7 +2472,10 @@ class Shell:
         if any(a is not None and len(expand_braces(a)) > 1 for a in args):
             # `| sort {-o,copy.py}`: an option hidden in a brace group.
             return False
-        if any((a or "").startswith("--file") or base == "file" and a == "-f" for a in args):
+        if base in self.functions or any(
+            (a or "").startswith("--file") or base == "file" and re.match(r"-\w*f", a or "")
+            for a in args
+        ):
             # `sort --files0-from=-` opens the files that its input names.
             return False
         if base in FILTER_TOOLS:
@@ -3320,7 +3333,10 @@ class Shell:
         # A cloud host in a body or header (an S3 xmlns) is not where the request goes, unless the
         # URL is only known at run time.
         urls, text = [], False
-        for arg in args:
+        for index, arg in enumerate(args):
+            if arg == "--" and not text:
+                urls += args[index + 1 :]
+                break
             if not text and (arg or "").split("=", 1)[0] not in CURL_TEXT:
                 urls.append(arg)
             text = not text and arg in CURL_TEXT
@@ -5299,16 +5315,19 @@ def cf_only_shows(args, texts):
 
     def on(flag):
         # The last one counts, and `--no-dry-run` turns it off.
-        if args.count(flag) != 1 or f"--no-{flag[2:]}" in args:
+        if args.count(flag) != 1:
             return False
-        if any(a.startswith(f"{flag}=") if a is not None else loose(t) for a, t in zip(args, texts)):
+        spelled = [a if a is not None else (t or "").lstrip("\"'") for a, t in zip(args, texts)]
+        if any(a is None and loose(t) for a, t in zip(args, texts)) or any(
+            s.startswith((f"{flag}=", f"--no-{flag[2:]}")) for s in spelled
+        ):
             return False
         after = args.index(flag) + 1
         # What follows is another option, an operand of the command, or `false`.
         return (
             after == len(args)
-            or (args[after] or texts[after]).startswith("--")
-            or args[after] not in {None, "false"}
+            or spelled[after].startswith("--")
+            or args[after] not in {None, "", "false"}
         )
 
     return (operands[:1] or [None])[0] in CF_DRY_RUN and on("--dry-run") or (
@@ -5320,7 +5339,7 @@ def cf_only_shows(args, texts):
 # Strings, quoted names and comments of SQL, in the order a database reads them. A `--` without a
 # blank behind it is a comment in PostgreSQL and two minus signs in MySQL.
 SQL_QUOTED = re.compile(
-    r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|`[^`]*`|--(?=\s|$)[^\r\n]*|/\*(?![!+]).*?\*/", re.DOTALL
+    r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|`[^`]*`|--(?=\s|$)[^\r\n]*|/\*(?![!+])(?:(?!/\*).)*?\*/", re.DOTALL
 )
 # What the databases may end a quoted text by differently (backslashes, `$$`, `#`, nested comments).
 SQL_UNSURE = re.compile(r"[\\$#@'\"`]|--|/\*|\*/")
@@ -5394,11 +5413,11 @@ SQL_FLAGS = {
 def known_sql(known, position):
     """Whether the SQL that a helper takes from this argument is the word at this place of its call.
     An unquoted `$X` or `"${a[@]}"` in front of it may be no word or several, and then it may be any
-    of the words behind it, which have to read as well; `{a,b}` is several."""
+    of the words behind it, which have to read as well; `{a,b}` and `*` are several."""
     before, after = known[: position - 1], known[position:]
     if any(word is None for word, _ in known[position - 1 : position]):
         return False
-    if any(word is not None and "{" in word for word, _ in before):
+    if any(word is not None and re.search(r"[{*?\[]", word) for word, _ in before):
         return False
     return all(word is not None or not loose(text) for word, text in before) or all(
         word is not None and only_reads(word) for word, _ in after
