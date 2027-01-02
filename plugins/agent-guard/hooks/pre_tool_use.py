@@ -5279,8 +5279,6 @@ def ssh_target(args):
     return args[index].rsplit("@", 1)[-1], args[index + 1 :], False, no_session
 
 
-# "$@" and "${A[@]}" may hold several arguments, `--project` among them.
-MANY_WORDS = re.compile(r"\$\{?@|\[@\]")
 GCLOUD_SSH_VALUES = {"--project", "--zone", "--command"}
 GCLOUD_SSH_FLAGS = {"--quiet", "-q", "--tunnel-through-iap", "--internal-ip"}
 # ssh options behind `--` that run nothing and open nothing.
@@ -5291,12 +5289,13 @@ GCLOUD_SSH_OPTION = re.compile(
 
 def gcloud_ssh_target(args, texts):
     """(VM, project, remote words) of `gcloud compute ssh`, None unless the VM and --project are
-    spelled out and every other word is known. A zone or a command may be a run-time word."""
+    spelled out and every other word is known. A zone or a command may be a run-time word, but not
+    one that may be several (`$Z`, `"$@"`): they could bring a second --project."""
     operands, values, index = [], {}, 0
     while index < len(args):
         arg, text = args[index], texts[index]
         index += 1
-        if arg is None and MANY_WORDS.search(text or ""):
+        if arg is None and loose(text):
             return None
         if arg == "--":
             rest = args[index:]
@@ -5318,7 +5317,7 @@ def gcloud_ssh_target(args, texts):
             if arg is None or index >= len(args):
                 return None
             value = args[index]
-            if value is None and MANY_WORDS.search(texts[index] or ""):
+            if value is None and loose(texts[index]):
                 return None
             index += 1
         elif arg is None:

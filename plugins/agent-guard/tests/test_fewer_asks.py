@@ -559,6 +559,9 @@ class GcloudSsh(Fixture):
             ("gcloud compute ssh shop-dev-vm --project 123456789012 --command uptime", ASK),
             ("gcloud compute ssh 3847562910473829104 --project shop-dev --command ls", ASK),
             ('gcloud compute ssh shop-dev-vm --project shop-dev --zone "${A[@]}"', ASK),
+            ('gcloud compute ssh shop-dev-vm --project shop-dev --zone ${A[*]}', ASK),
+            ('gcloud compute ssh shop-dev-vm --project shop-dev --zone "$Z"', PASS),
+            ('mise x -- gcloud compute ssh shop-dev-vm --project shop-dev --zone "$@"', ASK),
             (f'{vm} --command="$@"', ASK),
             ("gcloud compute ssh shop-dev-vm --command uptime", ASK),
             ('gcloud compute ssh shop-dev-vm --project "$P" --command uptime', ASK),
@@ -589,6 +592,7 @@ class GcloudSshTargets(Fixture):
             ('["prod-*"]', '["prod"]', f"{vm} 'rm -r /srv'", PASS),
             ('["prod-*"]', '["l?ve"]', f"{vm} 'rm -r /srv'", ASK),
             ('["prod-*"]', '["s?op"]', f"{vm} 'rm -r /srv'", ASK),
+            ('["prod-*"]', '["SHOP"]', f"{vm} 'rm -r /srv'", ASK),
             ('["prod-*"]', "[]", f"{vm} uptime", ASK),
             ('["prod-*"]', '[""]', f"{vm} uptime", ASK),
         ]:
