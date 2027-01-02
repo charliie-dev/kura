@@ -2676,6 +2676,8 @@ class Shell:
             self.terraform(base, args)
         elif base == "aws":
             self.aws(args)
+        elif base == "gcloud" and self.gcloud_ssh(args, word_texts(words, args), redirects, data):
+            pass
         elif base in CLOUD_VERB_FIRST:
             self.cloud(base, args, words, assignments)
         elif base == "curl":
@@ -3120,6 +3122,9 @@ class Shell:
             host = named[0]
         elif not matches(host, prod_hosts):
             return
+        self.prod_session(host, remote, redirects, data)
+
+    def prod_session(self, host, remote, redirects, data):
         remote_check = Remote(self, host)
         if not remote:
             if self.has_stdin(redirects, data):
@@ -3149,6 +3154,18 @@ class Shell:
             remote_check.script(body)
             return
         remote_check.script(command)
+
+    def gcloud_ssh(self, args, texts, redirects, data):
+        """`gcloud compute ssh` judged like ssh. False when it cannot be, so that it asks as a cloud
+        change. VM names seldom follow ssh_hosts (`shop-prod-db`), so a prod value anywhere in
+        the name of the VM or its project counts too."""
+        target, values = gcloud_ssh_target(args, texts), self.targets.get("values", [])
+        if target is None or not values:
+            return False
+        host, project, remote = target
+        if matches(host, self.targets.get("ssh_hosts", [])) or prod_hit(f"{host} {project}", values):
+            self.prod_session(host, remote, redirects, data)
+        return True
 
     def copy_to_host(self, base, args):
         if base == "scp":
@@ -5253,6 +5270,53 @@ def ssh_target(args):
         # ssh -- "$host" …: the host after -- is a run-time word as well.
         return None, args[index + 1 :], True, no_session
     return args[index].rsplit("@", 1)[-1], args[index + 1 :], False, no_session
+
+
+GCLOUD_SSH_VALUES = {"--project", "--zone", "--command"}
+GCLOUD_SSH_FLAGS = {"--quiet", "-q", "--tunnel-through-iap", "--internal-ip"}
+# ssh options behind `--` that run nothing and open nothing.
+GCLOUD_SSH_OPTION = re.compile(
+    r"(?:BatchMode|ConnectTimeout|ConnectionAttempts|LogLevel|ServerAlive(?:Interval|CountMax))=\w+"
+)
+
+
+def gcloud_ssh_target(args, texts):
+    """(VM, project, remote words) of `gcloud compute ssh`, None unless the VM and --project are
+    spelled out and every other word is known. A zone or a command may be a run-time word."""
+    operands, values, index = [], {}, 0
+    while index < len(args):
+        arg, text = args[index], texts[index]
+        index += 1
+        if arg == "--":
+            rest = args[index:]
+            if len(rest) % 2 or any(
+                flag != "-o" or option is None or not GCLOUD_SSH_OPTION.fullmatch(option)
+                for flag, option in zip(rest[::2], rest[1::2])
+            ):
+                return None
+            break
+        if arg in GCLOUD_SSH_FLAGS:
+            continue
+        if arg is not None and not arg.startswith("-"):
+            operands.append(arg)
+            continue
+        flag, joined, value = (arg or (text or "").lstrip("\"'")).partition("=")
+        if flag not in GCLOUD_SSH_VALUES or flag in values:
+            return None
+        if not joined:
+            if arg is None or index >= len(args):
+                return None
+            value = args[index]
+            index += 1
+        elif arg is None:
+            value = None
+        values[flag] = value
+    host = operands[2].rsplit("@", 1)[-1] if len(operands) == 3 else ""
+    project = values.get("--project")
+    if operands[:2] != ["compute", "ssh"] or not project or not re.fullmatch(r"[\w.-]+", host):
+        return None
+    command = values.get("--command", "")
+    return host, project, [] if command == "" else [command]
 
 
 def positional(args, value_options, long_values=frozenset()):

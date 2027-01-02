@@ -528,6 +528,41 @@ class ReviewGaps(Fixture):
 
 
 
+class GcloudSsh(Fixture):
+    def test_judged_like_ssh(self):
+        vm = "gcloud compute ssh me@shop-dev-vm --project shop-dev --zone z1 --tunnel-through-iap"
+        prod = "gcloud compute ssh shop-prod-db --project=shop --zone z1 --quiet"
+        for command, expected in [
+            (f"{vm} --command 'sudo systemctl restart app'", PASS),
+            (f"{vm} --command='ls' -- -o BatchMode=yes -o ConnectTimeout=30 2>&1", PASS),
+            (f'{vm} --command="$(cat run.sh)"', PASS),
+            (f"{vm} --command 'bash -s' < run.sh", PASS),
+            (vm, PASS),
+            # Known by ssh_hosts, by the name of the VM or by the project.
+            (f"{prod} --command 'uptime; docker ps'", PASS),
+            (f"{prod} --command 'sudo systemctl restart app'", ASK),
+            (f"{prod} --command 'echo x > /etc/app.conf'", ASK),
+            (f"{prod} --command 'bash -s' < run.sh", ASK),
+            (f'{prod} --command="$C"', ASK),
+            (prod, ASK),
+            ("gcloud compute ssh prod-x --project shop --command 'rm -r /srv'", ASK),
+            ("gcloud compute ssh db --project shop-prod --command 'rm -r /srv'", ASK),
+            ("gcloud compute ssh db --project shop-prod --command uptime", PASS),
+            # Not known where it goes, or what else it does.
+            ("gcloud compute ssh shop-dev-vm --command uptime", ASK),
+            ('gcloud compute ssh shop-dev-vm --project "$P" --command uptime', ASK),
+            ('gcloud compute ssh "$VM" --project shop-dev --command uptime', ASK),
+            (f"{vm} --project shop-prod --command uptime", ASK),
+            (f"{vm} --force-key-file-overwrite --command uptime", ASK),
+            (f"{vm} --ssh-flag='-o ProxyCommand=./x' --command uptime", ASK),
+            (f"{vm} --command uptime -- -o ProxyCommand=./x", ASK),
+            (f"{vm} -- rm -r /srv", ASK),
+            ("gcloud compute scp a shop-dev-vm:/srv --project shop-dev", ASK),
+        ]:
+            with self.subTest(command=command):
+                self.assertEqual(self.decision(command), expected)
+
+
 class ReadsOnly(Fixture):
     """Calls that change nothing, each beside a neighbour that does."""
 
