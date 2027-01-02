@@ -550,7 +550,13 @@ class GcloudSsh(Fixture):
             ("gcloud compute ssh shopprod-db --project shop --command 'rm -r /srv'", ASK),
             ("gcloud compute ssh db --project shop-prod --command 'rm -r /srv'", ASK),
             ("gcloud compute ssh db --project shop-prod --command uptime", PASS),
+            (f"{prod} <<'E'\nuptime\nE", PASS),
+            (f"{prod} --command 'ssh shop-prod-web rm -r /srv'", ASK),
+            ("gcloud compute ssh jump --project shop-prod --command 'ssh db reboot'", ASK),
             # Not known where it goes, or what else it does.
+            ("gcloud compute ssh shop-dev-vm --project 123456789012 --command uptime", ASK),
+            ('gcloud compute ssh shop-dev-vm --project shop-dev --zone "${A[@]}"', ASK),
+            (f'{vm} --command="$@"', ASK),
             ("gcloud compute ssh shop-dev-vm --command uptime", ASK),
             ('gcloud compute ssh shop-dev-vm --project "$P" --command uptime', ASK),
             ('gcloud compute ssh shop-dev-vm --project="$P" --command uptime', ASK),
@@ -577,6 +583,8 @@ class GcloudSshTargets(Fixture):
             ('["live-*"]', '["prod"]', f"{vm} uptime", PASS),
             ('["live-*"]', '["prod"]', f"{vm} 'rm -r /srv'", ASK),
             ('["prod-*"]', '["prod"]', f"{vm} 'rm -r /srv'", PASS),
+            ('["prod-*"]', '["l?ve"]', f"{vm} 'rm -r /srv'", ASK),
+            ('["prod-*"]', '["s?op"]', f"{vm} 'rm -r /srv'", ASK),
             ('["prod-*"]', "[]", f"{vm} uptime", ASK),
         ]:
             with self.subTest(hosts=hosts, values=values, command=command):

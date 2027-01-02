@@ -3124,8 +3124,8 @@ class Shell:
             return
         self.prod_session(host, remote, redirects, data)
 
-    def prod_session(self, host, remote, redirects, data):
-        remote_check = Remote(self, host)
+    def prod_session(self, host, remote, redirects, data, hops=True):
+        remote_check = Remote(self, host, hops)
         if not remote:
             if self.has_stdin(redirects, data):
                 body = self.heredoc_body(redirects, data)
@@ -3163,13 +3163,12 @@ class Shell:
         if target is None or not values:
             return False
         host, project, remote = target
-        names = f"{host} {project}".lower()
-        if (
-            matches(host, self.targets.get("ssh_hosts", []))
-            or prod_hit(names, values)
-            or any(value and value.lower() in names for value in values)
+        anywhere = [f"*{value.lower()}*" for value in values if value]
+        if matches(host, self.targets.get("ssh_hosts", [])) or any(
+            matches(name.lower(), anywhere) for name in (host, project)
         ):
-            self.prod_session(host, remote, redirects, data)
+            # What lies behind such a VM is likely production too, whatever it is called.
+            self.prod_session(host, remote, redirects, data, hops=False)
         return True
 
     def copy_to_host(self, base, args):
@@ -3706,9 +3705,10 @@ class Shell:
 class Remote:
     """Read-only check of a command that runs on a prod host."""
 
-    def __init__(self, shell, host):
+    def __init__(self, shell, host, hops=True):
         self.shell = shell
         self.host = host
+        self.hops = hops
         self.nesting = 0
         self.words_seen = set()
 
@@ -3859,6 +3859,8 @@ class Remote:
             host, remote, dynamic, no_session = ssh_target(args)
             if no_session:
                 return True
+            if not self.hops:
+                return False
             prod_hosts = self.shell.targets.get("ssh_hosts", [])
             if dynamic:
                 # A loop variable host resolves to the prod names written in the script.
@@ -5277,6 +5279,8 @@ def ssh_target(args):
     return args[index].rsplit("@", 1)[-1], args[index + 1 :], False, no_session
 
 
+# "$@" and "${A[@]}" may hold several arguments, `--project` among them.
+MANY_WORDS = re.compile(r"\$\{?@|\[@\]")
 GCLOUD_SSH_VALUES = {"--project", "--zone", "--command"}
 GCLOUD_SSH_FLAGS = {"--quiet", "-q", "--tunnel-through-iap", "--internal-ip"}
 # ssh options behind `--` that run nothing and open nothing.
@@ -5292,6 +5296,8 @@ def gcloud_ssh_target(args, texts):
     while index < len(args):
         arg, text = args[index], texts[index]
         index += 1
+        if arg is None and MANY_WORDS.search(text or ""):
+            return None
         if arg == "--":
             rest = args[index:]
             if len(rest) % 2 or any(
@@ -5312,6 +5318,8 @@ def gcloud_ssh_target(args, texts):
             if arg is None or index >= len(args):
                 return None
             value = args[index]
+            if value is None and MANY_WORDS.search(texts[index] or ""):
+                return None
             index += 1
         elif arg is None:
             value = None
@@ -5321,6 +5329,9 @@ def gcloud_ssh_target(args, texts):
     if operands[:2] != ["compute", "ssh"] or not all(
         re.fullmatch(r"[\w.:-]+", name) for name in (host, project)
     ):
+        return None
+    if project.isdigit():
+        # A project number does not say which project it is.
         return None
     command = values.get("--command", "")
     return host, project, [] if command == "" else [command]
