@@ -3156,13 +3156,18 @@ class Shell:
         remote_check.script(command)
 
     def gcloud_ssh(self, args, texts, redirects, data):
-        """`gcloud compute ssh` judged like ssh. False when it cannot be, so that it asks as a cloud
-        change. VM names seldom follow ssh_hosts, so a prod value anywhere in the name of the
-        VM or its project counts too, also inside a word (`web-prod01`, `shopprod`)."""
+        """`gcloud compute ssh` judged like ssh, or asked about as a cloud change when it cannot be.
+        False for every other command. VM names seldom follow ssh_hosts, so a prod value anywhere
+        in the name of the VM or its project counts too, also inside a word (`web-prod01`)."""
         target = gcloud_ssh_target(args, texts)
         anywhere = [f"*{value.lower()}*" for value in self.targets.get("values", []) if value]
         if target is None or not anywhere:
-            return False
+            named = [a for a in positional(args, set(), CLOUD_VALUE_OPTIONS) if a is not None]
+            if named[:2] != ["compute", "ssh"]:
+                return False
+            # cloud() finds no verb behind a run-time word (`gcloud --project="$P" compute ssh`).
+            self.decisions.ask("gcloud ssh changes cloud or account state")
+            return True
         host, project, remote = target
         if matches(host, self.targets.get("ssh_hosts", [])) or any(
             matches(name.lower(), anywhere) for name in (host, project)
@@ -5322,6 +5327,8 @@ def gcloud_ssh_target(args, texts):
             index += 1
         elif arg is None:
             value = None
+        if value is not None and any(w.startswith("-") for w in expand_braces(value)):
+            return None  # `--zone {z1,--project=other}`
         values[flag] = value
     host = operands[2].rsplit("@", 1)[-1] if len(operands) == 3 else ""
     project = values.get("--project") or ""
