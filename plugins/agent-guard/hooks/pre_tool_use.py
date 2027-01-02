@@ -3159,11 +3159,11 @@ class Shell:
         """`gcloud compute ssh` judged like ssh. False when it cannot be, so that it asks as a cloud
         change. VM names seldom follow ssh_hosts, so a prod value anywhere in the name of the
         VM or its project counts too, also inside a word (`web-prod01`, `shopprod`)."""
-        target, values = gcloud_ssh_target(args, texts), self.targets.get("values", [])
-        if target is None or not values:
+        target = gcloud_ssh_target(args, texts)
+        anywhere = [f"*{value.lower()}*" for value in self.targets.get("values", []) if value]
+        if target is None or not anywhere:
             return False
         host, project, remote = target
-        anywhere = [f"*{value.lower()}*" for value in values if value]
         if matches(host, self.targets.get("ssh_hosts", [])) or any(
             matches(name.lower(), anywhere) for name in (host, project)
         ):
@@ -5330,8 +5330,8 @@ def gcloud_ssh_target(args, texts):
         re.fullmatch(r"[\w.:-]+", name) for name in (host, project)
     ):
         return None
-    if project.isdigit():
-        # A project number does not say which project it is.
+    if host.isdigit() or project.isdigit():
+        # The id of a VM or the number of a project does not say which one it is.
         return None
     command = values.get("--command", "")
     return host, project, [] if command == "" else [command]

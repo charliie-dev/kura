@@ -539,6 +539,8 @@ class GcloudSsh(Fixture):
             (f"{vm} --command 'bash -s' < run.sh", PASS),
             (vm, PASS),
             (f"{vm} --internal-ip -q --command ls -- -o LogLevel=ERROR", PASS),
+            (f"{vm} -- -o ServerAliveInterval=5 -o ConnectionAttempts=2", PASS),
+            (f"{vm} --command 'ssh prod-1 reboot'", PASS),
             # Known by the name of the VM or by the project.
             (f"{prod} --command 'uptime; docker ps'", PASS),
             (f"{prod} --command 'sudo systemctl restart app'", ASK),
@@ -555,6 +557,7 @@ class GcloudSsh(Fixture):
             ("gcloud compute ssh jump --project shop-prod --command 'ssh db reboot'", ASK),
             # Not known where it goes, or what else it does.
             ("gcloud compute ssh shop-dev-vm --project 123456789012 --command uptime", ASK),
+            ("gcloud compute ssh 3847562910473829104 --project shop-dev --command ls", ASK),
             ('gcloud compute ssh shop-dev-vm --project shop-dev --zone "${A[@]}"', ASK),
             (f'{vm} --command="$@"', ASK),
             ("gcloud compute ssh shop-dev-vm --command uptime", ASK),
@@ -569,6 +572,7 @@ class GcloudSsh(Fixture):
             (f"{vm} --command uptime -- -o ProxyCommand=./x", ASK),
             (f'{vm} --command uptime -- -o "$X"', ASK),
             (f"{vm} --command uptime -- -o BatchMode=yes reboot", ASK),
+            (f"{vm} --command uptime -- -i LogLevel=x", ASK),
             (f"{vm} -- rm -r /srv", ASK),
             ("gcloud compute scp a shop-dev-vm:/srv --project shop-dev", ASK),
         ]:
@@ -586,6 +590,7 @@ class GcloudSshTargets(Fixture):
             ('["prod-*"]', '["l?ve"]', f"{vm} 'rm -r /srv'", ASK),
             ('["prod-*"]', '["s?op"]', f"{vm} 'rm -r /srv'", ASK),
             ('["prod-*"]', "[]", f"{vm} uptime", ASK),
+            ('["prod-*"]', '[""]', f"{vm} uptime", ASK),
         ]:
             with self.subTest(hosts=hosts, values=values, command=command):
                 target = self.root / "config" / "agent-guard" / "prod-targets.toml"
