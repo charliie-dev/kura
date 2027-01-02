@@ -538,29 +538,53 @@ class GcloudSsh(Fixture):
             (f'{vm} --command="$(cat run.sh)"', PASS),
             (f"{vm} --command 'bash -s' < run.sh", PASS),
             (vm, PASS),
-            # Known by ssh_hosts, by the name of the VM or by the project.
+            (f"{vm} --internal-ip -q --command ls -- -o LogLevel=ERROR", PASS),
+            # Known by the name of the VM or by the project.
             (f"{prod} --command 'uptime; docker ps'", PASS),
             (f"{prod} --command 'sudo systemctl restart app'", ASK),
             (f"{prod} --command 'echo x > /etc/app.conf'", ASK),
             (f"{prod} --command 'bash -s' < run.sh", ASK),
             (f'{prod} --command="$C"', ASK),
             (prod, ASK),
-            ("gcloud compute ssh prod-x --project shop --command 'rm -r /srv'", ASK),
+            ("gcloud compute ssh web-prod01 --project shop --command 'rm -r /srv'", ASK),
+            ("gcloud compute ssh shopprod-db --project shop --command 'rm -r /srv'", ASK),
             ("gcloud compute ssh db --project shop-prod --command 'rm -r /srv'", ASK),
             ("gcloud compute ssh db --project shop-prod --command uptime", PASS),
             # Not known where it goes, or what else it does.
             ("gcloud compute ssh shop-dev-vm --command uptime", ASK),
             ('gcloud compute ssh shop-dev-vm --project "$P" --command uptime', ASK),
+            ('gcloud compute ssh shop-dev-vm --project="$P" --command uptime', ASK),
+            ("gcloud compute ssh shop-dev-vm --project=shop-{dev,pr{,o}d} --command ls", ASK),
+            ("gcloud compute ssh projects/p/zones/z/instances/db --project shop-dev", ASK),
             ('gcloud compute ssh "$VM" --project shop-dev --command uptime', ASK),
             (f"{vm} --project shop-prod --command uptime", ASK),
             (f"{vm} --force-key-file-overwrite --command uptime", ASK),
             (f"{vm} --ssh-flag='-o ProxyCommand=./x' --command uptime", ASK),
             (f"{vm} --command uptime -- -o ProxyCommand=./x", ASK),
+            (f'{vm} --command uptime -- -o "$X"', ASK),
+            (f"{vm} --command uptime -- -o BatchMode=yes reboot", ASK),
             (f"{vm} -- rm -r /srv", ASK),
             ("gcloud compute scp a shop-dev-vm:/srv --project shop-dev", ASK),
         ]:
             with self.subTest(command=command):
                 self.assertEqual(self.decision(command), expected)
+
+
+class GcloudSshTargets(Fixture):
+    def test_the_target_list_decides(self):
+        vm = "gcloud compute ssh live-db --project shop --command"
+        for hosts, values, command, expected in [
+            ('["live-*"]', '["prod"]', f"{vm} uptime", PASS),
+            ('["live-*"]', '["prod"]', f"{vm} 'rm -r /srv'", ASK),
+            ('["prod-*"]', '["prod"]', f"{vm} 'rm -r /srv'", PASS),
+            ('["prod-*"]', "[]", f"{vm} uptime", ASK),
+        ]:
+            with self.subTest(hosts=hosts, values=values, command=command):
+                target = self.root / "config" / "agent-guard" / "prod-targets.toml"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(f"ssh_hosts = {hosts}\nvalues = {values}\n")
+                env = {"XDG_CONFIG_HOME": str(self.root / "config")}
+                self.assertEqual(self.decision(command, extra_env=env), expected)
 
 
 class ReadsOnly(Fixture):

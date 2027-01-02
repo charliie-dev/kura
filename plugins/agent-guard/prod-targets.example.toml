@@ -12,7 +12,9 @@ mcp_servers = ["*prod*"]
 
 # Values that name production in --env/--stage/--target/--profile/--context
 # options and *ENV/STAGE/TARGET/PROFILE=... assignments, and as a task-name token
-# for mise/just/make/task/npm-style runners.
+# for mise/just/make/task/npm-style runners. `gcloud compute ssh` also takes a VM for
+# production when one of them is anywhere in its name or its project's; without any
+# value every such call asks.
 values = ["prod", "production"]
 
 # Add kube contexts or namespaces here when deployment moves to Kubernetes; the

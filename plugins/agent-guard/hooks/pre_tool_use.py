@@ -3157,13 +3157,18 @@ class Shell:
 
     def gcloud_ssh(self, args, texts, redirects, data):
         """`gcloud compute ssh` judged like ssh. False when it cannot be, so that it asks as a cloud
-        change. VM names seldom follow ssh_hosts (`shop-prod-db`), so a prod value anywhere in
-        the name of the VM or its project counts too."""
+        change. VM names seldom follow ssh_hosts, so a prod value anywhere in the name of the
+        VM or its project counts too, also inside a word (`web-prod01`, `shopprod`)."""
         target, values = gcloud_ssh_target(args, texts), self.targets.get("values", [])
         if target is None or not values:
             return False
         host, project, remote = target
-        if matches(host, self.targets.get("ssh_hosts", [])) or prod_hit(f"{host} {project}", values):
+        names = f"{host} {project}".lower()
+        if (
+            matches(host, self.targets.get("ssh_hosts", []))
+            or prod_hit(names, values)
+            or any(value and value.lower() in names for value in values)
+        ):
             self.prod_session(host, remote, redirects, data)
         return True
 
@@ -5312,8 +5317,10 @@ def gcloud_ssh_target(args, texts):
             value = None
         values[flag] = value
     host = operands[2].rsplit("@", 1)[-1] if len(operands) == 3 else ""
-    project = values.get("--project")
-    if operands[:2] != ["compute", "ssh"] or not project or not re.fullmatch(r"[\w.-]+", host):
+    project = values.get("--project") or ""
+    if operands[:2] != ["compute", "ssh"] or not all(
+        re.fullmatch(r"[\w.:-]+", name) for name in (host, project)
+    ):
         return None
     command = values.get("--command", "")
     return host, project, [] if command == "" else [command]
